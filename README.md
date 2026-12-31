@@ -243,3 +243,12 @@ codesign --force --deep --sign - /tmp/Prism.app
 pkgbuild --root /tmp/stage --identifier com.onyx.prism --version 1.0 \
   --install-location / --ownership recommended --timestamp=none dist/Prism-1.0.pkg
 ```
+
+## 10. License
+
+Onyx is dual-licensed under either of the following licenses, at your option:
+
+- **BSD 2-Clause License** — see `LICENSE-BSD-2-Clause`
+- **GNU Lesser General Public License v2.1** — see `COPYING.LESSER` (used together with the GNU GPL v2 in `COPYING`)
+
+SPDX expression: `BSD-2-Clause OR LGPL-2.1-only`

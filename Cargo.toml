@@ -3,7 +3,7 @@ name = "onyx-engine"
 version = "1.0.0"
 edition = "2021"
 description = "Prism Browser — a from-scratch web engine (Onyx) written entirely in Rust"
-license = "MIT"
+license = "BSD-2-Clause OR LGPL-2.1-only"
 
 [[bin]]
 name = "prism"

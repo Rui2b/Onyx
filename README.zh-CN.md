@@ -453,3 +453,12 @@ codesign --force --deep --sign - /tmp/Prism.app      # ad-hoc 签名
 已知边界：中文输入法已接（运行期造 `NSView` 子类实现 `NSTextInputClient`，地址栏拼音组字/上屏实测过）；
 Retina 跟窗口的 `backingScaleFactor` 走 2x 光栅（`PRISM_SCALE=2` 可强制）；
 磁盘镜像 pkg / app 只有 ad-hoc 签名（本机 0 张 Apple 开发者证书，真 Developer ID 签名与公证做不到），首次打开要右键「打开」或 `xattr -d com.apple.quarantine`。
+
+## 许可证
+
+Onyx 采用双许可证，任选其一即可：
+
+- **BSD 2-Clause License**：见 `LICENSE-BSD-2-Clause`
+- **GNU Lesser General Public License v2.1**：见 `COPYING.LESSER`（配合 `COPYING` 中的 GNU GPL v2 使用）
+
+SPDX 表达式：`BSD-2-Clause OR LGPL-2.1-only`
