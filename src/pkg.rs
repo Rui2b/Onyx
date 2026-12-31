@@ -552,7 +552,7 @@ fn field(xml: &str, tag: &str) -> Option<String> {
 // ---------------------------------------------------------------- 上层：三种分发
 
 pub const APP_ID: &str = "prism";
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "1.0";
 
 /// `install.sh`：把二进制与桌面项装到 `$PREFIX`，`--uninstall` 反装
 pub fn install_script(prefix: &str) -> String {
@@ -825,7 +825,7 @@ mod pkg_tests {
 
     #[test]
     fn gzip_roundtrip() {
-        let data = b"prism onyx 0.2 \x00\x01\x02 repeated repeated repeated".to_vec();
+        let data = b"prism onyx 1.0 \x00\x01\x02 repeated repeated repeated".to_vec();
         let gz = gzip(&data);
         assert_eq!(&gz[..2], &[0x1f, 0x8b]);
         assert_eq!(gunzip(&gz).unwrap(), data);

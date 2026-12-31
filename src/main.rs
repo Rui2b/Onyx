@@ -67,7 +67,7 @@ struct Opts {
 
 fn usage() {
     eprintln!(
-        "Prism 0.2 —— Onyx 引擎（纯 Rust 自研）\n\
+        "Prism 1.0 —— Onyx 引擎（纯 Rust 自研）\n\
          用法: prism <网址或本地HTML> [选项]\n\
          \n\
          选项:\n  \
@@ -224,7 +224,7 @@ code {{ font-family: monospace; background:#eef1f8; padding:1px 5px; border-radi
 .small {{ color:#6c7688; font-size:12.5px; }}
 ul {{ margin:6px 0 0 18px; padding:0; font-size:14px; line-height:1.8; }}
 </style></head><body>
-<h1>Prism 0.2</h1>
+<h1>Prism 1.0</h1>
 <p class="sub">基于 Onyx 引擎的纯 Rust 浏览器 · 渲染、排版、字体、解码、网络全部自研</p>
 <div class="card"><h2>开始用</h2>
 <ul>
@@ -1414,7 +1414,7 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
 
     if o.stats {
         let (els, texts, _) = dom::count_nodes(&doc);
-        println!("Prism 0.2 / Onyx 引擎 —— 自研内核指标");
+        println!("Prism 1.0 / Onyx 引擎 —— 自研内核指标");
         println!("  页面        : {target}");
         println!("  标题        : {}", doc.document_title().unwrap_or_else(|| "(无)".into()));
         println!("  源码        : {} 字节", src_len);

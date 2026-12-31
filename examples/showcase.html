@@ -193,7 +193,7 @@ table.stable td { border: 1px solid #b9c4d8; padding: 6px 12px; }
 
 <div class="topbar">
   <div class="topbar-inner">
-    <div class="brand">Prism<span class="brand-mark">Browser</span> <span class="pill">0.2 · Onyx</span></div>
+    <div class="brand">Prism<span class="brand-mark">Browser</span> <span class="pill">1.0 · Onyx</span></div>
     <div class="nav">
       <a href="#pipeline">流水线</a><a href="#features">内核模块</a><a href="#css">CSS 子集</a><a href="#layout">布局</a><a href="#effects">特效</a><a href="#media">图片</a><a href="#js">脚本</a><a href="#shell">窗口</a><a href="#limits">边界</a>
     </div>
@@ -543,7 +543,7 @@ table.stable td { border: 1px solid #b9c4d8; padding: 6px 12px; }
     <li>webp 的 VP8 有损解码：<b>纯色/DC 路已与参考一致，复杂图案仍有错</b>，默认关闭，需 <code>PRISM_VP8=1</code> 才走自研解码，否则报「VP8 有损暂不支持」。</li>
   </ul>
 
-  <div class="footer">Prism 0.2 · Onyx 引擎 · 这一页由引擎自身渲染</div>
+  <div class="footer">Prism 1.0 · Onyx 引擎 · 这一页由引擎自身渲染</div>
 </div>
 <script>
 var n = 0;
@@ -604,7 +604,7 @@ say('arrow: ' + [1,2,3].map ? '' : '');
   if (n > 0) { } else { n = 0; }
   n = n + 1;
   localStorage.setItem('prism.visits', '' + n);
-  localStorage.setItem('prism.last', 'Onyx 0.2');
+  localStorage.setItem('prism.last', 'Onyx 1.0');
   box.textContent = 'localStorage: visits=' + localStorage.getItem('prism.visits')
     + ' last=' + localStorage.getItem('prism.last') + '（刷新会继续涨）';
   requestAnimationFrame(function () { box.textContent = box.textContent + ' · rAF 回调已执行'; });

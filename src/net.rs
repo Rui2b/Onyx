@@ -242,7 +242,7 @@ fn fetch_once(
         None => String::new(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Prism/0.2 (+Onyx; pure-rust engine)\r\nAccept: {}\r\nAccept-Encoding: gzip\r\n{}\r\nConnection: close\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Prism/1.0 (+Onyx; pure-rust engine)\r\nAccept: {}\r\nAccept-Encoding: gzip\r\n{}\r\nConnection: close\r\n\r\n",
         method,
         url.request_target(),
         url.host_header(),
