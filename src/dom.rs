@@ -1,0 +1,261 @@
+//! DOM 树。使用 arena + 子节点 Vec 的简单结构，足以支撑排版引擎。
+
+pub type NodeId = usize;
+
+#[derive(Clone, Debug)]
+pub struct Element {
+    pub name: String,
+    pub attrs: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum NodeKind {
+    Document,
+    Element(Element),
+    Text(String),
+    Comment(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub kind: NodeKind,
+}
+
+pub struct Doc {
+    pub nodes: Vec<Node>,
+}
+
+impl Doc {
+    pub fn new() -> Self {
+        Doc {
+            nodes: vec![Node { parent: None, children: Vec::new(), kind: NodeKind::Document }],
+        }
+    }
+
+    pub fn root(&self) -> NodeId {
+        0
+    }
+
+    pub fn create(&mut self, kind: NodeKind) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(Node { parent: None, children: Vec::new(), kind });
+        id
+    }
+
+    pub fn append(&mut self, parent: NodeId, child: NodeId) {
+        self.nodes[child].parent = Some(parent);
+        self.nodes[parent].children.push(child);
+    }
+
+    pub fn detach(&mut self, child: NodeId) {
+        if let Some(p) = self.nodes[child].parent {
+            self.nodes[p].children.retain(|&c| c != child);
+            self.nodes[child].parent = None;
+        }
+    }
+
+    /// 追加文本节点；若最后一个子节点也是文本则直接拼接。
+    pub fn append_text(&mut self, parent: NodeId, text: &str) {
+        if let Some(&last) = self.nodes[parent].children.last() {
+            if let NodeKind::Text(t) = &mut self.nodes[last].kind {
+                t.push_str(text);
+                return;
+            }
+        }
+        let id = self.create(NodeKind::Text(text.to_string()));
+        self.append(parent, id);
+    }
+
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        &self.nodes[id].children
+    }
+
+    pub fn is_element(&self, id: NodeId) -> bool {
+        matches!(self.nodes[id].kind, NodeKind::Element(_))
+    }
+
+    pub fn tag(&self, id: NodeId) -> Option<&str> {
+        match &self.nodes[id].kind {
+            NodeKind::Element(e) => Some(&e.name),
+            _ => None,
+        }
+    }
+
+    pub fn text(&self, id: NodeId) -> Option<&str> {
+        match &self.nodes[id].kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+        match &self.nodes[id].kind {
+            NodeKind::Element(e) => e
+                .attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 元素上的全部属性（用于把子树从一个 Doc 拷到另一个 Doc）
+    pub fn element_attrs(&self, id: NodeId) -> &[(String, String)] {
+        match &self.nodes[id].kind {
+            NodeKind::Element(e) => &e.attrs,
+            _ => &[],
+        }
+    }
+
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        if let NodeKind::Element(e) = &mut self.nodes[id].kind {
+            if let Some(slot) = e.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                slot.1 = value.to_string();
+            } else {
+                e.attrs.push((name.to_string(), value.to_string()));
+            }
+        }
+    }
+
+    pub fn classes(&self, id: NodeId) -> Vec<&str> {
+        match self.attr(id, "class") {
+            Some(v) => v.split_whitespace().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 不分配 Vec 的 class 判断（样式匹配热路径，apple.com 一帧要调上百万次）
+    pub fn has_class(&self, id: NodeId, cls: &str) -> bool {
+        match self.attr(id, "class") {
+            Some(v) => v.split_whitespace().any(|c| c == cls),
+            None => false,
+        }
+    }
+
+    /// 元素在同父节点中的序号（0 起，只数元素）。
+    pub fn element_index(&self, id: NodeId) -> usize {
+        let Some(p) = self.nodes[id].parent else { return 0 };
+        let mut i = 0;
+        for &c in &self.nodes[p].children {
+            if self.is_element(c) {
+                if c == id {
+                    return i;
+                }
+                i += 1;
+            }
+        }
+        0
+    }
+
+    pub fn document_title(&self) -> Option<String> {
+        self.find_tag("title").and_then(|t| {
+            let mut s = String::new();
+            for &c in self.children(t) {
+                if let Some(txt) = self.text(c) {
+                    s.push_str(txt);
+                }
+            }
+            Some(s.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+    }
+
+    pub fn find_tag(&self, tag: &str) -> Option<NodeId> {
+        let mut stack = vec![self.root()];
+        while let Some(id) = stack.pop() {
+            if self.tag(id) == Some(tag) {
+                return Some(id);
+            }
+            for &c in self.children(id).iter().rev() {
+                stack.push(c);
+            }
+        }
+        None
+    }
+
+    /// 只取该节点的直接文本子节点（<script> 内容就存在这里）
+    pub fn own_text(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        for &c in self.children(id) {
+            if let Some(t) = self.text(c) {
+                out.push_str(t);
+            }
+        }
+        out
+    }
+
+    /// 拼出元素下所有文本（用于调试与 `--text` 输出）。
+    pub fn text_content(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.collect_text(id, &mut out);
+        out
+    }
+
+    fn collect_text(&self, id: NodeId, out: &mut String) {
+        // <script>/<style>/<title> 里的内容不算页面可见文本
+        if matches!(self.tag(id), Some("script") | Some("style") | Some("title")) {
+            return;
+        }
+        if let Some(t) = self.text(id) {
+            out.push_str(t);
+        }
+        for &c in self.children(id) {
+            self.collect_text(c, out);
+        }
+    }
+
+    /// 序列化回 HTML（`--dump-dom`）。
+    pub fn serialize(&self, id: NodeId, indent: usize, out: &mut String) {
+        let pad = "  ".repeat(indent);
+        match &self.nodes[id].kind {
+            NodeKind::Document => {
+                for &c in self.children(id) {
+                    self.serialize(c, indent, out);
+                }
+            }
+            NodeKind::Element(e) => {
+                out.push_str(&pad);
+                out.push('<');
+                out.push_str(&e.name);
+                for (k, v) in &e.attrs {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    out.push_str(&v.replace('"', "&quot;"));
+                    out.push('"');
+                }
+                out.push_str(">\n");
+                for &c in self.children(id) {
+                    self.serialize(c, indent + 1, out);
+                }
+            }
+            NodeKind::Text(t) => {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    out.push_str(&pad);
+                    out.push_str(&trimmed.replace('<', "&lt;"));
+                    out.push('\n');
+                }
+            }
+            NodeKind::Comment(c) => {
+                out.push_str(&pad);
+                out.push_str("<!-- ");
+                out.push_str(&c.replace("--", "__"));
+                out.push_str(" -->\n");
+            }
+        }
+    }
+}
+
+pub fn count_nodes(doc: &Doc) -> (usize, usize, usize) {
+    let (mut el, mut text, mut other) = (0, 0, 0);
+    for n in &doc.nodes {
+        match n.kind {
+            NodeKind::Element(_) => el += 1,
+            NodeKind::Text(_) => text += 1,
+            _ => other += 1,
+        }
+    }
+    (el, text, other)
+}

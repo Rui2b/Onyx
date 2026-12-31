@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Prism 浏览器 —— Onyx 引擎能力展示</title>
+<style>
+html { background-color: #eef1f5; }
+body {
+  margin: 0;
+  font-family: sans-serif;
+  color: #1f2430;
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+/* 顶栏 */
+.topbar { background-color: #12161f; padding: 14px 0; }
+.topbar-inner { max-width: 780px; margin: 0 auto; padding: 0 24px; }
+.brand { color: #ffffff; font-size: 19px; font-weight: bold; }
+.brand-mark { color: #7ee787; }
+.nav { margin-top: 6px; }
+.nav a { color: #9aa4b2; text-decoration: none; margin-right: 18px; font-size: 13px; }
+.nav a:hover { color: #ffffff; }
+.pill { display: inline; background-color: #1f2733; color: #7ee787; font-size: 12px; padding: 2px 8px; border-radius: 10px; }
+
+/* 正文容器 */
+.page { max-width: 780px; margin: 0 auto; padding: 0 24px 40px 24px; }
+
+h1 { font-size: 34px; line-height: 1.25; margin: 34px 0 10px 0; letter-spacing: -0.5px; }
+h2 { font-size: 22px; margin: 38px 0 12px 0; padding-bottom: 6px; border-bottom: 1px solid #d6dbe3; }
+h3 { font-size: 17px; margin: 24px 0 8px 0; }
+h4 { font-size: 15px; margin: 18px 0 6px 0; }
+
+.lead { font-size: 17px; color: #4b5563; margin: 0 0 18px 0; }
+.muted { color: #6b7280; font-size: 13px; }
+
+/* 卡片 */
+.card {
+  background-color: #ffffff;
+  border: 1px solid #dde2ea;
+  border-left: 4px solid #2f6fed;
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin: 12px 0;
+}
+.card h4 { margin-top: 0; }
+.card-green { border-left-color: #22a06b; }
+.card-orange { border-left-color: #e0752f; }
+
+pre {
+  background-color: #161b22;
+  color: #d7e2ee;
+  font-family: monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding: 14px 16px;
+  border-radius: 8px;
+  margin: 12px 0;
+  white-space: pre;
+}
+code { font-family: monospace; background-color: #eceff4; color: #b4256a; padding: 1px 4px; border-radius: 4px; font-size: 13px; }
+pre code { background-color: transparent; color: #d7e2ee; padding: 0; }
+
+blockquote {
+  margin: 16px 0;
+  padding: 4px 18px;
+  border-left: 3px solid #c3cad6;
+  color: #55607a;
+  font-style: italic;
+}
+
+ul, ol { margin: 10px 0; padding-left: 26px; }
+li { margin: 3px 0; }
+li::marker { color: #2f6fed; }
+
+a { color: #2f6fed; text-decoration: none; }
+a.under { text-decoration: underline; }
+
+hr { border-top: 1px solid #d6dbe3; margin: 28px 0; }
+
+table.row { }
+
+.badge-row { margin: 10px 0 4px 0; }
+.badge { background-color: #e7ecff; color: #2f4cb8; font-size: 12px; padding: 3px 9px; border-radius: 9px; margin-right: 6px; }
+
+.figure { margin: 18px 0; }
+.figure img { border: 1px solid #d6dbe3; border-radius: 10px; }
+.caption { color: #6b7280; font-size: 12.5px; margin-top: 6px; }
+
+/* 特异性演示 */
+.spec { padding: 10px 12px; margin: 8px 0; border-radius: 6px; font-size: 13.5px; }
+#spec-id { background-color: #e8f5ec; border: 1px solid #b7e0c4; }
+.spec-class { background-color: #fff6e5; border: 1px solid #f0dcb4; }
+.spec.spec-class { background-color: #fde8e8; border: 1px solid #f3c2c2; }
+
+/* 表格 */
+table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 13.5px; }
+th { background-color: #eef2f8; color: #2a3344; text-align: left; padding: 7px 10px; border: 1px solid #d6dbe3; font-size: 13px; }
+td { padding: 6px 10px; border: 1px solid #d6dbe3; }
+.cell-num { text-align: right; }
+
+/* flex */
+.flexrow { display: flex; gap: 12px; margin: 14px 0; align-items: stretch; }
+.fcard { flex: 1; background-color: #ffffff; border: 1px solid #dde2ea; border-radius: 8px; padding: 12px 14px; }
+.grow2 { flex: 2; border-color: #b9cdf7; background-color: #f7faff; }
+.fcard-title { font-weight: bold; font-size: 14px; color: #2f6fed; margin-bottom: 6px; }
+.fcard-body { font-size: 13px; color: #4b5563; line-height: 1.55; }
+.fbar { background-color: #2f6fed; height: 6px; border-radius: 3px; margin-top: 10px; }
+.navbar { display: flex; justify-content: space-between; background-color: #12161f; border-radius: 8px; padding: 10px 16px; margin: 10px 0 16px 0; }
+.navitem { color: #9aa4b2; font-size: 12.5px; }
+
+/* 中文 */
+.cjkbox { background-color: #ffffff; border: 1px solid #dde2ea; border-radius: 8px; padding: 14px 16px; margin: 14px 0; }
+.cjktitle { font-size: 20px; font-weight: bold; margin-bottom: 8px; }
+.cjknote { color: #6b7280; font-size: 13px; margin-top: 6px; }
+
+.footer { color: #7c8698; font-size: 12.5px; margin-top: 30px; border-top: 1px solid #d6dbe3; padding-top: 14px; }
+
+/* 新增：grid / 定位 / 特效 / 交互 */
+.griddemo { display: grid; grid-template-columns: 1fr 2fr 1fr; grid-gap: 12px; margin: 14px 0; }
+.gcell { background-color: #ffffff; border: 1px solid #dde2ea; border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+.gcell-hi { background-color: #f7faff; border-color: #b9cdf7; }
+.floatbox { float: left; width: 108px; height: 86px; background-color: #c8d8ff; border: 1px solid #93b1f0; border-radius: 6px; margin-right: 14px; }
+.floattext { font-size: 13.5px; color: #4b5563; }
+.floatwrap { background-color: #ffffff; border: 1px solid #dde2ea; border-radius: 8px; padding: 14px 16px; margin: 14px 0; }
+.posbox { position: relative; height: 170px; background-color: #ffffff; border: 1px solid #dde2ea; border-radius: 8px; margin: 14px 0; }
+.pos-rel { position: relative; left: 18px; top: 8px; background-color: #fdf0e2; border: 1px solid #f0c39a; border-radius: 6px; padding: 6px 10px; display: inline-block; }
+.pos-abs { position: absolute; right: 16px; top: 16px; width: 132px; height: 84px; background-color: #ffe9c8; border: 1px solid #f0c39a; border-radius: 8px; padding: 8px; font-size: 12.5px; }
+.pos-fix { position: absolute; left: 16px; bottom: 16px; width: 150px; height: 56px; background-color: #e6f4ea; border: 1px solid #a8d8b6; border-radius: 8px; padding: 8px; font-size: 12.5px; }
+.fxrow { display: flex; gap: 48px; align-items: center; margin: 14px 0; }
+.fxop { width: 92px; height: 64px; background-color: #3b6ef0; border-radius: 8px; }
+.fxrot { width: 120px; height: 64px; background-color: #ff9f43; border-radius: 8px; transform: rotate(16deg); }
+.fxscale { width: 92px; height: 56px; background-color: #2ecc71; border-radius: 8px; transform: scale(1.35); }
+.zstack { position: relative; height: 110px; background-color: #ffffff; border: 1px solid #dde2ea; border-radius: 8px; margin: 14px 0; }
+.z1 { position: absolute; left: 18px; top: 18px; width: 120px; height: 70px; background-color: #e74c3c; border-radius: 8px; z-index: 1; }
+.z2 { position: absolute; left: 96px; top: 36px; width: 120px; height: 70px; background-color: #f1c40f; border-radius: 8px; z-index: 2; }
+.z3 { position: absolute; left: 174px; top: 12px; width: 120px; height: 70px; background-color: #3498db; border-radius: 8px; z-index: 3; }
+/* 窗口示意图 */
+.shellmock { border: 1px solid #cfd6e0; border-radius: 8px; overflow: hidden; margin: 14px 0; background-color: #f4f6f9; }
+.mockbar { background-color: #dee2e8; padding: 5px 6px; }
+.mtab { display: inline-block; font-size: 12px; color: #6e7682; background-color: #e4e8ee; padding: 4px 12px; border-radius: 6px; margin-right: 4px; }
+.mtab.on { color: #181e28; background-color: #f8fafc; border-bottom: 2px solid #3a60b4; }
+.mplus { display: inline-block; font-size: 14px; color: #464e5c; padding: 0 6px; }
+.mockbody { position: relative; padding: 12px 26px 12px 14px; background-color: #ffffff; }
+.mtext { font-size: 13px; color: #2b3038; padding: 7px 0; }
+.mscroll { position: absolute; right: 3px; top: 10px; bottom: 10px; width: 9px; background-color: #eef1f5; border-radius: 5px; }
+.mthumb { width: 7px; height: 54px; margin-left: 1px; background-color: #b0b9c5; border-radius: 4px; }
+
+.imgrow { display: flex; gap: 14px; align-items: flex-start; margin: 14px 0; }
+.fig { background-color: #ffffff; border: 1px solid #dde2ea; border-radius: 8px; padding: 10px; }
+.fig .cap { font-size: 12px; color: #6b7280; margin-top: 8px; }
+.btn { display: inline-block; padding: 7px 16px; background-color: #2f6fed; color: #ffffff; border: 1px solid #2456c6; border-radius: 8px; font-size: 13.5px; }
+.btn:hover { background-color: #2456c6; }
+.counter { font-size: 15px; color: #1f2430; margin: 10px 0; }
+.meter { height: 10px; background-color: #c8d8ff; border-radius: 5px; width: 120px; }
+.badge { display: block; margin-right: 0; background-color: #dde5f2; color: #2b3a52; padding: 3px 10px; border-radius: 11px; font-size: 13px; }
+.badge-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0 4px 0; }
+
+/* ---- 伪元素 / 关键帧 / 自适应网格（新一轮） ---- */
+.pcard { margin: 10px 0; padding: 9px 12px; background: #f4f7fc; border: 1px solid #d6e0f0; }
+.pcard::before { content: "◆ "; color: #2563eb; }
+.pcard::after { content: "  ← 这段是 ::after 生成的"; color: #8792a6; font-size: 11px; }
+.badge::before { content: attr(data-n); background: #2563eb; color: #fff; padding: 0 5px; }
+.abar { height: 12px; background: #2563eb; animation: grow 1000ms linear; }
+.abar2 { animation-delay: 1000ms; background: #94a3b8; }
+@keyframes grow { from { width: 20px; opacity: 0.25 } to { width: 320px; opacity: 1 } }
+.autogrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); grid-gap: 10px; margin: 10px 0; }
+.autogrid div { background: #e8eefb; padding: 10px; }
+.areas { display: grid; grid-template-columns: 1fr 2fr; grid-template-areas: 'h h' 's m'; grid-gap: 10px; margin: 10px 0; }
+.areas > div { padding: 12px; color: #fff; }
+.a-h { grid-area: h; background: #2f6fd0; }
+.a-s { grid-area: s; background: #4a8f5c; }
+.a-m { grid-area: m; background: #7a5cc4; }
+.span3 { display: grid; grid-template-columns: repeat(3, 1fr); grid-gap: 8px; margin: 10px 0; }
+.span3 > div { padding: 10px; background: #e8eefb; }
+.s-b { grid-column: 2 / 4; background: #ffe9c2 !important; }
+.fillgrid { display: grid; grid-template-columns: repeat(auto-fill, 110px); grid-gap: 8px; margin: 8px 0; }
+.fillgrid div, .fitgrid div { background: #dfe7f5; padding: 8px; text-align: center; }
+.fitgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); grid-gap: 8px; margin: 8px 0; }
+table.ctable { border-collapse: collapse; margin: 10px 0; }
+table.ctable th, table.ctable td { border: 1px solid #b9c4d8; padding: 6px 12px; text-align: left; }
+table.ctable th { background: #eef2fa; }
+table.stable { border-collapse: separate; margin: 10px 0; }
+table.stable td { border: 1px solid #b9c4d8; padding: 6px 12px; }
+.hov { display: inline-block; background: #e6e9f0; color: #333; border-radius: 6px; padding: 16px 28px; margin: 10px 0; transition: background-color 250ms, color 250ms, border-radius 250ms; }
+.hov:hover { background: #2f6fd0; color: #fff; border-radius: 18px; }
+.outbox { background: #1e2230; color: #cfe3ff; font-family: monospace; padding: 12px; margin: 10px 0; font-size: 13px; }
+.cvwrap { background: #0e1320; display: inline-block; padding: 0; margin: 10px 0; }
+.cvwrap canvas { display: block; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">Prism<span class="brand-mark">Browser</span> <span class="pill">0.2 · Onyx</span></div>
+    <div class="nav">
+      <a href="#pipeline">流水线</a><a href="#features">内核模块</a><a href="#css">CSS 子集</a><a href="#layout">布局</a><a href="#effects">特效</a><a href="#media">图片</a><a href="#js">脚本</a><a href="#shell">窗口</a><a href="#limits">边界</a>
+    </div>
+  </div>
+</div>
+
+<div class="page">
+
+  <h1>Prism 浏览器：全部用 Rust 写成的自研内核 Onyx</h1>
+  <p class="lead">从 TCP 报文到屏幕像素，整条渲染管线都是自己实现的：HTML 词法与树构建、CSS 层叠、盒模型布局、TrueType 字形光栅化、PNG 编解码、DEFLATE 压缩。</p>
+  <div class="badge-row">
+    <span class="badge">零第三方依赖</span><span class="badge">自研 DEFLATE</span><span class="badge">自研 TrueType</span><span class="badge">自研 CFF</span><span class="badge">自研 JPEG/GIF/SVG</span><span class="badge">自研 JS 引擎</span><span class="badge">X11 窗口</span>
+  </div>
+
+  <h2 id="pipeline">一、渲染流水线</h2>
+  <ol>
+    <li><b>抓取</b>：自写 HTTP/1.1 客户端，处理分块传输、gzip（用自研 inflate 解压）、重定向。</li>
+    <li><b>解析</b>：字符级状态机切词，隐式结束标签、空元素、原始文本（<code>script</code>/<code>style</code>）、字符实体。</li>
+    <li><b>层叠</b>：选择器匹配（标签/类/ID/属性/后代/子/相邻）、特异性排序、继承、<code>!important</code>、行内样式。</li>
+    <li><b>布局</b>：块级格式化上下文 + 行内格式化上下文，外边距折叠、auto 居中、行盒断行（含中日韩逐字断行）。</li>
+    <li><b>绘制</b>：背景、圆角、边框、抗锯齿文字、PNG/JPEG 图片缩放，输出 RGBA 画布；画布按行分带交给多个线程并行光栅化。</li>
+    <li><b>编码</b>：行滤波并行 + 自研 DEFLATE 多块并行压缩，最后按位拼接成合法 zlib 流，写入 PNG 分块。</li>
+    <li><b>交互</b>：自研 JS 引擎执行页面脚本，点击事件冒泡回 DOM，改完内联样式后重跑样式 → 布局 → 绘制。</li>
+  </ol>
+
+  <pre><code>fn main() {
+    let doc = html::parse(&amp;source);
+    let styles = style::compute_tree(&amp;doc, &amp;sheets, vw, vh);
+    let mut root = LayoutBox::build(&amp;doc, html_id, &amp;styles, &amp;images, None);
+    root.layout(0.0, 0.0, vw, &amp;mut ctx);
+    paint::paint_parallel(&amp;root, &amp;mut canvas, &amp;mut fonts, 0.0, 2);
+    fs::write("shot.png", png::encode_parallel(&amp;canvas, 2));   // 全部自研
+
+    let mut it = js::Interp::new(&amp;mut host);      // 自研 JS 引擎
+    it.run_script(&amp;script_src);
+    it.dispatch(button_id, "click", &amp;path);       // 点击后重排重绘
+}</code></pre>
+
+  <h2 id="features">二、内核模块</h2>
+
+  <div class="card">
+    <h4>字体引擎 <span class="muted">font.rs</span></h4>
+    <p>TrueType 走 <code>cmap</code>/<code>glyf</code>/<code>loca</code>/<code>hmtx</code>，OpenType 走 <code>CFF</code> 的 Type2 charstring 解释器（含 subr/gsubr、flex 族、FontMatrix），TTC 字体集合按 face 索引取用。轮廓展平后 4×4 超采样 + 非零环绕得到抗锯齿覆盖率。中文默认取 Noto Sans CJK SC。</p>
+  </div>
+
+  <div class="card card-green">
+    <h4>压缩与图像 <span class="muted">deflate.rs / png.rs</span></h4>
+    <p>DEFLATE 全栈自研：压缩用 LZ77 哈希链 + 固定 Huffman，解压支持 stored / 固定 / 动态 Huffman。PNG 解码器带反滤波（按 256 环绕），编码器自适应挑 Sub/Up 滤波器；另外自研基线 JPEG 解码（Huffman + 反量化 + float IDCT + 双线性色度上采样）。</p>
+  </div>
+
+  <div class="card card-orange">
+    <h4>网络层 <span class="muted">net.rs</span></h4>
+    <p>自写请求行与头部、按 <code>Transfer-Encoding: chunked</code> 拆包、按 <code>Content-Length</code> 收尾；HTTPS 走 rustls（纯 Rust TLS），根证书来自内置 Mozilla 根池加系统 CA。</p>
+  </div>
+
+  <h2 id="css">三、CSS 子集能力</h2>
+
+  <h3>排版与颜色</h3>
+  <p>这是一个普通段落，包含 <b>粗体</b>、<i>斜体</i>、<b><i>粗斜体</i></b>、<code>等宽代码</code>、<span style="color:#c026d3">行内着色</span> 与 <a href="#css" class="under">带下划线的链接</a>。文字在 780px 宽的容器里自动断行，中英文混排也能正确计算每个字形的宽度。</p>
+
+  <p class="muted">这一行是次要信息，用更小的字号与更浅的颜色表现层级。</p>
+
+  <h3>列表</h3>
+  <ul>
+    <li>无序列表项，项目符号由布局阶段生成</li>
+    <li>支持 <code>list-style-type: disc / decimal</code></li>
+  </ul>
+  <ol>
+    <li>有序列表第一项</li>
+    <li>有序列表第二项
+      <ol>
+        <li>嵌套序号独立计数</li>
+      </ol>
+    </li>
+  </ol>
+
+  <h3>引用与分隔</h3>
+  <blockquote>“把浏览器拆开来看，不过是一串确定性的字符串变换：字符变成标记，标记变成盒子，盒子变成像素。”</blockquote>
+  <hr>
+
+  <h3>特异性演示</h3>
+  <p class="muted">下面三块分别由 ID、类、类+类 三条规则命中，颜色不同说明层叠顺序正确。</p>
+  <div id="spec-id" class="spec">我是 ID 选择器命中的块（最高特异性）</div>
+  <div class="spec spec-class">我是 .spec.spec-class 命中的块</div>
+  <div class="spec-class spec">我是 .spec-class 命中的块</div>
+
+  <h2 id="layout">四、布局：表格 / 合并单元格 / Flex / Grid</h2>
+  <p class="muted">下面这些都不是外部截图，是引擎按 <code>display:table</code> / <code>flex</code> / <code>grid</code> 现场算出来的。</p>
+
+  <h3>表格（自动列宽 + colspan / rowspan 合并）</h3>
+  <table>
+    <tr>
+      <th>模块</th><th class="cell-num">代码行数</th><th>职责</th>
+    </tr>
+    <tr>
+      <td colspan="2">html / dom</td><td>词法、树构建、节点查询</td>
+    </tr>
+    <tr>
+      <td>css / style</td><td class="cell-num">1955</td><td>选择器匹配、层叠、继承、简写展开</td>
+    </tr>
+    <tr>
+      <td rowspan="2">layout</td><td class="cell-num">1235</td><td>块级/行内/表格四套格式化上下文</td>
+    </tr>
+    <tr>
+      <td class="cell-num">+420</td><td>Grid、绝对定位、浮动、flex-wrap / flex-shrink</td>
+    </tr>
+    <tr>
+      <td>font / cff</td><td class="cell-num">1868</td><td>TrueType 与 CFF 两套轮廓、字形光栅</td>
+    </tr>
+    <tr>
+      <td>png / jpeg / gif / svg / deflate</td><td class="cell-num">2543</td><td>图像编解码与压缩</td>
+    </tr>
+    <tr>
+      <td>js</td><td class="cell-num">1790</td><td>词法/语法/求值 + DOM 桥</td>
+    </tr>
+  </table>
+  <p class="muted">第一行是 <code>colspan="2"</code>，"layout" 那一格是 <code>rowspan="2"</code>：占位按网格算，跨列宽度只补差额，跨行高度在第二遍布局里补齐。</p>
+
+  <h3>弹性盒子（含 wrap 与 shrink）</h3>
+  <div class="flexrow">
+    <div class="fcard">
+      <div class="fcard-title">flex: 1</div>
+      <div class="fcard-body">三张卡片等分宽度，<code>gap</code> 留出间隙。</div>
+    </div>
+    <div class="fcard grow2">
+      <div class="fcard-title">flex: 2</div>
+      <div class="fcard-body">这张吃掉两倍剩余空间，验证 <code>flex-grow</code> 的分配。</div>
+    </div>
+    <div class="fcard">
+      <div class="fcard-title">flex: 1</div>
+      <div class="fcard-body">底部的色条靠 <code>align-items</code> 对齐。</div>
+      <div class="fbar"></div>
+    </div>
+  </div>
+  <div class="navbar">
+    <div class="navitem">justify-content: space-between</div>
+    <div class="navitem">左</div>
+    <div class="navitem">右</div>
+  </div>
+
+  <h3>网格（grid-template-columns: 1fr 2fr 1fr + gap）</h3>
+  <div class="griddemo">
+    <div class="gcell">1fr</div>
+    <div class="gcell gcell-hi">2fr —— 中间这列是两侧的两倍宽</div>
+    <div class="gcell">1fr</div>
+    <div class="gcell">行高由这一行最高的格子决定</div>
+    <div class="gcell gcell-hi">第二行也照同样比例落位，格子之间是 <code>grid-gap</code></div>
+    <div class="gcell">1fr</div>
+  </div>
+
+  <h2 id="effects">五、定位、浮动与视觉特效</h2>
+
+  <h3>float：文字绕排</h3>
+  <div class="floatwrap">
+    <div class="floatbox"></div>
+    <div class="floattext">这一整段文字都应该挤在左侧浮动块的右边，直到浮动块的下边缘为止；之后的文字才会重新回到左边界。行盒每一行都重新向浮动块询问可用区间，所以不是简单的整体右移，而是逐行收窄。再多写几句话让行数足够多，这样能清楚看到"绕排结束"的那一行从哪里开始变宽。</div>
+  </div>
+
+  <h3>position：relative / absolute</h3>
+  <div class="posbox">
+    <div class="pos-rel">relative：向后错开 18px，仍占原来位置</div>
+    <div class="pos-abs">absolute：贴住容器右上角，宽度 auto 时按内容收窄</div>
+    <div class="pos-fix">absolute：贴左下角，定位祖先的 padding box 作为包含块</div>
+  </div>
+
+  <h3>opacity / transform / z-index</h3>
+  <div class="fxrow">
+    <div class="fxop"></div>
+    <div class="fxop" style="opacity:0.55"></div>
+    <div class="fxop" style="opacity:0.25"></div>
+  </div>
+  <p class="muted">三块同一个 <code>#3b6ef0</code>，透明度分别是 1 / 0.55 / 0.25：整棵子树先画到离屏图层，再按 alpha 合成。</p>
+  <div class="fxrow">
+    <div class="fxrot"></div>
+    <div class="fxscale"></div>
+  </div>
+  <p class="muted">左边 <code>rotate(16deg)</code>，右边 <code>scale(1.35)</code>：盒子先画到离屏图层，再用逆矩阵双线性采样回贴，边缘一样是抗锯齿的。</p>
+  <div class="zstack">
+    <div class="z1"></div>
+    <div class="z2"></div>
+    <div class="z3"></div>
+    <div class="muted" style="position:absolute;left:320px;top:40px">z-index 1 / 2 / 3：蓝块压在黄块上，黄块压在红块上</div>
+  </div>
+
+  <h2 id="media">六、图片：五种格式</h2>
+  <div class="imgrow">
+    <div class="fig">
+      <img src="assets/prism-card.png" width="300">
+      <div class="cap">PNG：自研编解码互为镜像</div>
+    </div>
+    <div class="fig">
+      <img src="assets/prism-motion.gif" width="96">
+      <div class="cap">GIF：LZW 变长码 + 调色板 + 透明色</div>
+    </div>
+    <div class="fig">
+      <img src="assets/prism-logo.svg" width="96">
+      <div class="cap">SVG：path/polygon/rect 现场光栅化</div>
+    </div>
+  </div>
+  <div class="imgrow">
+    <div class="fig">
+      <img src="assets/prism-photo.jpg" width="720">
+      <div class="cap">JPEG：4:2:0 子采样、canonical Huffman、反 zigzag、8×8 IDCT、双线性上采样</div>
+    </div>
+  </div>
+  <div class="imgrow">
+    <div class="fig">
+      <img src="assets/prism-webp.webp" width="420">
+      <div class="cap">WebP（VP8L 无损）：前缀码 + LZ77 + 颜色缓存 + 减法绿变换，本轮新写的解码器</div>
+    </div>
+  </div>
+  <div class="card card-orange">
+    <h4>图片格式的现状（说实话版）</h4>
+    <p style="margin:6px 0">PNG / JPEG（含渐进式）/ GIF 首帧 / SVG / WebP 无损：都能解，且拿 PIL 逐像素比对过。</p>
+    <p style="margin:6px 0"><b>WebP 有损（VP8）还没做</b>，遇到会明确报错，不会画出一张错的图。<b>WebP 无损</b>在「多个 Huffman 组 + 颜色缓存」混合的复杂图上仍有少量像素偏差，属于已记录的已知缺陷；纯 literal、单组、method=0 编码的图逐像素一致。</p>
+  </div>
+
+  <h2 id="js">七、脚本与交互</h2>
+  <p>页面脚本由自研 JS 引擎执行（词法 → 语法树 → 树遍历求值），<code>document.querySelector</code>、<code>addEventListener</code>、<code>element.style</code> 都接到真正的 DOM 上：改完内联样式，引擎会重新跑样式计算与布局。</p>
+  <div class="counter" id="counter">点击次数：0</div>
+  <div id="meterwrap"><div class="meter" id="meter"></div></div>
+  <div style="margin:14px 0"><span class="btn" id="btn">点我 + 1（宽度一起变长）</span></div>
+  <pre><code>document.getElementById('btn').addEventListener('click', function () {
+  n = n + 1;
+  document.getElementById('counter').textContent = '点击次数：' + n;
+  document.getElementById('meter').style.width = (120 + n * 26) + 'px';
+});</code></pre>
+  <p class="muted">自动截图模式下可以用 <code>--click x,y</code> 模拟一次点击；开窗口模式（<code>--gui</code>）时鼠标左键就是真点击。</p>
+
+  <h2 id="cjk">八、中文与字体回退</h2>
+  <p>中文走 <code>Noto Sans CJK SC</code>，该字体是 <b>CID-keyed CFF</b>（轮廓不是 <code>glyf</code>，而是 charstring 程序），本引擎实现了 INDEX/DICT 解析、FDArray/FDSelect 的 Font DICT 选择与 Type2 解释器，因此可以直接渲染，无需外部工具转换格式。缺字时按「无衬线 → CJK → 任意字体」的顺序回退。</p>
+  <div class="cjkbox">
+    <div class="cjktitle">汉字字形与中英混排</div>
+    <div>纯 Rust 自研内核：HTML 解析、CSS 层叠、盒模型布局、字形光栅化。</div>
+    <div class="cjknote">行内混排 English words 与数字 0123456789，标点 “引号”、破折号 —— 与省略号 …… 都按全角处理。</div>
+  </div>
+
+  <h2 id="shell">九、窗口：Prism 不是一台截图机</h2>
+  <p>窗口层<span style="color:#2f6fed">不依赖任何 GUI 框架</span>（winit / gtk / sdl 一个都没用），只对 libX11 做了薄薄一层 FFI：开显示、建窗口、建 XImage、贴图、收事件。标签栏、历史栈、滚动条都是引擎自己用 <code>Painter</code> 画在合成画布上的。</p>
+
+  <div class="shellmock">
+    <div class="mockbar">
+      <span class="mtab on">Prism —— Onyx</span>
+      <span class="mtab">examples/card.html</span>
+      <span class="mplus">＋</span>
+    </div>
+    <div class="mockbody">
+      <div class="mtext">标签页栏：点标签切换，Ctrl+T 新建，Ctrl+W 关闭，Ctrl+Tab 轮转，Ctrl+1..9 直达。</div>
+      <div class="mtext">历史栈：Alt+← / Alt+→ / Backspace 前进后退，行内链接命中同样入栈（最多 64 条）。</div>
+      <div class="mtext">滚动条：按文档比例算滑块高度，点轨道跳转、按住滑块可拖动，滚轮 / PageUp·Down / j·k / Home·End 也能滚。</div>
+      <div class="mscroll"><div class="mthumb"></div></div>
+    </div>
+  </div>
+  <p class="muted">下面这张是 Xvfb 里 <code>--gui</code> 真开出来的窗口（不是合成图）：顶部有标签栏 + 右端地址栏，右侧有滚动条，页面内容是引擎自己布局 + 光栅化的。</p>
+  <p class="muted"><b>地址栏现在能用了</b>：<code>Ctrl+L</code> 聚焦（清空）→ 敲地址 → 回车导航；<code>Ctrl+D</code> 加书签（写入 <code>~/.prism-bookmarks</code>），<code>Ctrl+B</code> 跳到下一个书签，<code>Ctrl+S</code> 把原始 HTML 存到 <code>~/Downloads</code>。</p>
+
+  <h3>顺手修掉的一个真 bug</h3>
+  <p>点击命中原来只认「盒子」，<code>&lt;a&gt;</code> 这种行内元素根本没有自己的盒子，所以链接点不动。这一轮把行盒里的每个 <code>Run</code> 都记了所属节点，命中时优先取最贴近的那一段文字——于是点链接、浏览器才会真的跳页。</p>
+
+  <h2 id="css4">十、伪元素、关键帧与自适应网格</h2>
+  <p class="muted">这一轮把 CSS 的四个缺口补上了：<code>::before</code>/<code>::after</code>、<code>@keyframes</code> 动画、媒体查询的「或」列表、以及 <code>@font-face</code> 的下载与注册。伪元素是<b>物化成真实 DOM 节点</b>再走同一条排版流水线，所以不需要在盒树里特判。</p>
+
+  <h3>::before / ::after，包括 attr() 取内容</h3>
+  <div class="pcard">这个卡片前后两段装饰都是伪元素生成的，正文里没有这些字</div>
+  <div class="pcard badge" data-n="7">左边那个蓝底数字来自 attr(data-n)</div>
+
+  <h3>@keyframes：同一张图里的两端</h3>
+  <p class="muted">下面两条是同一个 <code>@keyframes grow</code>：上面那条在 t=0 起跑（截图时 t=1000ms，已经跑完 320px），下面那条加了 1000ms 延迟，所以截图时还在起点 20px。一张静态图同时给出两端。</p>
+  <div class="abar"></div>
+  <div class="abar abar2"></div>
+
+  <h3>grid：repeat(auto-fit, minmax(150px, 1fr))</h3>
+  <p class="muted">列数不再写死，按容器宽度算：宽度够就多塞一列，不够就折行。</p>
+  <div class="autogrid">
+    <div>格子 1</div><div>格子 2</div><div>格子 3</div>
+    <div>格子 4</div><div>格子 5</div><div>格子 6</div>
+  </div>
+
+  <h2 id="grid">十一、grid：命名区域、跨格与 auto-fill</h2>
+  <p class="muted">上一轮 grid 只能「按顺序填格子」。这一轮改成了<b>按格位放置</b>：先算每个子项的起始行/列与跨度，显式格位先占坑，剩下的才按行优先找空位。命名区域、跨列跨行、<code>auto-fill</code> 都是这套逻辑的直接结果。</p>
+
+  <h3>grid-template-areas：'h h' 's m'</h3>
+  <p class="muted">header 用 <code>grid-area: h</code> 就跨满两列，sidebar 落在左下，main 落在右下。</p>
+  <div class="areas">
+    <div class="a-h">header · 跨两列</div>
+    <div class="a-s">sidebar</div>
+    <div class="a-m">main · 占 2fr 那列</div>
+  </div>
+
+  <h3>grid-column: 2 / 4：跨两列</h3>
+  <div class="span3">
+    <div class="s-a">A（自动落位）</div>
+    <div class="s-b">B（grid-column: 2/4，跨两列）</div>
+    <div class="s-c">C（换到下一行）</div>
+  </div>
+
+  <h3>repeat(auto-fill, 110px) 与 auto-fit 的区别</h3>
+  <p class="muted">auto-fill 保留空轨道（下面留出空位），auto-fit 把空轨道塌陷掉（格子拉满整行）。</p>
+  <div class="fillgrid"><div>1</div><div>2</div></div>
+  <div class="fitgrid"><div>1</div><div>2</div></div>
+
+  <h2 id="table">十二、表格：border-collapse</h2>
+  <p class="muted">相邻格子的边框不再叠成 2px 双线：每格只画右/下边（第一行补上边、第一列补左边），合起来正好是一张单线表格。</p>
+  <table class="ctable">
+    <tr><th>引擎</th><th>语言</th><th>规模</th></tr>
+    <tr><td>Onyx</td><td>Rust</td><td>22 模块</td></tr>
+    <tr><td>WebKit</td><td>C++</td><td>数百万行</td></tr>
+    <tr><td>Blink</td><td>C++</td><td>数百万行</td></tr>
+  </table>
+  <p class="muted">对比下面这张没开 collapse 的表，相邻行之间有 2px 的双线：</p>
+  <table class="stable">
+    <tr><td>a</td><td>b</td></tr>
+    <tr><td>c</td><td>d</td></tr>
+  </table>
+
+  <h2 id="form">十三、表单提交</h2>
+  <p class="muted">点 <code>submit</code> 会真的走网络：GET 把字段编码进查询串后跳转，POST 用 <code>application/x-www-form-urlencoded</code> 发出去。字段收集覆盖 text/checkbox/radio/textarea/select/button。</p>
+  <form action="https://example.com/search" method="get">
+    <p><label>关键词 <input name="q" value="rust 内核"></label></p>
+    <p><label>页码 <input name="page" value="2"></label>
+       <label><input type="checkbox" name="safe" value="1" checked> 安全搜索</label></p>
+    <p><select name="lang"><option value="zh">中文</option><option value="en">English</option></select>
+       <button type="submit" name="go" value="1">提交</button></p>
+  </form>
+  <p class="muted">上面这个表单点「提交」会跳到 <code>https://example.com/search?q=rust+%E5%86%85%E6%A0%B8&amp;page=2&amp;safe=1&amp;lang=zh&amp;go=1</code>。</p>
+
+  <h2 id="hover">十四、:hover 与 transition</h2>
+  <p class="muted">把鼠标移到下面这张卡片上：底色从灰渐变到蓝、文字转白、圆角从 6px 涨到 18px，250ms 内插值完成。<code>transition</code> 按时间取最大值作为总时长，属性逐个线性插值——宽度不参与（不重算布局）。</p>
+  <div class="hov">把鼠标移上来</div>
+
+  <h2 id="jsnew">十五、脚本：class、正则、Promise、try/catch</h2>
+  <p class="muted">这一轮把 JS 从「函数+对象字面量」补到了有<b>原型链</b>的子集：<code>class</code>/<code>extends</code>/<code>super</code>/<code>new</code>/<code>instanceof</code>、箭头函数、<code>try/catch/throw</code>、<code>Promise</code> + <code>await</code> + <code>fetch</code>、以及自写的正则引擎（<code>[]</code> 区间、<code>\d\w\s</code>、<code>{n,m}</code>、非贪婪、<code>g</code> 标志）。</p>
+  <div class="outbox" id="jsout">（脚本结果）</div>
+
+  <h2 id="canvas">十六、Canvas 2D 与本地存储</h2>
+  <p class="muted">`&lt;canvas&gt;` 不是装饰：脚本拿到的 2D 上下文有一块自己的 RGBA 缓冲，`fillRect` / 路径 / `arc` / `fill` / `stroke` 都画在上面，画完由布局层当成一张图片贴进页面。下面这张图是引擎里的 JS 现场画的柱状图。</p>
+  <div class="cvwrap"><canvas id="chart" width="520" height="300"></canvas></div>
+  <p class="muted">`localStorage` 落在 <code>~/.prism-storage.json</code>，`requestAnimationFrame` 的回调在脚本主体跑完后执行一次（没有真 vsync，够做首帧初始化）。</p>
+  <div class="outbox" id="storeout">（存储结果）</div>
+
+  <h2 id="limits">十七、仍然不做的部分</h2>
+  <ul class="muted">
+    <li>没有 DOM 事件冒泡/捕获的完整模型（只有 click 派发）、没有 <code>requestAnimationFrame</code>。</li>
+    <li><code>async</code> 是「同步执行 + Promise 包装」，不是真正的事件循环；<code>await</code> 在 Promise 已 resolve 时走直通路径。</li>
+    <li>正则不返回捕获组内容，只有 <code>test/exec/match/search/replace</code> 的布尔与替换结果。</li>
+    <li>没有 <code>position: fixed</code> 的独立层、没有 <code>transform</code> 的 3D、没有 WebGL/Canvas 2D。</li>
+    <li>webp 的 VP8 有损解码：<b>纯色/DC 路已与参考一致，复杂图案仍有错</b>，默认关闭，需 <code>PRISM_VP8=1</code> 才走自研解码，否则报「VP8 有损暂不支持」。</li>
+  </ul>
+
+  <div class="footer">Prism 0.2 · Onyx 引擎 · 这一页由引擎自身渲染</div>
+</div>
+<script>
+var n = 0;
+var c = document.getElementById('counter');
+var m = document.getElementById('meter');
+document.getElementById('btn').addEventListener('click', function () {
+  n = n + 1;
+  c.textContent = '点击次数：' + n;
+  m.style.width = (120 + n * 26) + 'px';
+  console.log('点击次数', n);
+});
+
+var out = document.getElementById('jsout');
+function say(t) { out.textContent = out.textContent + t + '\n'; }
+class Shape {
+  constructor(n) { this.n = n; }
+  describe() { return 'shape:' + this.n; }
+}
+class Square extends Shape {
+  constructor(n) { super(n); }
+  area() { return this.n * this.n; }
+}
+var sq = new Square(6);
+say('class: ' + sq.describe() + ' area=' + sq.area() + ' instanceof=' + (sq instanceof Shape));
+try { throw 'boom'; } catch (e) { say('try/catch: caught ' + e); }
+var m = 'a1b22c333'.match(/\d+/g);
+say('regex: ' + m.join('|') + ' replace=' + 'hello world'.replace(/o/g, '0'));
+Promise.resolve(5).then(function (v) { say('promise: then -> ' + (v * 3)); });
+say('arrow: ' + [1,2,3].map ? '' : '');
+
+// ---- Canvas 2D：柱状 + 折线 + 圆
+(function () {
+  var cv = document.getElementById('chart');
+  if (!cv || !cv.getContext) { return; }
+  var g = cv.getContext('2d');
+  g.fillStyle = '#111b2e'; g.fillRect(0, 0, 520, 300);
+  var vals = [60, 120, 170, 90, 210, 140, 180];
+  for (var i = 0; i < vals.length; i++) {
+    g.fillStyle = (i % 2 === 0) ? '#2f6fd0' : '#7a5cc4';
+    g.fillRect(40 + i * 64, 270 - vals[i], 46, vals[i]);
+  }
+  g.strokeStyle = '#ffd166'; g.lineWidth = 3;
+  g.beginPath(); g.moveTo(63, 210);
+  for (var j = 1; j < vals.length; j++) { g.lineTo(63 + j * 64, 270 - vals[j] - 40); }
+  g.stroke();
+  g.fillStyle = 'rgba(116,220,158,225)';
+  g.beginPath(); g.arc(452, 62, 36, 0, 6.2832); g.fill();
+  g.strokeStyle = '#ffffff'; g.lineWidth = 2;
+  g.beginPath(); g.arc(452, 62, 46, 0, 6.2832); g.stroke();
+  g.strokeStyle = '#8fb4ff'; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(28, 270); g.lineTo(500, 270); g.stroke();
+})();
+// ---- localStorage：递增访问计数
+(function () {
+  var box = document.getElementById('storeout');
+  if (!box) { return; }
+  var n = parseInt(localStorage.getItem('prism.visits'));
+  if (n > 0) { } else { n = 0; }
+  n = n + 1;
+  localStorage.setItem('prism.visits', '' + n);
+  localStorage.setItem('prism.last', 'Onyx 0.2');
+  box.textContent = 'localStorage: visits=' + localStorage.getItem('prism.visits')
+    + ' last=' + localStorage.getItem('prism.last') + '（刷新会继续涨）';
+  requestAnimationFrame(function () { box.textContent = box.textContent + ' · rAF 回调已执行'; });
+})();
+</script>
+</body>
+</html>

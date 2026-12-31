@@ -1,0 +1,7 @@
+/target/
+/dist/
+/out/
+prism-shot.png
+*.log
+._*
+.DS_Store

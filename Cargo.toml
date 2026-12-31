@@ -1,0 +1,24 @@
+[package]
+name = "onyx-engine"
+version = "0.2.0"
+edition = "2021"
+description = "Prism Browser — a from-scratch web engine (Onyx) written entirely in Rust"
+license = "MIT"
+
+[[bin]]
+name = "prism"
+path = "src/main.rs"
+
+[dependencies]
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1", optional = true }
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:webpki-roots"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"

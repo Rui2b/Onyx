@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Prism 自举名片</title>
+<style>
+html { background-color: #f5f6f8; }
+body { margin: 0; font-family: sans-serif; }
+.sheet { margin: 26px 22px; padding: 18px 20px; background-color: #12161f; border-radius: 14px; }
+.kicker { color: #7ee787; font-size: 12.5px; letter-spacing: 1px; }
+.title { color: #ffffff; font-size: 29px; font-weight: bold; margin-top: 6px; }
+.sub { color: #9aa4b2; font-size: 13.5px; margin-top: 8px; }
+.row { margin-top: 16px; }
+.logo { float: left; width: 72px; height: 72px; margin-right: 16px; }
+.note { color: #c8d1e0; font-size: 13px; line-height: 1.6; }
+.tags { color: #6f7b8c; font-size: 12px; margin-top: 16px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="kicker">PRISM BROWSER · ONYX ENGINE 0.2</div>
+  <div class="title">纯 Rust 自研内核</div>
+  <div class="sub">HTML · CSS · 布局 · 光栅 · PNG / GIF / SVG · 迷你 JS</div>
+  <div class="row">
+    <img class="logo" src="assets/prism-logo.svg">
+    <div class="note">这张名片是 Prism 自己渲染出来的 PNG，再作为图片被同一个引擎解码回页面里 —— 编码器与解码器互为镜像。</div>
+  </div>
+  <div class="tags">零第三方依赖（TLS 除外） · 18 个模块 · 全部手写</div>
+</div>
+</body>
+</html>
