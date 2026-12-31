@@ -2,6 +2,9 @@
 
 一个**全部用 Rust 从零写成**的浏览器：内核叫 **Onyx**，可执行文件叫 **prism**。没有 Chromium、没有 WebKit、没有 Gecko、没有 Servo——从一条 TCP 报文到屏幕上的一个像素，整条渲染管线都是自己实现的，最后还带一个基于 X11 的真实窗口。
 
+- 仓库：<https://github.com/Rui2b/Prism>
+- 下载：<https://github.com/Rui2b/Prism/releases/tag/v0.2.0>（macOS arm64 pkg / zip、Linux deb / tar.gz、源码包）
+
 ```bash
 cargo build --release
 ./target/release/prism examples/showcase.html --width 900 --height 10989 --out out/showcase.png --stats
@@ -237,7 +240,7 @@ DOM         : 413 元素 / 695 文本节点
 
 **窗口**
 `--gui` 用纯 Xlib FFI 开一个真窗口（没有 winit/gtk/sdl，只有 `#[link(name="X11")]` 和手写的 `XEvent` union）。窗口不是"把一张截图贴出去"，而是一个合成画布：页面位图贴到标签栏以下的区域，标签栏与滚动条由引擎自己的 `Painter` 画上去。
-- **多标签页**：`Ctrl+T` 新建（复制当前地址）、`Ctrl+W` 关闭（最后一个则退出）、`Ctrl+Tab` / `Ctrl+Shift+Tab` 轮转、`Ctrl+1..8` 直达、`Ctrl+9` 最后一个；点标签切换，点 `＋` 新建；标题按像素估宽截断加省略号。
+- **两行界面（图标按钮 + 快捷键）**：第一行标签栏，每个标签带 `×` 关闭按钮和 `＋` 新建按钮；第二行工具栏，左侧后退 / 前进 / 刷新 / 回顶部，中间地址栏，右侧保存页面 / 下载列表，全部是引擎自绘矢量图标，悬停高亮、不可用时变灰。快捷键同样保留：`Ctrl+T` 新建、`Ctrl+W` 关闭、`Ctrl+Tab` 轮转、`Ctrl+L` 地址栏、`Ctrl+S` 保存、`Ctrl+J` 下载面板；标题按像素估宽截断加省略号。
 - **历史栈**：每标签一条（最多 64 条），`Alt+←` / `Backspace` 后退、`Alt+→` 前进，点页面里的 `<a href>` 也会入栈；后退/前进时恢复该页自己的滚动位置。
 - **滚动条**：滑块高度按 `视口² / 文档高` 算（下限 26px），点轨道跳转，按住滑块可拖动（记抓取偏移，不跳），滚轮每次 90px，`PageUp/Down` 翻页、`j/k` 微调、`Home/End` 到头尾。
 - **点击命中**：先 `hit_path` 找盒子，再找行盒里的文字 run（`Run.node`），所以行内 `<a>`、`<span>` 也能命中；命中链接就导航，命中提交控件或表单里的 `button/input` 就**提交表单**，否则走 JS 事件冒泡；右上角浮一条 4 秒的通知显示命中了什么。
