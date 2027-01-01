@@ -595,85 +595,80 @@ pub fn desktop_entry() -> String {
     "[Desktop Entry]\nType=Application\nName=Prism\nGenericName=Web Browser\nComment=自研内核（Onyx）浏览器\nExec=prism %u\nIcon=prism\nTerminal=false\nCategories=Network;WebBrowser;\nMimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\nStartupNotify=true\n".to_string()
 }
 
-/// 128×128 图标：深底圆角方块 + 白色棱镜三角 + 右侧三道色散（2×2 超采样）
+/// 128×128 PNG 图标（打包、桌面项与文档用）。
 pub fn icon_png() -> Vec<u8> {
     icon_png_sized(128)
 }
 
-/// 任意尺寸的图标：坐标按 128 设计稿等比缩放（小尺寸用 3×3 超采样，其余 2×2）
+/// 任意尺寸的 Onyx 图标：按官方 `Onyx.svg`（32×32 viewBox）的六边形本体 +
+/// 镂空切割线几何做距离场采样与超采样抗锯齿；透明底、深色线条。
 pub fn icon_png_sized(size: usize) -> Vec<u8> {
     use crate::png::Bitmap;
-    let in_tri = |x: f32, y: f32| -> bool {
-        let (ax, ay) = (64.0f32, 32.0f32);
-        let (bx, by) = (36.0f32, 96.0f32);
-        let (cx, cy) = (92.0f32, 96.0f32);
-        let s = |x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32| {
-            (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3)
-        };
-        let d1 = s(x, y, ax, ay, bx, by);
-        let d2 = s(x, y, bx, by, cx, cy);
-        let d3 = s(x, y, cx, cy, ax, ay);
-        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-    };
-    let bands: [(f32, f32, [f32; 3]); 3] = [
-        (100.0, 72.0, [255.0, 92.0, 92.0]),
-        (100.0, 84.0, [255.0, 205.0, 92.0]),
-        (100.0, 96.0, [116.0, 220.0, 158.0]),
+    const POLY: [(f32, f32); 6] = [
+        (16.0, 2.5), (26.0, 9.5), (24.0, 23.0),
+        (16.0, 29.8), (8.0, 23.0), (6.0, 9.5),
     ];
-    let sample = |fx: f32, fy: f32| -> Option<[f32; 3]> {
-        let r = 22.0f32;
-        let ccx = fx.clamp(r, 128.0 - r);
-        let ccy = fy.clamp(r, 128.0 - r);
-        if ((fx - ccx).powi(2) + (fy - ccy).powi(2)).sqrt() > r {
-            return None;
-        }
-        let t = (fy / 128.0).clamp(0.0, 1.0);
-        let mut c = [
-            27.0 + (52.0 - 27.0) * t,
-            42.0 + (118.0 - 42.0) * t,
-            74.0 + (214.0 - 74.0) * t,
-        ];
-        if in_tri(fx, fy) {
-            c = [246.0, 249.0, 255.0];
-        }
-        for (bx, by, col) in bands {
-            let dx = fx - bx;
-            let dy = (fy - by).abs();
-            if dx > 0.0 && dx < 24.0 && dy < 2.4 {
-                c = col;
+    const CUTS: [(f32, f32, f32, f32); 4] = [
+        (16.0, 2.5, 13.5, 15.5),
+        (13.5, 15.5, 8.0, 23.0),
+        (13.5, 15.5, 24.0, 23.0),
+        (13.5, 15.5, 26.0, 9.5),
+    ];
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.0 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let dx = wx - t * vx;
+        let dy = wy - t * vy;
+        (dx * dx + dy * dy).sqrt()
+    };
+    let in_hex = |x: f32, y: f32| -> bool {
+        let mut sign = 0.0f32;
+        for i in 0..POLY.len() {
+            let (ax, ay) = POLY[i];
+            let (bx, by) = POLY[(i + 1) % POLY.len()];
+            let cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+            if cross == 0.0 {
+                continue;
+            }
+            if sign == 0.0 {
+                sign = cross;
+            } else if sign * cross < 0.0 {
+                return false;
             }
         }
-        Some(c)
+        true
+    };
+    let sample = |fx: f32, fy: f32| -> bool {
+        if !in_hex(fx, fy) {
+            return false;
+        }
+        // mask 里白色矩形减去 1.4 宽黑色描边（round join/cap）：离切割线不足 0.7 即被挖空
+        CUTS.iter().all(|&(ax, ay, bx, by)| seg_dist(fx, fy, ax, ay, bx, by) > 0.7)
     };
     let ss: usize = if size < 64 { 3 } else { 2 };
-    let k = 128.0f32 / size as f32;
-    let mut img = Bitmap::new(size, size, [0, 0, 0, 255]);
+    let k = 32.0f32 / size as f32;
+    let mut img = Bitmap::new(size, size, [10, 10, 10, 0]);
     for y in 0..size {
         for x in 0..size {
-            let mut sum = [0.0f32; 3];
             let mut hit = 0u32;
             for sy in 0..ss {
                 for sx in 0..ss {
                     let fx = (x as f32 + (sx as f32 + 0.5) / ss as f32) * k;
                     let fy = (y as f32 + (sy as f32 + 0.5) / ss as f32) * k;
-                    if let Some(c) = sample(fx, fy) {
-                        for k in 0..3 {
-                            sum[k] += c[k];
-                        }
+                    if sample(fx, fy) {
                         hit += 1;
                     }
                 }
             }
             let o = (y * size + x) * 4;
-            if hit == 0 {
-                img.data[o + 3] = 0;
-                continue;
-            }
-            let n = hit as f32;
-            img.data[o] = (sum[0] / n) as u8;
-            img.data[o + 1] = (sum[1] / n) as u8;
-            img.data[o + 2] = (sum[2] / n) as u8;
-            img.data[o + 3] = (255 * hit / (ss * ss) as u32) as u8;
+            img.data[o] = 10;
+            img.data[o + 1] = 10;
+            img.data[o + 2] = 10;
+            img.data[o + 3] = if hit == 0 { 0 } else { (255 * hit / (ss * ss) as u32) as u8 };
         }
     }
     crate::png::encode(&img)

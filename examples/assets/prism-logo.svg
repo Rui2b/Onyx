@@ -1,10 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160">
-  <rect x="0" y="0" width="160" height="160" rx="24" fill="#0f172a"/>
-  <g transform="translate(80 84)">
-    <polygon points="0,-52 34,26 -34,26" fill="#3b6ef0"/>
-    <polygon points="0,-52 12,26 -12,26" fill="#8fb3ff" opacity="0.85"/>
-    <path d="M-46 34 L-10 34 L-22 54 L-58 54 Z" fill="#ff9f43"/>
-    <path d="M10 34 L46 34 L58 54 L22 54 Z" fill="#ffd166"/>
-    <path d="M-6 -34 L6 -34 L10 8 L-10 8 Z" fill="#ffffff" opacity="0.9"/>
-  </g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Onyx">
+<g fill="#0a0a0a">
+<polygon points="16.63,2.94 25.34,9.04 14.45,14.27"/>
+<polygon points="25.88,10.34 24.12,22.22 14.87,15.62"/>
+<polygon points="23.45,23.47 16.00,29.80 8.53,23.45 13.66,16.47"/>
+<polygon points="12.84,15.21 7.85,22.02 6.00,9.50 15.18,3.08"/>
+</g></svg>
