@@ -4364,3 +4364,94 @@ mod p3_session_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod p4_session_tests {
+    use super::*;
+    use crate::Opts;
+    use std::io::{Read, Write};
+
+    fn opts(scripts: bool) -> Opts {
+        Opts {
+            width: 800.0, height: 600.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts, gui: false, scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn p4_eventsource_streaming_events() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if s.read(&mut b).unwrap_or(0) == 0 { return; }
+                req.push(b[0]);
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+            let _ = s.flush();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = s.write_all(b": comment\nevent: greeting\ndata: hello\ndata: world\nid: 42\n\n");
+            let _ = s.flush();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let dir = std::env::temp_dir().join(format!("prism_p4_sse_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let page_file = dir.join("sse.html");
+        std::fs::write(&page_file, format!(r#"<html><body>
+        <script>
+          var es = new EventSource('http://127.0.0.1:{port}/events');
+          es.onopen = function() {{ document.body.setAttribute('data-es-open', String(es.readyState)); }};
+          es.onmessage = function(e) {{ document.body.setAttribute('data-es-msg', e.data + '|' + e.event + '|' + e.lastEventId); }};
+        </script></body></html>"#)).unwrap();
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let mut page = crate::load_page(&target, &o).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let _ = page.js_tick_timers(std::time::Instant::now());
+            let got = page.doc.find_tag("body").and_then(|b| page.doc.attr(b, "data-es-msg").map(|s| s.to_string()));
+            if got.is_some() || std::time::Instant::now() > deadline { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let body = page.doc.find_tag("body").unwrap();
+        assert_eq!(page.doc.attr(body, "data-es-open"), Some("1"));
+        assert_eq!(page.doc.attr(body, "data-es-msg"), Some("hello\nworld|greeting|42"));
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p4_web_worker_post_message_roundtrip() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("prism_p4_worker_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let worker_file = dir.join("w.js");
+        std::fs::write(&worker_file, "onmessage = function(e) { postMessage('echo:' + e.data); };").unwrap();
+        let page_file = dir.join("worker.html");
+        std::fs::write(&page_file, format!(r#"<html><body>
+        <script>
+          var w = new Worker('{}');
+          w.onmessage = function(e) {{ document.body.setAttribute('data-worker', e.data); w.terminate(); }};
+          w.postMessage('ping');
+        </script></body></html>"#, worker_file.to_string_lossy())).unwrap();
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let mut page = crate::load_page(&target, &o).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let _ = page.js_tick_timers(std::time::Instant::now());
+            let got = page.doc.find_tag("body").and_then(|b| page.doc.attr(b, "data-worker").map(|s| s.to_string()));
+            if got.is_some() || std::time::Instant::now() > deadline { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let body = page.doc.find_tag("body").unwrap();
+        assert_eq!(page.doc.attr(body, "data-worker"), Some("echo:ping"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

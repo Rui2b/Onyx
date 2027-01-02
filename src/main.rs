@@ -647,7 +647,8 @@ fn resolve_img_asset(
 ) -> Option<(String, Asset)> {
     let unsupported_type = |t: &str| {
         let t = t.to_ascii_lowercase();
-        t.contains("avif") || t.contains("heic") || t.contains("heif") || t.contains("jxl")
+        let exotic = t.contains("avif") || t.contains("heic") || t.contains("heif") || t.contains("jxl");
+        exotic && !cfg!(target_os = "macos") && !crate::imgmore::ffmpeg_available()
     };
     if let Some(parent) = doc.nodes[id].parent {
         if doc.tag(parent) == Some("picture") {
@@ -846,7 +847,11 @@ fn decode_image(bytes: &[u8]) -> Result<Bitmap, String> {
     if let Some(b) = imageio::decode(bytes) {
         return Ok(b);
     }
-    Err("无法识别的图片格式（支持 PNG / JPEG / GIF / WebP / SVG / BMP / ICO / TIFF）".to_string())
+    // P4: system ffmpeg fallback (AVIF / HEIF / JPEG XL / other formats) when installed
+    if let Some(b) = imgmore::ffmpeg_decode_image(bytes) {
+        return Ok(b);
+    }
+    Err("无法识别的图片格式（支持 PNG / JPEG / GIF / WebP / SVG / BMP / ICO / TIFF；安装 ffmpeg 可扩展 AVIF/HEIF/JXL）".to_string())
 }
 
 /// 渲染一次页面（样式 → 图片 → 布局 → 绘制），点击后可以再调用一次

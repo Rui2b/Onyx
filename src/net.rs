@@ -5,6 +5,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::deflate::inflate;
 use crate::url::Url;
@@ -460,6 +461,131 @@ pub fn ws_connect(raw_url: &str) -> Result<WsHandle, String> {
         }
     });
     Ok(WsHandle { tx, events })
+}
+
+
+// ---------------------------------------------------------------- EventSource / SSE（P4）
+// 自研流式 HTTP 读取：解析 text/event-stream 的 event/data/id 行，后台线程持续读取。
+
+#[derive(Clone, Debug)]
+pub enum SseEvent {
+    Open,
+    Message { data: String, event: String, last_id: String },
+    Error(String),
+}
+
+#[derive(Clone)]
+pub struct SseHandle {
+    stop: Arc<AtomicBool>,
+    events: Arc<Mutex<Vec<SseEvent>>>,
+}
+
+impl SseHandle {
+    pub fn poll(&self) -> Vec<SseEvent> {
+        let mut g = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    }
+    pub fn close(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn sse_connect(raw_url: &str) -> Result<SseHandle, String> {
+    let trimmed = raw_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!("EventSource 地址必须是 http:// 或 https://：{raw_url}"));
+    }
+    let url = Url::parse(trimmed)?;
+    let stream = open_stream(&url)?;
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nUser-Agent: Prism-1.0\r\n\r\n",
+        url.request_target(), url.host_header()
+    );
+    // 写请求
+    let mut stream = stream;
+    stream.write_all(req.as_bytes()).map_err(|e| format!("EventSource 发送请求失败: {e}"))?;
+    let _ = stream.flush();
+    // 读响应头
+    let mut raw = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match stream.read(&mut b) {
+            Ok(0) => return Err("EventSource 连接在响应头前关闭".into()),
+            Ok(_) => {
+                raw.push(b[0]);
+                if raw.len() > 65536 { return Err("EventSource 响应头过大".into()); }
+                if raw.ends_with(b"\r\n\r\n") { break; }
+            }
+            Err(e) => return Err(format!("EventSource 读响应头失败: {e}")),
+        }
+    }
+    let head = String::from_utf8_lossy(&raw);
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200 ") {
+        return Err(format!("EventSource 请求失败：{status}"));
+    }
+    set_stream_timeout(&stream, Some(Duration::from_millis(150)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let events: Arc<Mutex<Vec<SseEvent>>> = Arc::new(Mutex::new(vec![SseEvent::Open]));
+    let events_bg = events.clone();
+    std::thread::spawn(move || {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut event_type = String::new();
+        let mut last_id = String::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            if stop_bg.load(Ordering::SeqCst) { return; }
+            // 解析完整行
+            loop {
+                let Some(nl) = buf.iter().position(|&c| c == b'\n') else { break };
+                let mut line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+                line_bytes.pop(); // \n
+                if line_bytes.last() == Some(&b'\r') { line_bytes.pop(); }
+                let line = String::from_utf8_lossy(&line_bytes).to_string();
+                if line.is_empty() {
+                    if !data_lines.is_empty() {
+                        let data = data_lines.join("\n");
+                        data_lines.clear();
+                        let ev = if event_type.is_empty() { "message".to_string() } else { event_type.clone() };
+                        event_type.clear();
+                        events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(SseEvent::Message {
+                            data, event: ev, last_id: last_id.clone(),
+                        });
+                    } else {
+                        event_type.clear();
+                    }
+                    continue;
+                }
+                if line.starts_with(':') { continue; }
+                let (field, value) = match line.split_once(':') {
+                    Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+                    None => (line.as_str(), ""),
+                };
+                match field {
+                    "data" => data_lines.push(value.to_string()),
+                    "event" => event_type = value.to_string(),
+                    "id" => last_id = value.to_string(),
+                    "retry" => {}
+                    _ => {}
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(SseEvent::Error("EventSource 连接已关闭".into()));
+                    return;
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(SseEvent::Error(e.to_string()));
+                    return;
+                }
+            }
+        }
+    });
+    Ok(SseHandle { stop, events })
 }
 
 // ---------------------------------------------------------------- Cookie 罐

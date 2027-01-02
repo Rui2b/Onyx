@@ -416,6 +416,72 @@ pub fn decode_tiff(data: &[u8]) -> Result<Bitmap, String> {
 }
 
 
+
+/// P4：检测 PATH 中是否有可用的 ffmpeg（用于 AVIF/HEIF/JPEG XL 等系统解码兜底）。
+pub fn ffmpeg_available() -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    for dir in std::env::split_paths(&path) {
+        if dir.join("ffmpeg").is_file() || dir.join("ffmpeg.exe").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_ffmpeg_tool(name: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let p = dir.join(name);
+        if p.is_file() { return Some(p.to_string_lossy().to_string()); }
+        let pe = dir.join(format!("{name}.exe"));
+        if pe.is_file() { return Some(pe.to_string_lossy().to_string()); }
+    }
+    None
+}
+
+/// P4：用外部 ffmpeg/ffprobe 解码内置解码器不支持的图片格式（AVIF/HEIF/JXL 等）。
+pub fn ffmpeg_decode_image(bytes: &[u8]) -> Option<Bitmap> {
+    use std::process::{Command, Stdio};
+    if bytes.is_empty() { return None; }
+    let ffmpeg = find_ffmpeg_tool("ffmpeg")?;
+    let ffprobe = find_ffmpeg_tool("ffprobe")?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let tmp = std::env::temp_dir().join(format!(
+        "prism_img_{}_{}.img", std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if std::fs::write(&tmp, bytes).is_err() { return None; }
+    let result = (|| -> Option<Bitmap> {
+        let probe = Command::new(&ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output().ok()?;
+        if !probe.status.success() { return None; }
+        let txt = String::from_utf8_lossy(&probe.stdout);
+        let line = txt.lines().next()?.trim();
+        let mut it = line.split(',');
+        let w: usize = it.next()?.trim().parse().ok()?;
+        let h: usize = it.next()?.trim().parse().ok()?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 || w.saturating_mul(h) > 64_000_000 {
+            return None;
+        }
+        let out = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&tmp)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output().ok()?;
+        let need = w * h * 4;
+        if !out.status.success() || out.stdout.len() < need { return None; }
+        Some(Bitmap { w, h, data: out.stdout[..need].to_vec() })
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +634,15 @@ mod tests {
             assert_eq!(&b.data[12..16], &[9, 8, 7, 255]);
         }
         assert!(decode_tiff(b"II*\x00").is_err());
+    }
+
+    #[test]
+    fn p4_ffmpeg_image_fallback_decodes_ppm() {
+        if find_ffmpeg_tool("ffprobe").is_none() { return; }
+        let ppm: &[u8] = b"P6\n2 2\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\x00";
+        let Some(bmp) = ffmpeg_decode_image(ppm) else { return; };
+        assert_eq!((bmp.w, bmp.h), (2, 2));
+        assert_eq!(&bmp.data[0..3], &[255, 0, 0]);
+        assert_eq!(&bmp.data[12..15], &[255, 255, 0]);
     }
 }

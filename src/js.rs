@@ -2087,10 +2087,21 @@ pub struct JsState {
     ws: HashMap<u64, WsJs>,
     ws_listeners: HashMap<u64, HashMap<String, Vec<Value>>>,
     next_ws_id: u64,
+    sse: HashMap<u64, SseJs>,
+    sse_listeners: HashMap<u64, HashMap<String, Vec<Value>>>,
+    next_sse_id: u64,
+    workers: HashMap<u64, WorkerJs>,
+    worker_listeners: HashMap<u64, HashMap<String, Vec<Value>>>,
+    next_worker_id: u64,
 }
 
 struct WsJs {
     handle: crate::net::WsHandle,
+    obj: Value,
+}
+
+struct SseJs {
+    handle: crate::net::SseHandle,
     obj: Value,
 }
 
@@ -2111,7 +2122,7 @@ impl JsState {
     pub fn take_spa_url(&mut self) -> Option<String> { self.spa_url.take() }
     pub fn has_timers(&self) -> bool { !self.timers.is_empty() }
     /// 页面是否还有需要主循环轮询的异步工作（定时器或 WebSocket）
-    pub fn has_pending_work(&self) -> bool { !self.timers.is_empty() || !self.ws.is_empty() }
+    pub fn has_pending_work(&self) -> bool { !self.timers.is_empty() || !self.ws.is_empty() || !self.sse.is_empty() || !self.workers.is_empty() }
     pub fn next_timer_due(&self) -> Option<std::time::Instant> { self.timers.iter().map(|t| t.due).min() }
     fn empty() -> Self {
         JsState {
@@ -2151,6 +2162,12 @@ impl JsState {
             ws: HashMap::new(),
             ws_listeners: HashMap::new(),
             next_ws_id: 1,
+            sse: HashMap::new(),
+            sse_listeners: HashMap::new(),
+            next_sse_id: 1,
+            workers: HashMap::new(),
+            worker_listeners: HashMap::new(),
+            next_worker_id: 1,
         }
     }
 }
@@ -2368,6 +2385,18 @@ impl<'h> Interp<'h> {
             p.insert("CLOSED".into(), Value::Num(3.0));
         }
         self.globals.declare("WebSocket", ws_ctor);
+        // P4：EventSource 构造器与常量
+        let sse_ctor = self.native("sse.ctor", 1);
+        if let Value::Func(f) = &sse_ctor {
+            let mut p = f.props.borrow_mut();
+            p.insert("CONNECTING".into(), Value::Num(0.0));
+            p.insert("OPEN".into(), Value::Num(1.0));
+            p.insert("CLOSED".into(), Value::Num(2.0));
+        }
+        self.globals.declare("EventSource", sse_ctor);
+        // P4：Web Worker 构造器
+        let worker_ctor = self.native("worker.ctor", 1);
+        self.globals.declare("Worker", worker_ctor);
         let w_add = self.native("window.addEventListener", 2);
         let w_remove = self.native("window.removeEventListener", 2);
         let w_dispatch = self.native("window.dispatchEvent", 1);
@@ -6602,6 +6631,195 @@ impl<'h> Interp<'h> {
                 }
                 Ok(Value::Undef)
             }
+            "sse.ctor" => {
+                let url = Self::arg(&args, 0).to_js_string();
+                let handle = match crate::net::sse_connect(&url) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.state.errors.push(format!("EventSource: {e}"));
+                        let err = self.make_obj_with(ObjKind::Plain, vec![
+                            ("type", Value::str("error")),
+                            ("message", Value::str(e)),
+                            ("url", Value::str(url)),
+                        ]);
+                        return Ok(err);
+                    }
+                };
+                let id = self.state.next_sse_id;
+                self.state.next_sse_id += 1;
+                let close_fn = self.native("sse.close", 0);
+                let add_fn = self.native("sse.addEventListener", 2);
+                let rem_fn = self.native("sse.removeEventListener", 2);
+                let obj = self.make_obj_with(ObjKind::Plain, vec![
+                    ("url", Value::str(url)),
+                    ("withCredentials", Value::Bool(false)),
+                    ("readyState", Value::Num(0.0)),
+                    ("CONNECTING", Value::Num(0.0)),
+                    ("OPEN", Value::Num(1.0)),
+                    ("CLOSED", Value::Num(2.0)),
+                    ("onopen", Value::Null),
+                    ("onmessage", Value::Null),
+                    ("onerror", Value::Null),
+                    ("close", close_fn),
+                    ("addEventListener", add_fn),
+                    ("removeEventListener", rem_fn),
+                    ("__sseid", Value::Num(id as f64)),
+                ]);
+                self.state.sse.insert(id, SseJs { handle, obj: obj.clone() });
+                Ok(obj)
+            }
+            "sse.close" => {
+                if let Some(id) = self.this_sse_id() {
+                    if let Some(s) = self.state.sse.remove(&id) {
+                        s.handle.close();
+                        if let Value::Obj(o) = &s.obj {
+                            o.borrow_mut().props.insert("readyState".into(), Value::Num(2.0));
+                        }
+                    }
+                    self.state.sse_listeners.remove(&id);
+                }
+                Ok(Value::Undef)
+            }
+            "sse.addEventListener" => {
+                if let Some(id) = self.this_sse_id() {
+                    let ty = Self::arg(&args, 0).to_js_string();
+                    if let Some(f) = args.get(1).cloned() {
+                        self.state.sse_listeners.entry(id).or_default().entry(ty).or_default().push(f);
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "sse.removeEventListener" => {
+                if let Some(id) = self.this_sse_id() {
+                    let ty = Self::arg(&args, 0).to_js_string();
+                    if let Some(f) = args.get(1).cloned() {
+                        if let Some(m) = self.state.sse_listeners.get_mut(&id) {
+                            if let Some(list) = m.get_mut(&ty) {
+                                list.retain(|x| !std::ptr::eq(x as *const _, &f as *const _));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "worker.global.postMessage" => {
+                let data = worker_value_string(&Self::arg(&args, 0));
+                WORKER_OUT.with(|o| {
+                    if let Some(q) = o.borrow().as_ref() {
+                        q.lock().unwrap_or_else(|e| e.into_inner()).push(WorkerEvent::Message(data.clone()));
+                    }
+                });
+                if std::env::var("PRISM_WORKER_DEBUG").is_ok() { eprintln!("[worker] postMessage -> main {:?}", data); }
+                Ok(Value::Undef)
+            }
+            "worker.close" => {
+                WORKER_STOP.with(|s| {
+                    if let Some(st) = s.borrow().as_ref() { st.store(true, std::sync::atomic::Ordering::SeqCst); }
+                });
+                Ok(Value::Undef)
+            }
+            "worker.ctor" => {
+                let raw = Self::arg(&args, 0).to_js_string();
+                let resolved = if raw.contains("://") {
+                    raw.clone()
+                } else if let Some(base) = &self.state.base_url {
+                    if base.contains("://") { Self::resolve_url_against(base, &raw) }
+                    else {
+                        let p = std::path::Path::new(base);
+                        let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                        dir.join(&raw).to_string_lossy().to_string()
+                    }
+                } else { raw.clone() };
+                let src_res: Result<String, String> = if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                    match crate::url::Url::parse(&resolved).and_then(|u| crate::net::fetch_with(&u, 5, None)) {
+                        Ok(r) => Ok(String::from_utf8_lossy(&r.body).to_string()),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let path = resolved.strip_prefix("file://").unwrap_or(&resolved);
+                    std::fs::read_to_string(path).map_err(|e| format!("读取 Worker 脚本失败 {path}: {e}"))
+                };
+                let src = match src_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.state.errors.push(format!("Worker: {e}"));
+                        let term_err = self.native("worker.main.terminate", 0);
+                        let post_err = self.native("worker.main.postMessage", 1);
+                        let add_err = self.native("worker.main.addEventListener", 2);
+                        let rem_err = self.native("worker.main.removeEventListener", 2);
+                        let obj = self.make_obj_with(ObjKind::Plain, vec![
+                            ("url", Value::str(resolved)),
+                            ("onmessage", Value::Null),
+                            ("onerror", Value::Null),
+                            ("terminate", term_err),
+                            ("postMessage", post_err),
+                            ("addEventListener", add_err),
+                            ("removeEventListener", rem_err),
+                            ("__workerid", Value::Num(-1.0)),
+                        ]);
+                        return Ok(obj);
+                    }
+                };
+                let id = self.state.next_worker_id;
+                self.state.next_worker_id += 1;
+                let (tx, events, stop) = spawn_worker_thread(src, resolved.clone());
+                let terminate_fn = self.native("worker.main.terminate", 0);
+                let post_fn = self.native("worker.main.postMessage", 1);
+                let add_fn = self.native("worker.main.addEventListener", 2);
+                let rem_fn = self.native("worker.main.removeEventListener", 2);
+                let obj = self.make_obj_with(ObjKind::Plain, vec![
+                    ("url", Value::str(resolved)),
+                    ("onmessage", Value::Null),
+                    ("onerror", Value::Null),
+                    ("terminate", terminate_fn),
+                    ("postMessage", post_fn),
+                    ("addEventListener", add_fn),
+                    ("removeEventListener", rem_fn),
+                    ("__workerid", Value::Num(id as f64)),
+                ]);
+                self.state.workers.insert(id, WorkerJs { tx, events, stop, obj: obj.clone() });
+                Ok(obj)
+            }
+            "worker.main.postMessage" => {
+                if let Some(id) = self.this_worker_id() {
+                    let data = worker_value_string(&Self::arg(&args, 0));
+                    if let Some(w) = self.state.workers.get(&id) {
+                        let _ = w.tx.send(data);
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "worker.main.terminate" => {
+                if let Some(id) = self.this_worker_id() {
+                    if let Some(w) = self.state.workers.remove(&id) {
+                        w.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.state.worker_listeners.remove(&id);
+                }
+                Ok(Value::Undef)
+            }
+            "worker.main.addEventListener" => {
+                if let Some(id) = self.this_worker_id() {
+                    let ty = Self::arg(&args, 0).to_js_string();
+                    if let Some(f) = args.get(1).cloned() {
+                        self.state.worker_listeners.entry(id).or_default().entry(ty).or_default().push(f);
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "worker.main.removeEventListener" => {
+                if let Some(id) = self.this_worker_id() {
+                    let ty = Self::arg(&args, 0).to_js_string();
+                    if let Some(f) = args.get(1).cloned() {
+                        if let Some(m) = self.state.worker_listeners.get_mut(&id) {
+                            if let Some(list) = m.get_mut(&ty) {
+                                list.retain(|x| !std::ptr::eq(x as *const _, &f as *const _));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undef)
+            }
             "Event.ctor" | "CustomEvent.ctor" => {
                 let ty = Self::arg(&args, 0).to_js_string();
                 let (detail, bubbles, cancelable) = match args.get(1) {
@@ -8329,6 +8547,24 @@ impl<'h> Interp<'h> {
 
     // ------------------------------------------------------------ P1 运行时支撑
 
+    fn this_worker_id(&self) -> Option<u64> {
+        if let Some(Value::Obj(o)) = &self.this_val {
+            if let Some(Value::Num(n)) = o.borrow().props.get("__workerid") {
+                if *n >= 0.0 { return Some(*n as u64); }
+            }
+        }
+        None
+    }
+
+    fn this_sse_id(&self) -> Option<u64> {
+        if let Some(Value::Obj(o)) = &self.this_val {
+            if let Some(Value::Num(n)) = o.borrow().props.get("__sseid") {
+                if *n >= 0.0 { return Some(*n as u64); }
+            }
+        }
+        None
+    }
+
     fn this_ws_id(&self) -> Option<u64> {
         if let Some(Value::Obj(o)) = &self.this_val {
             if let Some(Value::Num(n)) = o.borrow().props.get("__wsid") {
@@ -8389,6 +8625,94 @@ impl<'h> Interp<'h> {
                     self.state.ws.remove(&id);
                     self.state.ws_listeners.remove(&id);
                 }
+            }
+        }
+        // P4：EventSource / SSE 事件派发
+        let sids: Vec<u64> = self.state.sse.keys().copied().collect();
+        for id in sids {
+            let Some((handle, obj)) = self.state.sse.get(&id).map(|s| (s.handle.clone(), s.obj.clone())) else { continue };
+            let evs = handle.poll();
+            for ev in evs {
+                handled += 1;
+                let (ty, mut extra): (&str, Vec<(&str, Value)>) = match ev {
+                    crate::net::SseEvent::Open => ("open", Vec::new()),
+                    crate::net::SseEvent::Message { data, event, last_id } => ("message", vec![
+                        ("data", Value::str(data)),
+                        ("event", Value::str(event)),
+                        ("lastEventId", Value::str(last_id)),
+                    ]),
+                    crate::net::SseEvent::Error(e) => ("error", vec![("message", Value::str(e))]),
+                };
+                if let Value::Obj(o) = &obj {
+                    let st = if ty == "open" { 1.0 } else if ty == "error" { 0.0 } else { 1.0 };
+                    o.borrow_mut().props.insert("readyState".into(), Value::Num(st));
+                }
+                extra.push(("type", Value::str(ty)));
+                extra.push(("target", obj.clone()));
+                extra.push(("currentTarget", obj.clone()));
+                extra.push(("srcElement", obj.clone()));
+                let event = self.make_obj_with(ObjKind::Plain, extra);
+                let mut callbacks: Vec<Value> = Vec::new();
+                if let Value::Obj(o) = &obj {
+                    let prop = format!("on{ty}");
+                    if let Some(f @ Value::Func(_)) = o.borrow().props.get(&prop).cloned() {
+                        callbacks.push(f);
+                    }
+                }
+                if let Some(m) = self.state.sse_listeners.get(&id) {
+                    if let Some(list) = m.get(ty) {
+                        callbacks.extend(list.iter().cloned());
+                    }
+                }
+                for f in callbacks {
+                    if let Err(e) = self.call_value(f, vec![event.clone()]) {
+                        self.state.errors.push(e);
+                    }
+                }
+                self.drain_microtasks();
+                if ty == "error" {
+                    self.state.sse.remove(&id);
+                    self.state.sse_listeners.remove(&id);
+                }
+            }
+        }
+        // P4：Web Worker 回传消息
+        let wids: Vec<u64> = self.state.workers.keys().copied().collect();
+        for id in wids {
+            let Some((events, obj)) = self.state.workers.get(&id).map(|w| (w.events.clone(), w.obj.clone())) else { continue };
+            let batch: Vec<WorkerEvent> = {
+                let mut g = events.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *g)
+            };
+            if std::env::var("PRISM_WORKER_DEBUG").is_ok() && !batch.is_empty() { eprintln!("[main] worker events: {:?}", batch); }
+            for ev in batch {
+                handled += 1;
+                let (ty, mut extra): (&str, Vec<(&str, Value)>) = match ev {
+                    WorkerEvent::Message(d) => ("message", vec![("data", Value::str(d))]),
+                    WorkerEvent::Error(e) => ("error", vec![("message", Value::str(e))]),
+                };
+                extra.push(("type", Value::str(ty)));
+                extra.push(("target", obj.clone()));
+                extra.push(("currentTarget", obj.clone()));
+                let event = self.make_obj_with(ObjKind::Plain, extra);
+                let mut callbacks: Vec<Value> = Vec::new();
+                if let Value::Obj(o) = &obj {
+                    let prop = format!("on{ty}");
+                    if let Some(f @ Value::Func(_)) = o.borrow().props.get(&prop).cloned() {
+                        callbacks.push(f);
+                    }
+                }
+                if let Some(m) = self.state.worker_listeners.get(&id) {
+                    if let Some(list) = m.get(ty) {
+                        callbacks.extend(list.iter().cloned());
+                    }
+                }
+                for f in callbacks {
+                    if let Err(e) = self.call_value(f, vec![event.clone()]) {
+                        self.state.errors.push(e);
+                    }
+                }
+                self.drain_microtasks();
             }
         }
         handled
@@ -8816,6 +9140,110 @@ fn camel_to_kebab(s: &str) -> String {
         }
     }
     out
+}
+
+
+// ---------------------------------------------------------------- Web Worker（P4）
+// 每个 Worker 在独立 OS 线程里拥有独立 JS 运行时；主线程与 Worker 之间通过 channel 传消息。
+
+#[derive(Clone, Debug)]
+pub enum WorkerEvent {
+    Message(String),
+    Error(String),
+}
+
+struct WorkerJs {
+    tx: std::sync::mpsc::Sender<String>,
+    events: std::sync::Arc<std::sync::Mutex<Vec<WorkerEvent>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    obj: Value,
+}
+
+struct WorkerHost;
+impl JsHost for WorkerHost {
+    fn select(&mut self, _s: &str) -> Vec<usize> { Vec::new() }
+    fn get_attr(&self, _n: usize, _k: &str) -> Option<String> { None }
+    fn set_attr(&mut self, _n: usize, _k: &str, _v: &str) {}
+    fn get_text(&self, _n: usize) -> String { String::new() }
+    fn set_text(&mut self, _n: usize, _t: &str) {}
+    fn set_html(&mut self, _n: usize, _h: &str) {}
+    fn style_set(&mut self, _n: usize, _p: &str, _v: &str) {}
+    fn style_get(&self, _n: usize, _p: &str) -> String { String::new() }
+    fn tag(&self, _n: usize) -> String { String::new() }
+    fn log(&mut self, _msg: &str) {}
+    fn fail(&mut self, _msg: &str) {}
+}
+
+thread_local! {
+    static WORKER_OUT: RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<WorkerEvent>>>>> = RefCell::new(None);
+    static WORKER_STOP: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = RefCell::new(None);
+}
+
+fn worker_value_string(v: &Value) -> String {
+    match v {
+        Value::Str(s) => (**s).clone(),
+        Value::Num(n) => { if n.fract() == 0.0 { format!("{n:.0}") } else { n.to_string() } }
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        Value::Undef => "undefined".to_string(),
+        other => other.to_js_string(),
+    }
+}
+
+fn spawn_worker_thread(src: String, url: String) -> (std::sync::mpsc::Sender<String>, std::sync::Arc<std::sync::Mutex<Vec<WorkerEvent>>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let events: std::sync::Arc<std::sync::Mutex<Vec<WorkerEvent>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let events_bg = events.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let tx_ret = tx.clone();
+    std::thread::spawn(move || {
+        WORKER_OUT.with(|o| *o.borrow_mut() = Some(events_bg.clone()));
+        WORKER_STOP.with(|s| *s.borrow_mut() = Some(stop_bg.clone()));
+        let mut host = WorkerHost;
+        let mut it = Interp::new(&mut host);
+        it.state.base_url = Some(url);
+        let post_fn = it.native("worker.global.postMessage", 1);
+        it.state.globals.declare("postMessage", post_fn);
+        let close_fn = it.native("worker.close", 0);
+        it.state.globals.declare("close", close_fn);
+        it.run_script(&src);
+        for e in it.state.errors.clone() {
+            if std::env::var("PRISM_WORKER_DEBUG").is_ok() { eprintln!("[worker] error: {e}"); }
+            events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WorkerEvent::Error(e));
+        }
+        it.state.errors.clear();
+        loop {
+            if stop_bg.load(std::sync::atomic::Ordering::SeqCst) { break; }
+            it.flush_due_timers(std::time::Instant::now(), 32);
+            it.drain_microtasks();
+            match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(data) => {
+                    let ev = it.make_obj_with(ObjKind::Plain, vec![
+                        ("type", Value::str("message")),
+                        ("data", Value::str(data)),
+                    ]);
+                    let mut handler = it.state.globals.get("onmessage");
+                    if !matches!(handler, Some(Value::Func(_))) {
+                        if let Some(Value::Obj(w)) = it.state.globals.get("window") {
+                            if let Some(h) = w.borrow().props.get("onmessage").cloned() { handler = Some(h); }
+                        }
+                    }
+                    if std::env::var("PRISM_WORKER_DEBUG").is_ok() { eprintln!("[worker] got msg handler={:?}", handler.as_ref().map(|h| matches!(h, Value::Func(_)))); }
+                    if let Some(f @ Value::Func(_)) = handler {
+                        if let Err(e) = it.call_value(f, vec![ev]) {
+                            if std::env::var("PRISM_WORKER_DEBUG").is_ok() { eprintln!("[worker] call error: {e}"); }
+                            events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WorkerEvent::Error(e));
+                        }
+                    }
+                    it.drain_microtasks();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    (tx_ret, events, stop)
 }
 
 #[cfg(test)]
