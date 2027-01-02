@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 5.9 万行 Rust**（44 个模块），P10 测试数：Linux 上 **192 个全部通过**、macOS 上 **193 个全部通过**，release 可执行文件约 5 MB。
+**约 6.0 万行 Rust**（45 个模块），P11 测试数：Linux 上 **193 个全部通过**、macOS 上 **193 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -66,6 +66,12 @@ cargo build --release
 **本轮 P9 字体能力**：
 - **可变字体与 WOFF2 CFF/CFF2**（新建 `varfont.rs`，扩展 `cff.rs`、`font.rs`、`paint.rs`、`layout.rs`、`session.rs`）：从零实现 OpenType 可变字体数据：`fvar`（轴与归一化）、`avar` 分段映射、ItemVariationStore / VarData 区域标量（短字/长字、DeltaSetIndexMap）、`HVAR` 字宽增量、`gvar` 字形增量（packed 点号与增量、共享/内嵌 peak 元组、中间区域、共享/私有 point numbers）以及 CFF2 的 VariationStore。`cff.rs` 新增 CFF2 读取（`Cff2Font`：32 位 CHARSTRING 索引、Top DICT 里的 vstore、FDArray/FDSelect），Type 2 解释器支持 CFF2 的 `vsindex` 与 `blend`（默认值与内联 delta 按区域标量加权）。`font.rs` 解析 `fvar`/`avar`/`gvar`/`HVAR`/`CFF2`，把 `gvar` 增量应用到 `glyf` 轮廓（简单与复合字形），按请求字重渲染 CFF2 轮廓，通过 HVAR 调整字宽；绘制/排版/测量路径改为传真实数值 `font-weight`（不再只是粗体开关），因此 `font-weight: 400..700` 对 `glyf` 与 CFF2 可变字体连续插值，WOFF2 包装的可变字体同样生效；字体本身带 `wght` 轴时不再做合成加粗。没有变体表的字体行为与之前完全一致。测试夹具 `tests/fixtures/{varbold.ttf,varbold.woff2,cff2.otf,cff2.woff2,cff.otf,cff.woff2}` 由 fontTools 生成，验证 TTF/WOFF2 与 CFF2/OTF 在字重 400 和 700 下的字形边界。
 - **P9 之后仍未做的（如实说明）**：GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。（HTTP/3 已在 P10 完成。）
+
+**本轮 P11 Linux AT-SPI 无障碍桥能力**（`src/a11y_atspi.rs`）：
+- 把 Onyx 的无障碍树（角色、可访问名称、值/描述、checked/expanded/disabled 状态）发布到 Linux 无障碍总线：应用根 `/org/a11y/atspi/accessible/root`、文档框架 `/org/a11y/atspi/accessible/1`、其后每个节点一条对象路径，并通过 `org.a11y.atspi.Socket.Embed` 向 `org.a11y.atspi.Registry` 注册。libdbus 运行时 `dlopen` 加载（无编译期依赖）；总线地址依次取 `AT_SPI_BUS_ADDRESS`、会话总线上 `org.a11y.Bus.GetAddress`、`DBUS_SESSION_BUS_ADDRESS`。
+- 已实现接口：`org.a11y.atspi.Accessible`（`GetChildAtIndex`/`GetChildren`/`GetRole`/`GetRoleName`/`GetLocalizedRoleName`/`GetState`/`GetAttributes`/`GetInterfaces`，属性 `Name`/`Description`/`Parent`/`Children`/`Role`/`Interfaces`/`ChildCount`）、`org.freedesktop.DBus.Properties`（`Get`/`GetAll`，`Set` 返回只读错误）、`Introspect`。GUI 每次渲染刷新快照；`PRISM_A11Y_BRIDGE=1 prism page.html` 可无窗口常驻供测试。
+- 实测：`dbus-run-session` 内用 D-Bus 客户端逐层查询通过：应用 → 文档框架 `Bridge Test` → heading `Hello World`、push button `Click me`、link `Link text`、check box `Agree`（含状态字）。
+- **仍未做（如实说明）**：AT-SPI 的 `Action`（DoAction 激活控件）/`Component`（坐标命中）/`Text` 接口与变更事件信号；macOS VoiceOver（NSAccessibility）与 Windows Narrator（UIA）读屏桥；GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。
 
 **本轮 P10 HTTP/3（QUIC v1）能力**：
 - **HTTP/3 客户端**（新建 `src/http3.rs` 约 1500 行，图/表数据在 `src/hpack_tables.rs`）：传输层 QUIC v1 全部自研——变长整数、Initial/Handshake/1-RTT 包加解密与包头保护（只有 TLS 1.3 握手与密钥派生交给 `rustls::quic`）、CRYPTO/STREAM/ACK/MAX_DATA/MAX_STREAMS/NEW_CONNECTION_ID/PATH_CHALLENGE/HANDSHAKE_DONE/CONNECTION_CLOSE 帧、按加密级别重组的 CRYPTO 与多流按偏移+FIN 重组、PTO 重传（300ms 起翻倍至 3s，最多 5 次）；HTTP/3 层有控制流 + SETTINGS（QPACK 动态表容量 0）、两条单向 QPACK 流、请求流上的 HEADERS/DATA/trailers/GOAWAY，QPACK 静态表 99 项（RFC 9204）+ 字面量名字/值编解码 + 自建 Huffman 解码树（RFC 7541 码表）。
@@ -340,7 +346,7 @@ DOM         : 413 元素 / 695 文本节点
 - 合成：光栅化与合成仍是 CPU/软件路线，P2 的合成器是页面位图缓存 + chrome-only 局部重绘，不是 Metal/Vulkan/OpenGL 硬件 GPU 光栅化。
 - 音视频：`<video>` 对 AVI（Motion-JPEG）和裸 MJPEG 用内置解码器（`vidnative.rs`，不依赖外部工具）；其它编码（H.264/HEVC/VP9/AV1）仍依赖外部 `ffmpeg`/`ffprobe`（没有内置解码器；未安装 ffmpeg 时回退 poster/占位 + 控制条；无硬件解码、字幕、全屏）；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
 - 扩展：MV3/MV2 manifest 的 `content_scripts`（`matches`、`exclude_matches`、`run_at`、多条 `js`/`css`）、旧式平铺 manifest、后台页/service worker 线程、`runtime` 消息（`sendMessage`/`onMessage`/`onInstalled`）、落盘的 `storage.local/sync/session`、`tabs.query/get`、`action` 徽标/标题/popup 状态、`permissions` 与 `i18n`，并按声明权限放行（具体范围见上面 P8 条目）。仍缺：`runtime.connect` 端口、`tabs.sendMessage` 到内容脚本、跨上下文 `storage.onChanged`、`scripting`/`webRequest`/`webNavigation`/`alarms`/`notifications`、声明式内容拦截、popup 页面渲染/`web_accessible_resources`、Chrome 商店打包。
-- 无障碍：已有 ARIA 树/角色/名称/值、JSON 导出、可见面板和基础 Tab/Enter 键盘导航，尚未接 VoiceOver/Narrator/AT-SPI 等平台读屏桥。
+- 无障碍：已有 ARIA 树/角色/名称/值、JSON 导出、可见面板和基础 Tab/Enter 键盘导航；Linux AT-SPI 桥已上线但只读（名称/角色/状态/父子导航/属性，暂无 Action、Component、Text 接口与变更事件），macOS VoiceOver 与 Windows Narrator 读屏桥尚未实现。
 - 更新：检查更新与自安装更新均已实现（`--check-update`、`--update`，菜单「检查更新」「安装更新」）；自更新会替换当前正在运行的可执行文件，需要对该文件有写权限，否则请用管理员权限或手动安装下载的安装包（Windows 通过安装包 `/S` 静默安装）；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
 - 真机验证：Linux `.deb` 在构建环境内解包/启动校验；Windows 安装包只做交叉编译，未在真实 Windows x64/arm64 机器上安装运行验证。
 - DPI：Windows 初始缩放与 Linux `Xft.dpi`/工具包环境变量已接入，尚未实现逐显示器热插拔/实时 DPI 变更。

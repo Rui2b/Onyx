@@ -3,6 +3,8 @@
 //! 流水线：抓取 → HTML 解析 → CSS 层叠 → 布局 → 绘制 → PNG
 
 mod a11y;
+#[cfg(target_os = "linux")]
+mod a11y_atspi;
 mod canvas;
 mod clipboard;
 mod css;
@@ -1941,6 +1943,12 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
 
     if std::env::var("PRISM_A11Y").is_ok() {
         println!("{}", a11y::to_json(&a11y::tree(&doc)));
+    }
+    // P11：Linux AT-SPI 桥调试/测试模式：载入页面后发布无障碍树并常驻等待读屏器查询
+    #[cfg(target_os = "linux")]
+    if std::env::var("PRISM_A11Y_BRIDGE").is_ok() {
+        a11y_atspi::publish(&doc);
+        a11y_atspi::serve_forever();
     }
     if o.dump_dom {
         let mut s = String::new();

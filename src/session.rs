@@ -3098,6 +3098,8 @@ impl Session {
 
     /// 真正画一帧：页面 → 合成画布（标签栏 / 地址栏 / 滚动条 / 提示）
     pub fn render(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        crate::a11y_atspi::publish(&self.tabs[self.active].page.doc);
         if !self.dirty {
             return Ok(());
         }
