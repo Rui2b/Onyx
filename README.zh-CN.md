@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 5.7 万行 Rust**（42 个模块），P9 测试数：Linux 上 **187 个全部通过**、macOS 上 **188 个全部通过**，release 可执行文件约 5 MB。
+**约 5.9 万行 Rust**（44 个模块），P10 测试数：Linux 上 **192 个全部通过**、macOS 上 **193 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -65,12 +65,18 @@ cargo build --release
 
 **本轮 P9 字体能力**：
 - **可变字体与 WOFF2 CFF/CFF2**（新建 `varfont.rs`，扩展 `cff.rs`、`font.rs`、`paint.rs`、`layout.rs`、`session.rs`）：从零实现 OpenType 可变字体数据：`fvar`（轴与归一化）、`avar` 分段映射、ItemVariationStore / VarData 区域标量（短字/长字、DeltaSetIndexMap）、`HVAR` 字宽增量、`gvar` 字形增量（packed 点号与增量、共享/内嵌 peak 元组、中间区域、共享/私有 point numbers）以及 CFF2 的 VariationStore。`cff.rs` 新增 CFF2 读取（`Cff2Font`：32 位 CHARSTRING 索引、Top DICT 里的 vstore、FDArray/FDSelect），Type 2 解释器支持 CFF2 的 `vsindex` 与 `blend`（默认值与内联 delta 按区域标量加权）。`font.rs` 解析 `fvar`/`avar`/`gvar`/`HVAR`/`CFF2`，把 `gvar` 增量应用到 `glyf` 轮廓（简单与复合字形），按请求字重渲染 CFF2 轮廓，通过 HVAR 调整字宽；绘制/排版/测量路径改为传真实数值 `font-weight`（不再只是粗体开关），因此 `font-weight: 400..700` 对 `glyf` 与 CFF2 可变字体连续插值，WOFF2 包装的可变字体同样生效；字体本身带 `wght` 轴时不再做合成加粗。没有变体表的字体行为与之前完全一致。测试夹具 `tests/fixtures/{varbold.ttf,varbold.woff2,cff2.otf,cff2.woff2,cff.otf,cff.woff2}` 由 fontTools 生成，验证 TTF/WOFF2 与 CFF2/OTF 在字重 400 和 700 下的字形边界。
-- **这一轮清单里仍然没做的（如实说明）**：HTTP/3（QUIC）、GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。
+- **P9 之后仍未做的（如实说明）**：GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。（HTTP/3 已在 P10 完成。）
+
+**本轮 P10 HTTP/3（QUIC v1）能力**：
+- **HTTP/3 客户端**（新建 `src/http3.rs` 约 1500 行，图/表数据在 `src/hpack_tables.rs`）：传输层 QUIC v1 全部自研——变长整数、Initial/Handshake/1-RTT 包加解密与包头保护（只有 TLS 1.3 握手与密钥派生交给 `rustls::quic`）、CRYPTO/STREAM/ACK/MAX_DATA/MAX_STREAMS/NEW_CONNECTION_ID/PATH_CHALLENGE/HANDSHAKE_DONE/CONNECTION_CLOSE 帧、按加密级别重组的 CRYPTO 与多流按偏移+FIN 重组、PTO 重传（300ms 起翻倍至 3s，最多 5 次）；HTTP/3 层有控制流 + SETTINGS（QPACK 动态表容量 0）、两条单向 QPACK 流、请求流上的 HEADERS/DATA/trailers/GOAWAY，QPACK 静态表 99 项（RFC 9204）+ 字面量名字/值编解码 + 自建 Huffman 解码树（RFC 7541 码表）。
+- **接入 `src/net.rs`**：任何响应带 `alt-svc: h3=…` 就按主机缓存（认 `ma=`，上限 7 天），下次同主机请求优先走 HTTP/3；`PRISM_HTTP3=1` 对所有 HTTPS 强制先试 H3，`PRISM_HTTP3_HOSTS=host[:port],…` 显式指定主机，`PRISM_HTTP3=0` 关闭；任何失败（含 60 秒失败负缓存）自动回退 TCP 的 HTTP/2 / HTTP/1.1，Cookie、gzip/deflate 解压与 TCP 路径一致。
+- **实测**：本机起 `aioquic` HTTP/3 服务器联调通过：`GET /`（200）、`GET /hdr`（自定义响应头，含 Huffman 编码的名字/值与 Set-Cookie）、`GET /big`（64 KiB 正文跨包重组）、`POST /echo`（请求体与请求头回显），另加一条走 `net::fetch` 的端到端集成测试。
+- **这一轮清单里仍然没做的（如实说明）**：GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。
 
 **本轮 P8 能力**：
 - **WebExtension 收口**（`extensions.rs`、`extwe.rs`、`js.rs`、`main.rs`）：自己写的小 JSON 解析器读 MV3/MV2 manifest，权限拆成 API 权限与主机权限（MV2 写在 `permissions` 里的主机匹配会挪进主机权限）；`content_scripts` 支持 `matches`、`exclude_matches`、多条 `js`/`css` 和三个注入时机（`document_start` 在页面脚本前、`document_end` 在页面脚本后 load 前、`document_idle` 在 load 事件后）；旧的平铺 `matches/js/css` 写法继续可用（按完全信任处理，自动授予 `storage`/`tabs`/`action`）。每个扩展的后台页 / service worker 跑在独立的 Onyx JS 解释器线程（支持 `background.service_worker`、`background.scripts`、`background.page` 及页面里的本地 `<script src>` 列表）；兼容层提供 `chrome.runtime`（`id`、`getManifest`、`getURL`、`getPlatformInfo`、`sendMessage`、`onMessage`、`onInstalled`、`connect` 桩）、`chrome.storage.local/sync/session`（`get/set/remove/clear`，按扩展落盘成 JSON：`PRISM_EXT_STORAGE_DIR` 或 `~/.prism-ext-storage/<id>.json`）、`chrome.tabs.query/get`（当前标签）、`chrome.action`/`chrome.browserAction`（`setBadgeText`、`setBadgeBackgroundColor`、`setTitle`、`setPopup` 及读取方法、`onClicked`）、`chrome.permissions.contains/getAll/request/remove`、`chrome.i18n.getMessage/getUILanguage`；API 调用按声明的权限放行。内容脚本 `runtime.sendMessage` 能到后台 `onMessage` 并把 `sendResponse` 的值带回来；后台首次启动会派发一次 `onInstalled`。**没做的**：`runtime.connect` 端口、`tabs.sendMessage` 发给内容脚本、跨上下文的 `storage.onChanged` 通知、`scripting`、`webRequest`、`webNavigation`、`alarms`、`notifications`、`declarativeNetRequest`、扩展 popup 页面渲染 / `web_accessible_resources`、Chrome 商店 CRX 打包。
 - **内置视频解码器**（`vidnative.rs`）：自研 AVI（RIFF）解复用（扫 `hdrl`/`strl`/`movi`，读 `avih`/`strh`/`strf`，支持 `rec ` 列表）+ Motion-JPEG（`MJPG`/`JPEG`/`dmb1`）帧解码，复用自研 JPEG 解码器；另支持裸 MJPEG 文件（按 SOI..EOI 切帧）；按流 scale/rate 选帧、内置时长解析（不用 ffprobe）、双线性缩到 320×180。AVI/MJPEG 视频不再需要系统 `ffmpeg`；H.264/HEVC/VP9/AV1 仍回退 ffmpeg。
-- **这一轮清单里仍然没做的（如实说明）**：HTTP/3（QUIC）、GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码、WOFF2 CFF/CFF2 与可变字体轴。
+- **P8 这一轮之后仍然没做的（如实说明，后续 P9/P10 已补上字体与 HTTP/3）**：GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。
 
 **本轮 P7 能力**：
 - **WebGL 1.0 软件实现**：`<canvas>.getContext('webgl')` 可用，新建 `src/webgl.rs`：自研 GLSL ES 1.0 子集解释器（attribute/uniform/varying、vec/mat 类型与 swizzle、常用内置函数含 `texture2D`、用户函数、if/for/while/三目/复合赋值）+ 纯 Rust 软件光栅器（TRIANGLES / STRIP / FAN / POINTS、深度测试 8 种函数、裁剪框、剔除面、混合因子表、NEAREST/LINEAR 采样与 3 种 wrap、`readPixels`、`drawArrays`/`drawElements`、类型化数组、约 200 个 GL 常量）；画好的位图与 Canvas 2D 一样交给布局/绘制层上屏。没做：FBO/renderbuffer、模板缓冲、立方体/3D/压缩纹理、扩展（`getExtension` 恒为 null）、mipmap 生成、LINES 图元、GLSL 预处理器宏；片元是逐像素解释执行，没有 GPU 加速，所以慢。
@@ -338,7 +344,7 @@ DOM         : 413 元素 / 695 文本节点
 - 更新：检查更新与自安装更新均已实现（`--check-update`、`--update`，菜单「检查更新」「安装更新」）；自更新会替换当前正在运行的可执行文件，需要对该文件有写权限，否则请用管理员权限或手动安装下载的安装包（Windows 通过安装包 `/S` 静默安装）；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
 - 真机验证：Linux `.deb` 在构建环境内解包/启动校验；Windows 安装包只做交叉编译，未在真实 Windows x64/arm64 机器上安装运行验证。
 - DPI：Windows 初始缩放与 Linux `Xft.dpi`/工具包环境变量已接入，尚未实现逐显示器热插拔/实时 DPI 变更。
-- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；ES Modules 已实现（按值快照绑定，无裸模块名/import map/顶层 await）；TLS 连接会在 ALPN 协商出 `h2` 时自动使用自研 HTTP/2 客户端（每请求一条连接，不做多路复用与服务器推送）；仍没有 HTTP/3（QUIC）；Service Worker 目前只拦截页面 `fetch()`（不派发 install/activate 事件，不支持 navigation preload、后台同步/推送与 `clients` 枚举，worker 线程活到进程退出或作用域被重新注册为止）；WebGL 1.0 是软件子集实现（见 P7 条目），速度慢；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
+- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；ES Modules 已实现（按值快照绑定，无裸模块名/import map/顶层 await）；TLS 连接会在 ALPN 协商出 `h2` 时自动使用自研 HTTP/2 客户端（每请求一条连接，不做多路复用与服务器推送）；服务器通告 `alt-svc: h3`（或 `PRISM_HTTP3=1` 强制）时优先走自研 HTTP/3（QUIC v1，TLS 1.3 由 rustls 完成），任何失败自动回退 TCP 的 HTTP/2/HTTP/1.1（每请求一条 QUIC 连接，不支持 0-RTT、连接迁移，QPACK 动态表关闭）；Service Worker 目前只拦截页面 `fetch()`（不派发 install/activate 事件，不支持 navigation preload、后台同步/推送与 `clients` 枚举，worker 线程活到进程退出或作用域被重新注册为止）；WebGL 1.0 是软件子集实现（见 P7 条目），速度慢；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
 - Canvas：2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText；WebGL 只有上面 P7 的软件 1.0 子集，没有硬件加速。
 - **`.pkg` 的 `Bom` 索引**：`Installer.app` 需要它，Linux 侧生成不了；在 macOS 上用 `mkbom` 对定版二进制生成后 `--make-pkg <out.pkg> --bom <bom>` 即可打出能双击装的 flat package（不带 `--bom` 的包只能被 `xar`/`pkgutil` 展开）。
 - 压缩只支持 gzip/deflate（不支持 brotli）。

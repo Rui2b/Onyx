@@ -14,6 +14,10 @@ mod gif;
 mod js;
 mod jsmod;
 mod html;
+#[cfg(feature = "tls")]
+mod hpack_tables;
+#[cfg(feature = "tls")]
+mod http3;
 mod http2;
 mod jpeg;
 mod cff;

@@ -146,30 +146,52 @@ fn tls_connect(host: &str, port: u16) -> Result<Stream, String> {
 }
 
 /// 读取系统 CA 包（PEM），这样企业代理/自签根也能被浏览器信任。
+/// 解析 PEM 里的全部证书（供系统根证书与 PRISM_CA_FILE 使用）。
 #[cfg(feature = "tls")]
-fn load_system_roots(store: &mut rustls::RootCertStore) -> usize {
+pub(crate) fn parse_pem_certs(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    let mut ders = Vec::new();
+    for block in pem.split("-----BEGIN CERTIFICATE-----").skip(1) {
+        let body: String = block.chars().take_while(|c| *c != '-').collect();
+        let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(der) = base64_decode(&clean) {
+            ders.push(rustls::pki_types::CertificateDer::from(der));
+        }
+    }
+    ders
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn load_system_roots(store: &mut rustls::RootCertStore) -> usize {
     let paths = [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
         "/etc/ssl/cert.pem",
         "/usr/local/share/ca-certificates/ca-certificates.crt",
     ];
+    let mut n = 0;
     for p in paths {
         if let Ok(pem) = std::fs::read_to_string(p) {
-            let mut ders = Vec::new();
-            for block in pem.split("-----BEGIN CERTIFICATE-----").skip(1) {
-                let body: String = block.chars().take_while(|c| *c != '-').collect();
-                let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-                if let Some(der) = base64_decode(&clean) {
-                    ders.push(rustls::pki_types::CertificateDer::from(der));
-                }
-            }
+            let ders = parse_pem_certs(&pem);
             if !ders.is_empty() {
-                return store.add_parsable_certificates(ders).0;
+                n += store.add_parsable_certificates(ders).0;
+                break;
             }
         }
     }
-    0
+    // 额外根证书（企业代理 / 本地测试）：PRISM_CA_FILE=/path/to/ca.pem
+    if let Ok(path) = std::env::var("PRISM_CA_FILE") {
+        if let Ok(pem) = std::fs::read_to_string(&path) {
+            let ders = parse_pem_certs(&pem);
+            let mut added = 0;
+            for d in ders {
+                if store.add(d).is_ok() {
+                    added += 1;
+                }
+            }
+            n += added;
+        }
+    }
+    n
 }
 
 /// 标准 base64 编码（自研，无依赖）。
@@ -1006,6 +1028,8 @@ fn fetch_request(
                 }
             }
         }
+        // P10：记录服务器通告的 alt-svc（h3=...），下次同主机请求优先走 HTTP/3
+        note_alt_svc(&current, &resp.headers);
         // 跨源 fetch 的响应必须带匹配的 ACAO 才允许页面读取
         if cross {
             let acao = resp.header("access-control-allow-origin").unwrap_or("");
@@ -1018,6 +1042,205 @@ fn fetch_request(
     }
 }
 
+// ---------------------------------------------------------------- P10：alt-svc / HTTP/3 选择
+
+struct AltSvcEntry {
+    port: u16,
+    host_override: Option<String>,
+    expires: std::time::Instant,
+}
+
+fn alt_svc_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, AltSvcEntry>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, AltSvcEntry>>> =
+        std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn h3_fail_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 解析响应的 `alt-svc` 头。只认 h3 / h3-29 这类 HTTP/3 协议标识，且不跨主机。
+fn note_alt_svc(url: &Url, headers: &[(String, String)]) {
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("alt-svc") {
+            continue;
+        }
+        let key = format!("{}:{}", url.host, url.port);
+        for item in v.split(',') {
+            let item = item.trim();
+            let Some((proto, rest)) = item.split_once('=') else { continue };
+            let proto = proto.trim();
+            if proto != "h3" && !proto.starts_with("h3-") {
+                continue;
+            }
+            let val = rest.split(';').next().unwrap_or("").trim().trim_matches('"');
+            if val.is_empty() || val.eq_ignore_ascii_case("clear") {
+                continue;
+            }
+            // val 形如 ":443" 或 "host:443"（IPv6 可能是 "[::1]:443"）
+            let (host_override, port) = match val.rsplit_once(':') {
+                Some((h, p)) => {
+                    let Ok(port) = p.parse::<u16>() else { continue };
+                    let h = h.trim().trim_start_matches('[').trim_end_matches(']');
+                    (if h.is_empty() || h.eq_ignore_ascii_case(&url.host) { None } else { Some(h.to_string()) }, port)
+                }
+                None => (None, 443),
+            };
+            let mut ma = 86400u64;
+            for part in item.split(';').skip(1) {
+                let part = part.trim();
+                if let Some(rest) = part.strip_prefix("ma=") {
+                    if let Ok(n) = rest.trim().parse::<u64>() {
+                        ma = n.clamp(1, 7 * 86400);
+                    }
+                }
+            }
+            if let Ok(mut c) = alt_svc_cache().lock() {
+                c.insert(
+                    key.clone(),
+                    AltSvcEntry { port, host_override, expires: std::time::Instant::now() + std::time::Duration::from_secs(ma) },
+                );
+            }
+            return;
+        }
+    }
+}
+
+/// 判断本次请求要不要尝试 HTTP/3；返回 (连接主机, 端口)。
+fn h3_candidate(url: &Url) -> Option<(String, u16)> {
+    if let Ok(v) = std::env::var("PRISM_HTTP3") {
+        if v == "0" || v.eq_ignore_ascii_case("off") {
+            return None;
+        }
+    }
+    let host = url.host.clone();
+    // 显式主机列表：PRISM_HTTP3_HOSTS=example.com,foo.bar:8443
+    if let Ok(list) = std::env::var("PRISM_HTTP3_HOSTS") {
+        for ent in list.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+            let (h, p) = match ent.rsplit_once(':') {
+                Some((h, p)) => (h.trim(), p.trim().parse::<u16>().unwrap_or(443)),
+                None => (ent, 443),
+            };
+            if h.eq_ignore_ascii_case(&host) {
+                return Some((host, p));
+            }
+        }
+    }
+    let key = format!("{}:{}", url.host, url.port);
+    let forced = std::env::var("PRISM_HTTP3").map(|v| v == "1" || v.eq_ignore_ascii_case("on")).unwrap_or(false);
+    // 最近 60 秒内失败过的主机不反复重试
+    if let Ok(fc) = h3_fail_cache().lock() {
+        if let Some(t) = fc.get(&key) {
+            if t.elapsed() < std::time::Duration::from_secs(60) {
+                return None;
+            }
+        }
+    }
+    if forced {
+        return Some((host, url.port));
+    }
+    if let Ok(cache) = alt_svc_cache().lock() {
+        if let Some(e) = cache.get(&key) {
+            if e.expires > std::time::Instant::now() {
+                let h = e.host_override.clone().unwrap_or_else(|| host.clone());
+                return Some((h, e.port));
+            }
+        }
+    }
+    None
+}
+
+fn note_h3_failure(key: &str) {
+    if let Ok(mut c) = h3_fail_cache().lock() {
+        c.insert(key.to_string(), std::time::Instant::now());
+    }
+}
+
+fn fetch_once_h3(
+    url: &Url,
+    want: Option<&str>,
+    method: &str,
+    body: Option<&[u8]>,
+    headers: &[(String, String)],
+    send_cookies: bool,
+    h3_host: &str,
+    h3_port: u16,
+) -> Result<Response, String> {
+    let mut hdrs: Vec<(String, String)> = headers.to_vec();
+    fn has(h: &[(String, String)], n: &str) -> bool {
+        h.iter().any(|(k, _)| k.eq_ignore_ascii_case(n))
+    }
+    if !has(&hdrs, "accept") {
+        hdrs.push((
+            "accept".into(),
+            want.unwrap_or("text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8").to_string(),
+        ));
+    }
+    if !has(&hdrs, "accept-encoding") {
+        hdrs.push(("accept-encoding".into(), "gzip".into()));
+    }
+    if send_cookies {
+        let ck = cookie_header_for_url(url);
+        if !ck.is_empty() && !has(&hdrs, "cookie") {
+            hdrs.push(("cookie".into(), ck));
+        }
+    }
+    let t_h3 = std::time::Instant::now();
+    let r = crate::http3::request(
+        h3_host,
+        h3_port,
+        method,
+        &url.scheme,
+        &url.host_header(),
+        &url.request_target(),
+        &hdrs,
+        body,
+        std::time::Duration::from_secs(20),
+    )?;
+    if std::env::var("PRISM_H3_DEBUG").is_ok() {
+        eprintln!("[h3] {} {} → {} ({} B, {:?})", method, url.display(), r.status, r.body.len(), t_h3.elapsed());
+    }
+    let mut out_headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in r.headers {
+        let low = k.to_ascii_lowercase();
+        if low == "set-cookie" {
+            store_set_cookie(url, &v);
+        }
+        out_headers.push((low, v));
+    }
+    let mut resp_body = r.body;
+    let encoding = out_headers
+        .iter()
+        .find(|(k, _)| k == "content-encoding")
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if encoding.contains("gzip") {
+        if let Some(g) = gunzip(&resp_body) {
+            resp_body = g;
+        }
+    } else if encoding.contains("deflate") {
+        if let Ok(d) = crate::deflate::zlib_decompress(&resp_body) {
+            resp_body = d;
+        } else if let Ok(d) = inflate(&resp_body) {
+            resp_body = d;
+        }
+    }
+    Ok(Response { status: r.status, headers: out_headers, body: resp_body, url: url.clone() })
+}
+
+#[cfg(test)]
+pub(crate) fn note_alt_svc_for_test(url: &Url, headers: &[(String, String)]) {
+    note_alt_svc(url, headers);
+}
+
+#[cfg(test)]
+pub(crate) fn h3_candidate_for_test(url: &Url) -> Option<(String, u16)> {
+    h3_candidate(url)
+}
+
 fn fetch_once(
     url: &Url,
     want: Option<&str>,
@@ -1028,6 +1251,25 @@ fn fetch_once(
 ) -> Result<Response, String> {
     let prof = std::env::var("PRISM_TLS_DEBUG").is_ok();
     let t_open = std::time::Instant::now();
+    // P10：HTTP/3（QUIC）。PRISM_HTTP3=0 关闭；=1 对所有 https 强制优先尝试；
+    // 未设置时仅在缓存了服务器的 alt-svc: h3 通告（或 PRISM_HTTP3_HOSTS 指定）时尝试；
+    // 任何失败都自动回退到 TCP 的 HTTP/2 / HTTP/1.1。
+    if url.scheme == "https" {
+        if let Some((h3_host, h3_port)) = h3_candidate(url) {
+            match fetch_once_h3(url, want, method, body, headers, send_cookies, &h3_host, h3_port) {
+                Ok(r) => {
+                    note_alt_svc(url, &r.headers);
+                    return Ok(r);
+                }
+                Err(e) => {
+                    note_h3_failure(&format!("{}:{}", url.host, url.port));
+                    if std::env::var("PRISM_H3_DEBUG").is_ok() {
+                        eprintln!("[h3] {} {} 失败，回退 TCP: {e}", method, url.display());
+                    }
+                }
+            }
+        }
+    }
     let mut stream = open_stream(url)?;
     let open_ms = t_open.elapsed().as_millis();
     // P6：服务器通过 ALPN 选中 h2 → 走自研 HTTP/2 客户端（否则继续 HTTP/1.1）
