@@ -2093,6 +2093,10 @@ pub struct JsState {
     workers: HashMap<u64, WorkerJs>,
     worker_listeners: HashMap<u64, HashMap<String, Vec<Value>>>,
     next_worker_id: u64,
+    /// P5：ES module 缓存（模块 id → 命名空间对象）与当前模块栈（解析相对 import 用）
+    modules: HashMap<String, Value>,
+    module_stack: Vec<String>,
+    module_inline_seq: u64,
 }
 
 struct WsJs {
@@ -2168,6 +2172,9 @@ impl JsState {
             workers: HashMap::new(),
             worker_listeners: HashMap::new(),
             next_worker_id: 1,
+            modules: HashMap::new(),
+            module_stack: Vec::new(),
+            module_inline_seq: 1,
         }
     }
 }
@@ -2623,6 +2630,15 @@ impl<'h> Interp<'h> {
         self.globals.declare("Date", date_obj);
         let fetch = self.native("fetch", 1);
         self.globals.declare("fetch", fetch);
+        // P5：ES module 运行时入口（import/export 经 jsmod::transform 静态改写后调用）
+        let imp = self.native("__prism_import", 1);
+        self.globals.declare("__prism_import", imp);
+        let dimp = self.native("__prism_dynamic_import", 1);
+        self.globals.declare("__prism_dynamic_import", dimp);
+        let imeta = self.native("__prism_import_meta", 0);
+        self.globals.declare("__prism_import_meta", imeta);
+        let estar = self.native("__prism_export_star", 2);
+        self.globals.declare("__prism_export_star", estar);
         // Array 全局：isArray / from / of
         let is_array = self.native("Array.isArray", 1);
         let arr_from = self.native("Array.from", 1);
@@ -2988,6 +3004,36 @@ impl<'h> Interp<'h> {
         borrowed.props.get(key).cloned().unwrap_or(Value::Undef)
     }
 
+    /// P5：element.part（DOMTokenList 风格）的 add/remove/toggle/contains 实现
+    fn part_token_op(&mut self, op: &str, tok: &str) -> Value {
+        let owner = match &self.this_val {
+            Some(Value::Obj(o)) => o.borrow().props.get("__owner").map(|v| v.to_num() as usize),
+            _ => None,
+        };
+        let Some(id) = owner else { return Value::Bool(false) };
+        let cur = self.host.get_attr(id, "part").unwrap_or_default();
+        let mut parts: Vec<String> = cur.split_whitespace().map(|x| x.to_string()).collect();
+        let had = parts.iter().any(|x| x == tok);
+        match op {
+            "add" => {
+                if !had { parts.push(tok.to_string()); }
+            }
+            "remove" => parts.retain(|x| x != tok),
+            "toggle" => {
+                if had { parts.retain(|x| x != tok); } else { parts.push(tok.to_string()); }
+            }
+            _ => {}
+        }
+        if op != "contains" {
+            self.host.set_attr(id, "part", &parts.join(" "));
+        }
+        match op {
+            "contains" => Value::Bool(had),
+            "toggle" => Value::Bool(!had),
+            _ => Value::Undef,
+        }
+    }
+
     fn native(&mut self, name: &'static str, arity: usize) -> Value {
         Value::Func(Rc::new(Func {
             name: name.to_string(),
@@ -3005,6 +3051,94 @@ impl<'h> Interp<'h> {
 
     pub fn set_current_script(&mut self, url: Option<String>) {
         self.current_script = url;
+    }
+
+    // ------------------------------------------------------------ P5: ES Modules
+
+    fn page_url_for_modules(&self) -> String {
+        PAGE_URL.with(|p| p.borrow().clone())
+            .or_else(|| self.base_url.clone())
+            .unwrap_or_default()
+    }
+
+    /// 当前模块（栈顶）或页面脚本的参照地址，用于解析相对 import
+    fn module_referrer(&self) -> Option<String> {
+        if let Some(top) = self.module_stack.last() {
+            return Some(top.clone());
+        }
+        let s = self.current_script.clone();
+        if s.as_deref().map(|x| x.starts_with("http://") || x.starts_with("https://")).unwrap_or(false) {
+            return s;
+        }
+        None
+    }
+
+    fn load_module(&mut self, spec: &str, referrer: Option<&str>) -> Result<Value, String> {
+        let page_url = self.page_url_for_modules();
+        let http_base = self.base_url.clone();
+        let (id, src) = crate::jsmod::resolve_and_read(spec, referrer, &page_url, http_base.as_deref())?;
+        self.module_by_id(&id, &src)
+    }
+
+    fn module_by_id(&mut self, id: &str, src: &str) -> Result<Value, String> {
+        if let Some(ns) = self.modules.get(id) {
+            return Ok(ns.clone());
+        }
+        let ns = self.make_obj_with(ObjKind::Plain, vec![("__esModule", Value::Bool(true))]);
+        // 先登记再执行：循环依赖时对方拿到的是同一个（可能还没填完的）命名空间对象
+        self.modules.insert(id.to_string(), ns.clone());
+        let rw = crate::jsmod::transform(src).map_err(|e| format!("模块 {id} 语法错误: {e}"))?;
+        if let Err(e) = self.exec_module_body(id, &rw.code, ns.clone()) {
+            self.errors.push(format!("模块 {id}: {e}"));
+            self.host.fail(&e);
+        }
+        Ok(ns)
+    }
+
+    fn exec_module_body(&mut self, id: &str, code: &str, ns: Value) -> Result<(), String> {
+        let toks = tokenize(code)?;
+        let mut p = Parser { toks, pos: 0 };
+        let prog = p.program()?;
+        let env = Env::new_func(Some(self.globals.clone()));
+        env.declare("__prism_exports", ns);
+        self.module_stack.push(id.to_string());
+        self.hoist(&prog, &env);
+        self.hoist_vars(&prog, &env);
+        let saved_this = self.this_val.take();
+        self.this_val = Some(Value::Undef);
+        let r = self.exec_block(&prog, &env);
+        self.this_val = saved_this;
+        self.module_stack.pop();
+        self.drain_microtasks();
+        match r {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 执行 `<script type="module">`：src 传入的是脚本原始地址属性（内联为 None）
+    pub fn run_module(&mut self, src: &str, url: Option<&str>) {
+        self.ensure_history();
+        canvas_reset();
+        let page_url = self.page_url_for_modules();
+        let id = match url {
+            Some(u) => crate::jsmod::entry_id(u, &page_url, self.base_url.as_deref()),
+            None => {
+                let n = self.module_inline_seq;
+                self.module_inline_seq += 1;
+                format!("{page_url}#inline{n}")
+            }
+        };
+        if self.modules.contains_key(&id) {
+            return;
+        }
+        if let Err(e) = self.module_by_id(&id, src) {
+            self.errors.push(e.clone());
+            self.host.fail(&e);
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.publish_canvases();
     }
 
     pub fn run_script(&mut self, src: &str) {
@@ -4140,6 +4274,62 @@ impl<'h> Interp<'h> {
                                 Some((cid, true)) => self.element(cid),
                                 _ => Value::Null,
                             }
+                        }
+                        // P5：shadow DOM slot / part API
+                        "slot" => Value::str(self.host.get_attr(id, "slot").unwrap_or_default()),
+                        "assignedSlot" => {
+                            // 被分配的节点已经搬进 <slot>，父节点就是它所属的槽位；
+                            // 还没投影过的节点则沿祖先找到影子宿主的槽位分配表
+                            if let Some(p) = self.host.parent_node(id) {
+                                if self.host.tag(p) == "slot" {
+                                    return self.element(p);
+                                }
+                            }
+                            let mut cur = self.host.parent_node(id);
+                            let mut depth = 0;
+                            while let Some(n) = cur {
+                                if self.host.get_attr(n, "data-prism-shadow-host").is_some() {
+                                    // 宿主自己的 shadow root 里查分配表
+                                    let mut stack = self.host.child_nodes(n);
+                                    while let Some(x) = stack.pop() {
+                                        if self.host.tag(x) == "slot" {
+                                            if let Some(ids) = self.host.get_attr(x, "data-prism-assigned-ids") {
+                                                if ids.split(',').any(|t| t.trim() == id.to_string()) {
+                                                    return self.element(x);
+                                                }
+                                            }
+                                        }
+                                        stack.extend(self.host.child_nodes(x));
+                                    }
+                                }
+                                cur = self.host.parent_node(n);
+                                depth += 1;
+                                if depth > 64 { break; }
+                            }
+                            Value::Null
+                        }
+                        "assignedNodes" => self.native("element.assignedNodes", 0),
+                        "assignedElements" => self.native("element.assignedElements", 0),
+                        "part" => {
+                            let owner = self.element(id);
+                            let add = self.native("element.partAdd", 1);
+                            let remove = self.native("element.partRemove", 1);
+                            let toggle = self.native("element.partToggle", 1);
+                            let contains = self.native("element.partContains", 1);
+                            let tostring = self.native("element.partString", 0);
+                            self.make_obj_with(
+                                ObjKind::Plain,
+                                vec![
+                                    ("__owner", Value::Num(id as f64)),
+                                    ("__el", owner),
+                                    ("add", add),
+                                    ("remove", remove),
+                                    ("toggle", toggle),
+                                    ("contains", contains),
+                                    ("toString", tostring),
+                                    ("value", Value::str(self.host.get_attr(id, "part").unwrap_or_default())),
+                                ],
+                            )
                         }
                         "attachShadow" => self.native("element.attachShadow", 1),
                         "cloneNode" => self.native("element.cloneNode", 1),
@@ -6970,6 +7160,60 @@ impl<'h> Interp<'h> {
                 let v = self.custom_elements.get(&name).cloned().unwrap_or(Value::Undef);
                 Ok(self.make_promise(v))
             }
+            "element.assignedNodes" => {
+                let Some(slot) = self.this_node() else { return Ok(Self::make_array(&[])); };
+                let mut ids: Vec<usize> = Vec::new();
+                if self.host.tag(slot) == "slot" {
+                    if let Some(v) = self.host.get_attr(slot, "data-prism-assigned-ids") {
+                        for t in v.split(',') {
+                            if let Ok(n) = t.trim().parse::<usize>() { ids.push(n); }
+                        }
+                    }
+                }
+                let func = Self::arg(&args, 0).truthy();
+                let nodes: Vec<Value> = ids.into_iter().map(|n| self.element(n)).collect();
+                // { flatten: true } 会把节点的子节点也展开放进来（本引擎不做嵌套 slot 展平，仅返回直接分配节点）
+                let _ = func;
+                let arr = Self::make_array(&nodes);
+                Ok(arr)
+            }
+            "element.assignedElements" => {
+                let Some(slot) = self.this_node() else { return Ok(Self::make_array(&[])); };
+                let mut ids: Vec<usize> = Vec::new();
+                if self.host.tag(slot) == "slot" {
+                    if let Some(v) = self.host.get_attr(slot, "data-prism-assigned-ids") {
+                        for t in v.split(',') {
+                            if let Ok(n) = t.trim().parse::<usize>() { ids.push(n); }
+                        }
+                    }
+                }
+                let elem_ids: Vec<usize> = ids.into_iter().filter(|&n| self.host.node_type(n) == 1).collect();
+                let elems: Vec<Value> = elem_ids.into_iter().map(|n| self.element(n)).collect();
+                Ok(Self::make_array(&elems))
+            }
+            "element.partAdd" => {
+                let tok = Self::arg(&args, 0).to_js_string();
+                Ok(self.part_token_op("add", &tok))
+            }
+            "element.partRemove" => {
+                let tok = Self::arg(&args, 0).to_js_string();
+                Ok(self.part_token_op("remove", &tok))
+            }
+            "element.partToggle" => {
+                let tok = Self::arg(&args, 0).to_js_string();
+                Ok(self.part_token_op("toggle", &tok))
+            }
+            "element.partContains" => {
+                let tok = Self::arg(&args, 0).to_js_string();
+                Ok(self.part_token_op("contains", &tok))
+            }
+            "element.partString" => {
+                let owner = match &self.this_val {
+                    Some(Value::Obj(o)) => o.borrow().props.get("__owner").map(|v| v.to_num() as usize),
+                    _ => None,
+                };
+                Ok(Value::str(owner.and_then(|id| self.host.get_attr(id, "part")).unwrap_or_default()))
+            }
             "element.attachShadow" => {
                 let Some(host_id) = self.this_node() else { return Ok(Value::Null); };
                 let open = match args.get(0) {
@@ -8273,6 +8517,53 @@ impl<'h> Interp<'h> {
                 let r = self.call_value(f, rest);
                 self.this_val = saved;
                 r
+            }
+            // ---- P5：ES module 运行时 ----
+            "__prism_import" => {
+                let spec = Self::arg(&args, 0).to_js_string();
+                let referrer = self.module_referrer();
+                self.load_module(&spec, referrer.as_deref())
+            }
+            "__prism_dynamic_import" => {
+                let spec = Self::arg(&args, 0).to_js_string();
+                let referrer = self.module_referrer();
+                match self.load_module(&spec, referrer.as_deref()) {
+                    Ok(ns) => Ok(self.make_promise(ns)),
+                    Err(e) => {
+                        self.errors.push(format!("动态 import 失败: {e}"));
+                        // 返回已拒绝的 Promise，避免页面脚本同步崩溃
+                        let p = self.make_deferred_promise();
+                        let settler = self.make_settler(p.clone(), true);
+                        let _ = self.call_value(settler, vec![Value::str(e)]);
+                        Ok(p)
+                    }
+                }
+            }
+            "__prism_import_meta" => {
+                let url = self.module_stack.last().cloned().unwrap_or_default();
+                let o = self.make_obj_with(
+                    ObjKind::Plain,
+                    vec![("url", Value::str(url))],
+                );
+                Ok(o)
+            }
+            "__prism_export_star" => {
+                let target = Self::arg(&args, 0);
+                let source = Self::arg(&args, 1);
+                let props: Vec<(String, Value)> = match &source {
+                    Value::Obj(s) => s.borrow().props.iter()
+                        .filter(|(k, _)| k.as_str() != "default" && k.as_str() != "__esModule")
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if let Value::Obj(t) = &target {
+                    let mut tb = t.borrow_mut();
+                    for (k, v) in props {
+                        tb.props.insert(k, v);
+                    }
+                }
+                Ok(Value::Undef)
             }
             // ---- fetch（同步请求包成 Promise；带 CORS 预检/ACAO 校验与 Cookie） ----
             "fetch" => {

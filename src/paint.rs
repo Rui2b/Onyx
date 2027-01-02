@@ -4,7 +4,7 @@ use crate::css::Color;
 use crate::font::{Fonts, Glyph};
 use crate::layout::{Flow, Kind, LayoutBox, LineBox, Rect, RunKind};
 use crate::png::Bitmap;
-use crate::style::{ComputedStyle, FilterOp, FontStyle, Position};
+use crate::style::{gradient_color_at, resolve_gradient_stops, ComputedStyle, FilterOp, FontStyle, Position};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// 页面图片动画的时钟（毫秒）：由渲染入口设置，多线程分带绘制时各线程共享读
@@ -483,6 +483,10 @@ impl<'a> Painter<'a> {
     fn paint_box_core(&mut self, b: &LayoutBox) {
         let st = &b.style;
         let bb = b.border_box();
+        // P5：backdrop-filter —— 先把元素背后已画好的区域做（模糊/调色）再画元素本身
+        if !st.backdrop_filters.is_empty() {
+            self.apply_backdrop_filter(b);
+        }
         // translate(-50%) 之类百分比平移：这里拿到盒尺寸后换算成像素
         let mut tf = st.transform.clone();
         if tf.tx_pct != 0.0 || tf.ty_pct != 0.0 {
@@ -491,7 +495,10 @@ impl<'a> Painter<'a> {
             tf.tx_pct = 0.0;
             tf.ty_pct = 0.0;
         }
-        let layered = st.opacity < 0.999 || !tf.is_identity() || !st.filters.is_empty();
+        let layered = st.opacity < 0.999
+            || !tf.is_identity()
+            || !st.filters.is_empty()
+            || st.mask_image.is_some();
         if !layered {
             return self.paint_box_plain(b);
         }
@@ -608,6 +615,19 @@ impl<'a> Painter<'a> {
             apply_filter_ops(&mut sub, &st.filters, s);
         }
         let op = st.opacity.clamp(0.0, 1.0);
+        // P5：mask-image —— 预先量好渐变 stop（沿渐变线像素长度）
+        let mask_info: Option<(Vec<(f32, crate::css::Color)>, f32, f32, f32, f32, &crate::style::Gradient)> =
+            st.mask_image.as_ref().map(|g| {
+                let (w_css, h_css) = (bb.w, bb.h);
+                let len = match &g.kind {
+                    crate::style::GradientKind::Linear { angle } => {
+                        let a = angle.to_radians();
+                        (w_css * a.sin().abs() + h_css * a.cos().abs()).max(1e-3)
+                    }
+                    crate::style::GradientKind::Radial => ((w_css / 2.0).powi(2) + (h_css / 2.0).powi(2)).sqrt().max(1e-3),
+                };
+                (resolve_gradient_stops(g, len), bb.x, bb.y - self.scroll_y, w_css, h_css, g)
+            });
         let hom_inv: Option<[f32; 9]> = match tf.homography(self.persp) {
             Some(h) => invert_homography(h),
             None => None,
@@ -638,12 +658,66 @@ impl<'a> Painter<'a> {
                 };
                 let u = ((sx_css - src_x0) * s - 0.5).clamp(-0.5, w as f32);
                 let v = ((sy_css - src_y0) * s - 0.5).clamp(-0.5, h as f32);
-                let (r, g, bl, a) = sample_bilinear(&sub, u, v);
+                let (r, g, bl, mut a) = sample_bilinear(&sub, u, v);
+                if let Some((stops, rx, ry, mw, mh, grad)) = &mask_info {
+                    let mc = gradient_color_at(grad, stops, dx, dy, *rx, *ry, *mw, *mh);
+                    a *= mc.a as f32 / 255.0;
+                }
                 if a <= 0.0 {
                     continue;
                 }
                 let c = Color { r, g, b: bl, a: (a * 255.0).round().clamp(0.0, 255.0) as u8 };
                 self.blend(px, py, c, op);
+            }
+        }
+    }
+
+    /// P5：backdrop-filter —— 取元素 border-box 背后已绘制像素到临时位图，
+    /// 应用滤镜（blur/brightness/contrast/...）后写回原画布（不裁剪圆角，与浏览器实现相比是近似）。
+    fn apply_backdrop_filter(&mut self, b: &LayoutBox) {
+        let st = &b.style;
+        if st.backdrop_filters.is_empty() {
+            return;
+        }
+        let bb = b.border_box();
+        let s = self.scale;
+        let bmp_w = self.bmp.w as i32;
+        let bmp_h = self.bmp.h as i32;
+        let clip_x0 = self.clip.x.max(0.0).floor() as i32;
+        let clip_y0 = self.clip.y.max(0.0).floor() as i32;
+        let clip_x1 = self.clip.right().min(bmp_w as f32).ceil() as i32;
+        let clip_y1 = self.clip.bottom().min(bmp_h as f32).ceil() as i32;
+        let x0 = ((bb.x * s).floor() as i32).max(clip_x0);
+        let y0 = (((bb.y - self.scroll_y) * s).floor() as i32).max(clip_y0);
+        let x1 = ((bb.right() * s).ceil() as i32).min(clip_x1);
+        let y1 = (((bb.bottom() - self.scroll_y) * s).ceil() as i32).min(clip_y1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        if w > 8192 || h > 8192 {
+            return;
+        }
+        let mut region = Bitmap::new(w, h, [0, 0, 0, 0]);
+        for yy in 0..h {
+            for xx in 0..w {
+                let sx = (x0 + xx as i32) as usize;
+                let sy = (y0 + yy as i32) as usize;
+                let p = self.bmp.get(sx, sy);
+                let i = (yy * w + xx) * 4;
+                region.data[i..i + 4].copy_from_slice(&p);
+            }
+        }
+        apply_filter_ops(&mut region, &st.backdrop_filters, s);
+        for yy in 0..h {
+            for xx in 0..w {
+                let dx = (x0 + xx as i32) as usize;
+                let dy = (y0 + yy as i32) as usize;
+                if dx < self.bmp.w && dy < self.bmp.h {
+                    let i = (yy * w + xx) * 4;
+                    let j = (dy * self.bmp.w + dx) * 4;
+                    self.bmp.data[j..j + 4].copy_from_slice(&region.data[i..i + 4]);
+                }
             }
         }
     }
@@ -654,6 +728,7 @@ impl<'a> Painter<'a> {
             || c.style.opacity < 0.999
             || !c.style.transform.is_identity()
             || !c.style.filters.is_empty()
+            || !c.style.backdrop_filters.is_empty()
     }
 
     fn collect_deferred<'b>(

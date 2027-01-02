@@ -4454,4 +4454,125 @@ mod p4_session_tests {
         assert_eq!(page.doc.attr(body, "data-worker"), Some("echo:ping"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn p5_es_modules_imports_exports_dynamic_and_scope() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("prism_p5_mod_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("dep.js"),
+            "export function add(a, b) { return a + b; }\nexport function mul(a, b) { return a * b; }\nexport default 7;\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("dep2.js"),
+            "export { add } from './dep.js';\nexport const label = 'L';\nexport default 'DEF';\n",
+        ).unwrap();
+        std::fs::write(dir.join("lazy.js"), "export const lazy = 'lazy-ok';\n").unwrap();
+        std::fs::write(
+            dir.join("main.js"),
+            "import def, { add, label } from './dep2.js';\nimport * as all from './dep.js';\nvar secret = 1;\nexport const value = add(2, 3) + ':' + label + ':' + def + ':' + all.mul(3, 4);\ndocument.body.setAttribute('data-mod', value + ':' + (typeof window.secret));\n",
+        ).unwrap();
+        let page_file = dir.join("index.html");
+        std::fs::write(&page_file, r#"<html><body>
+        <script type="module" src="main.js"></script>
+        <script type="module">
+          import { mul } from './dep.js';
+          import * as ns from './dep.js';
+          document.body.setAttribute('data-inline', String(mul(3, 4)) + ':' + (typeof ns.mul));
+          import('./lazy.js').then(function (m) { document.body.setAttribute('data-lazy', m.lazy); });
+        </script></body></html>"#).unwrap();
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let mut page = crate::load_page(&target, &o).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let _ = page.js_tick_timers(std::time::Instant::now());
+            let b = page.doc.find_tag("body").unwrap();
+            if page.doc.attr(b, "data-lazy").is_some() || std::time::Instant::now() > deadline { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let body = page.doc.find_tag("body").unwrap();
+        assert_eq!(page.doc.attr(body, "data-mod"), Some("5:L:DEF:12:undefined"), "errors: {:?}", page.js.as_ref().map(|j| j.errors.clone()));
+        assert_eq!(page.doc.attr(body, "data-inline"), Some("12:function"));
+        assert_eq!(page.doc.attr(body, "data-lazy"), Some("lazy-ok"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p5_shadow_slots_part_and_slotted_api() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("prism_p5_slot_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let page_file = dir.join("slot.html");
+        std::fs::write(&page_file, r##"<html><head><style>
+          #card::part(badge) { color: rgb(10, 20, 30); }
+        </style></head><body>
+        <my-card id="card"><h2 slot="title" id="t">Hello Slot</h2><p id="d">Body</p></my-card>
+        <script>
+          const host = document.querySelector('#card');
+          const sr = host.attachShadow({mode: 'open'});
+          const style = document.createElement('style');
+          style.textContent = '::slotted(h2) { color: rgb(200, 0, 0); }';
+          sr.appendChild(style);
+          const tslot = document.createElement('slot');
+          tslot.setAttribute('name', 'title');
+          tslot.setAttribute('id', 'tslot');
+          sr.appendChild(tslot);
+          const dslot = document.createElement('slot');
+          dslot.setAttribute('id', 'dslot');
+          sr.appendChild(dslot);
+          const badge = document.createElement('span');
+          badge.setAttribute('id', 'badge');
+          badge.setAttribute('part', 'badge');
+          badge.textContent = 'B';
+          sr.appendChild(badge);
+          setTimeout(function () {
+            const a = tslot.assignedNodes();
+            const el = tslot.assignedElements();
+            document.body.setAttribute('data-assigned', a.length + ':' + el.length + ':' + (el[0] && el[0].id));
+            const t = document.querySelector('#t');
+            document.body.setAttribute('data-slot', t.assignedSlot ? (t.assignedSlot.getAttribute('name') || 'default') : 'null');
+            badge.part.add('hot');
+            document.body.setAttribute('data-part', badge.part.contains('hot') + ':' + badge.getAttribute('part'));
+          }, 50);
+        </script></body></html>"##).unwrap();
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let mut page = crate::load_page(&target, &o).unwrap();
+        // 槽位投影：标题进具名槽，正文进默认槽
+        let by_id = |doc: &crate::dom::Doc, id: &str| -> usize {
+            doc.nodes.iter().enumerate().find_map(|(i, _)| if doc.attr(i, "id") == Some(id) { Some(i) } else { None }).unwrap()
+        };
+        let t = by_id(&page.doc, "t");
+        let d = by_id(&page.doc, "d");
+        let tslot = by_id(&page.doc, "tslot");
+        let dslot = by_id(&page.doc, "dslot");
+        let badge = by_id(&page.doc, "badge");
+        assert_eq!(page.doc.parent(t), Some(tslot), "标题应被分配到具名槽");
+        assert_eq!(page.doc.parent(d), Some(dslot), "正文应被分配到默认槽");
+        assert_eq!(page.doc.attr(tslot, "data-prism-assigned-ids"), Some(t.to_string().as_str()));
+        // 50ms 定时器回调：assignedNodes / assignedSlot / part API
+        let far = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let _ = page.js_tick_timers(far);
+        let body = page.doc.find_tag("body").unwrap();
+        assert_eq!(page.doc.attr(body, "data-assigned"), Some("1:1:t"));
+        assert_eq!(page.doc.attr(body, "data-slot"), Some("title"));
+        assert_eq!(page.doc.attr(body, "data-part"), Some("true:badge hot"));
+        // 样式：文档样式里的 #card::part(badge) 与影子样式里的 ::slotted(h2) 都能命中
+        page.refresh_styles();
+        let mut part_hit = false;
+        let mut slotted_hit = false;
+        for sheet in &page.sheets {
+            for rule in &sheet.rules {
+                for sel in &rule.selectors {
+                    if sel.matches(&page.doc, badge) { part_hit = true; }
+                    if sel.matches(&page.doc, t) { slotted_hit = true; }
+                }
+            }
+        }
+        assert!(part_hit, "::part(badge) 规则应命中影子里的 badge");
+        assert!(slotted_hit, "::slotted(h2) 规则应命中被分配的标题");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

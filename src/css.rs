@@ -304,6 +304,10 @@ pub struct CompoundSelector {
     pub attrs: Vec<(String, Option<String>)>,
     pub pseudos: Vec<String>,
     pub pseudo: Option<PseudoKind>,
+    /// P5：`::part(name)` —— 影子树里带 part 标记的元素（同一复合选择器里其余条件匹配宿主）
+    pub part: Option<String>,
+    /// P5：`::slotted(sel)` —— 分配给父 `<slot>` 的 light DOM 节点（父槽位需匹配其余条件）
+    pub slotted: Option<Box<CompoundSelector>>,
 }
 
 #[derive(Clone, Debug)]
@@ -419,7 +423,54 @@ impl Selector {
     }
 }
 
+/// part 属性按空白分词后是否包含 name
+pub fn has_part_token(doc: &Doc, el: NodeId, name: &str) -> bool {
+    doc.attr(el, "part").map(|v| v.split_whitespace().any(|t| t == name)).unwrap_or(false)
+}
+
+/// P5：::slotted(inner) —— el 的父节点必须是 <slot> 且匹配选择器的其余部分，el 自身匹配 inner
+fn slotted_matches(doc: &Doc, el: NodeId, c: &CompoundSelector) -> bool {
+    let Some(inner) = &c.slotted else { return true };
+    let Some(parent) = doc.parent(el) else { return false };
+    if doc.tag(parent) != Some("slot") {
+        return false;
+    }
+    // 父槽位匹配去掉 ::slotted 后的复合选择器（空选择器 = 任意 slot）
+    let mut base = c.clone();
+    base.slotted = None;
+    if !compound_matches(doc, parent, &base) {
+        return false;
+    }
+    compound_matches(doc, el, inner)
+}
+
 fn compound_matches(doc: &Doc, el: NodeId, c: &CompoundSelector) -> bool {
+    if c.slotted.is_some() {
+        return slotted_matches(doc, el, c);
+    }
+    if let Some(part) = &c.part {
+        if !has_part_token(doc, el, part) {
+            return false;
+        }
+        // 复合选择器里若还写了宿主条件（tag/id/class/attr/pseudo），要对影子宿主成立
+        let has_host_cond = c.tag.is_some() || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() || !c.pseudos.is_empty();
+        if !has_host_cond {
+            return true;
+        }
+        let mut cur = doc.parent(el);
+        let mut depth = 0;
+        while let Some(p) = cur {
+            if doc.attr(p, "data-prism-shadow-host").is_some() {
+                let mut hostc = c.clone();
+                hostc.part = None;
+                return compound_matches(doc, p, &hostc);
+            }
+            cur = doc.parent(p);
+            depth += 1;
+            if depth > 64 { break; }
+        }
+        return false;
+    }
     if let Some(tag) = &c.tag {
         if doc.tag(el) != Some(tag.as_str()) {
             return false;
@@ -613,7 +664,18 @@ fn parse_compound(text: &str) -> (CompoundSelector, (u32, u32, u32)) {
                 }
                 if !full.is_empty() {
                     let lower = full.to_ascii_lowercase();
-                    if lower == "before" || lower == "after" {
+                    if count == 2 && lower.starts_with("part(") && lower.ends_with(')') {
+                        let name = full[5..full.len() - 1].trim().to_string();
+                        if !name.is_empty() {
+                            c.part = Some(name);
+                            spec.1 += 1;
+                        }
+                    } else if count == 2 && lower.starts_with("slotted(") && lower.ends_with(')') {
+                        let inner = full[8..full.len() - 1].trim();
+                        let (inner_c, _) = parse_compound(inner);
+                        c.slotted = Some(Box::new(inner_c));
+                        spec.1 += 1;
+                    } else if lower == "before" || lower == "after" {
                         c.pseudo = Some(if lower == "before" {
                             PseudoKind::Before
                         } else {
@@ -1224,7 +1286,48 @@ mod tests {
         assert!(!media_matches("screen and (min-width: 800px)", 640.0));
         assert!(!media_matches("print", 640.0));
     }
+    #[test]
+    fn p5_part_and_slotted_selectors() {
+        let doc = crate::html::parse(
+            r##"<html><body>
+            <my-el id="h" data-prism-shadow-host="7">
+              <span id="light" slot="title" class="t">L</span>
+              <div data-prism-shadow="7">
+                <span id="p" part="btn label">B</span>
+                <slot id="s" name="title"><b id="fb">fallback</b></slot>
+              </div>
+            </my-el>
+            <span id="other" part="btn">O</span>
+            </body></html>"##,
+        );
+        let by_id = |id: &str| doc.nodes.iter().enumerate().find_map(|(i, _)| if doc.attr(i, "id") == Some(id) { Some(i) } else { None }).unwrap();
+        let (h, light, p, s, fb, other) = (by_id("h"), by_id("light"), by_id("p"), by_id("s"), by_id("fb"), by_id("other"));
+        // ::part —— 带宿主条件的只匹配该宿主影子树里带 part 的元素
+        let sel = parse_selector("my-el::part(btn)").unwrap();
+        assert!(sel.matches(&doc, p));
+        assert!(!sel.matches(&doc, other), "另一个宿主的 part 不应命中");
+        assert!(!sel.matches(&doc, light));
+        // 多值 part 属性按空白分词
+        assert!(parse_selector("::part(label)").unwrap().matches(&doc, p));
+        assert!(!parse_selector("::part(lab)").unwrap().matches(&doc, p));
+        // id 宿主条件
+        assert!(parse_selector("#h::part(btn)").unwrap().matches(&doc, p));
+        assert!(!parse_selector("#h2::part(btn)").unwrap().matches(&doc, p));
+        // ::slotted —— 只匹配被分配进 <slot> 的节点，且复合条件作用于槽位
+        let sl = parse_selector("slot::slotted(.t)").unwrap();
+        assert!(!sl.matches(&doc, light), "还没搬进 slot 之前不算 slotted");
+        let mut d2 = crate::html::parse(r##"<html><body><slot id="s" name="title"><span id="light" class="t">L</span></slot></body></html>"##);
+        let sid = d2.nodes.iter().enumerate().find_map(|(i, _)| if d2.attr(i, "id") == Some("s") { Some(i) } else { None }).unwrap();
+        let lid = d2.nodes.iter().enumerate().find_map(|(i, _)| if d2.tag(i) == Some("span") { Some(i) } else { None }).unwrap();
+        d2.remove_attr(lid, "id");
+        d2.set_attr(sid, "data-prism-assigned-ids", &lid.to_string());
+        assert!(sl.matches(&d2, lid));
+        assert!(!parse_selector("slot::slotted(.nope)").unwrap().matches(&d2, lid));
+        assert!(!parse_selector("div::slotted(.t)").unwrap().matches(&d2, lid), "槽位标签不匹配时不应命中");
+        let _ = (h, s, fb);
+    }
 }
+
 
 // ---------------------------------------------------------------- calc()
 
@@ -1670,4 +1773,3 @@ pub fn materialize_pseudo(doc: &mut Doc, sheets: &[Stylesheet], viewport_width: 
         }
     }
 }
-

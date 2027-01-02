@@ -12,6 +12,7 @@ mod font;
 mod fontweb;
 mod gif;
 mod js;
+mod jsmod;
 mod html;
 mod jpeg;
 mod cff;
@@ -542,6 +543,108 @@ fn scope_shadow_stylesheet(sheet: &mut Stylesheet, scope_id: &str) {
         }
         rule.selectors = out;
     }
+}
+
+/// P5：Shadow DOM 槽位投影 —— 把宿主的 light DOM 子节点按 `slot` 名字搬进影子树里的 `<slot>`。
+/// 槽位元素上用 `data-prism-assigned-ids` 记录被分配的节点 id（布局只画这些节点；
+/// 没有分配时 `<slot>` 渲染自己的 fallback 内容）。`assignedNodes()` / `assignedSlot` /
+/// `::slotted()` 都基于这份分配表。
+pub(crate) fn project_slots(doc: &mut Doc) {
+    let hosts: Vec<NodeId> = (0..doc.nodes.len())
+        .filter(|&i| doc.is_element(i) && doc.attr(i, "data-prism-shadow-host").is_some())
+        .collect();
+    for host in hosts {
+        let shadow_root = doc
+            .children(host)
+            .iter()
+            .copied()
+            .find(|&c| doc.attr(c, "data-prism-shadow").is_some());
+        let Some(root) = shadow_root else { continue };
+        let mut slots: Vec<NodeId> = Vec::new();
+        collect_shadow_slots(doc, root, &mut slots);
+        if slots.is_empty() {
+            continue;
+        }
+        // 候选 light 节点：宿主的直接子节点（影子根除外）+ 之前已经分配过的节点
+        let mut candidates: Vec<NodeId> = Vec::new();
+        for &c in doc.children(host) {
+            if c == root {
+                continue;
+            }
+            candidates.push(c);
+        }
+        for &slot in &slots {
+            if let Some(ids) = doc.attr(slot, "data-prism-assigned-ids").map(|v| v.to_string()) {
+                for part in ids.split(',').filter_map(|x| x.trim().parse::<usize>().ok()) {
+                    if part < doc.nodes.len() && !candidates.contains(&part) && is_dom_descendant(doc, part, host) {
+                        candidates.push(part);
+                    }
+                }
+            }
+        }
+        // 同名槽位只认第一个
+        let mut name_map: Vec<(String, NodeId)> = Vec::new();
+        for &slot in &slots {
+            let name = doc.attr(slot, "name").unwrap_or("").to_string();
+            if !name_map.iter().any(|(n, _)| *n == name) {
+                name_map.push((name, slot));
+            }
+        }
+        let mut per_slot: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for c in candidates {
+            let want = if doc.is_element(c) {
+                doc.attr(c, "slot").unwrap_or("").to_string()
+            } else {
+                String::new()
+            };
+            if let Some(&(_, slot)) = name_map.iter().find(|(n, _)| *n == want) {
+                per_slot.entry(slot).or_default().push(c);
+            }
+        }
+        for &slot in &slots {
+            let assigned = per_slot.remove(&slot).unwrap_or_default();
+            for &node in &assigned {
+                if doc.parent(node) != Some(slot) {
+                    doc.detach(node);
+                    doc.append(slot, node);
+                }
+            }
+            if assigned.is_empty() {
+                doc.remove_attr(slot, "data-prism-assigned-ids");
+            } else {
+                let ids: Vec<String> = assigned.iter().map(|i| i.to_string()).collect();
+                doc.set_attr(slot, "data-prism-assigned-ids", &ids.join(","));
+            }
+        }
+    }
+}
+
+fn collect_shadow_slots(doc: &Doc, node: NodeId, out: &mut Vec<NodeId>) {
+    for &c in doc.children(node) {
+        if doc.attr(c, "data-prism-shadow").is_some() {
+            continue; // 嵌套的影子树不归本层
+        }
+        if doc.tag(c) == Some("slot") {
+            out.push(c);
+        }
+        collect_shadow_slots(doc, c, out);
+    }
+}
+
+fn is_dom_descendant(doc: &Doc, node: NodeId, anc: NodeId) -> bool {
+    let mut cur = doc.parent(node);
+    let mut depth = 0;
+    while let Some(p) = cur {
+        if p == anc {
+            return true;
+        }
+        cur = doc.parent(p);
+        depth += 1;
+        if depth > 512 {
+            break;
+        }
+    }
+    false
 }
 
 /// 下载/读取 `@font-face` 声明的字体并注册到字体栈。
@@ -1266,6 +1369,8 @@ impl Page {
 
     /// P1：动态样式表刷新（JS 插入/修改/删除 <style>、Shadow DOM 内 <style>）
     pub fn refresh_styles(&mut self) -> bool {
+        // P5：JS 可能改了 shadow 内容或 light DOM 的 slot 属性，先重算槽位分配
+        project_slots(&mut self.doc);
         if self.base_sheets.is_empty() && self.sheets.is_empty() { return false; }
         let mut sig: Vec<(NodeId, String, String)> = Vec::new();
         for id in elements_with_tag(&self.doc, "style") {
@@ -1697,9 +1802,14 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
         {
             let mut it = js::Interp::new(&mut host);
             it.base_url = base_url.as_ref().map(|u| format!("{}://{}:{}{}{}", u.scheme, u.host, u.port, u.path, u.query));
-            for (src, url) in &scripts {
-                it.set_current_script(url.clone());
-                it.run_script(src);
+            for (src, url, is_module) in &scripts {
+                if *is_module {
+                    it.set_current_script(None);
+                    it.run_module(src, url.as_deref());
+                } else {
+                    it.set_current_script(url.clone());
+                    it.run_script(src);
+                }
             }
             // P2：扩展内容脚本（document_start 语义：页面脚本执行后、load 事件前）
             for inj in &injections {
@@ -1755,6 +1865,8 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
     }
     if profile { eprintln!("[prof] iframe {:?}", t0.elapsed()); }
     let has_anim = crate::webp::has_anim();
+    // P5：脚本跑完后做一次 shadow slot 投影，初始渲染就能看到被分配的内容
+    project_slots(&mut doc);
     Ok(Page {
         doc,
         sheets,
@@ -2328,10 +2440,11 @@ fn copy_children(src: &Doc, from: NodeId, dst: &mut Doc, to: NodeId) {
 }
 
 /// 收集页面里的脚本：内联文本 + 外部 src
-fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<(String, Option<String>)> {
+fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<(String, Option<String>, bool)> {
     // 先把外链脚本地址收集出来并发抓取，再按文档顺序与内联脚本拼回去
     // 每项带原始 src 属性（内联脚本为 None），供 document.currentScript 使用
-    let mut items: Vec<Result<(String, Option<String>, bool), (String, Asset)>> = Vec::new();
+    // (源码, src 原始属性, 是否延迟, 是否 ES module)
+    let mut items: Vec<Result<(String, Option<String>, bool, bool), (String, Asset, bool)>> = Vec::new();
     let mut assets: Vec<Asset> = Vec::new();
     let mut asset_slots: Vec<usize> = Vec::new();
     for id in elements_with_tag(doc, "script") {
@@ -2339,9 +2452,12 @@ fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<(St
         if doc.attr(id, "nomodule").is_some() {
             continue;
         }
+        let mut is_module = false;
         if let Some(t) = doc.attr(id, "type") {
             let t = t.trim().to_ascii_lowercase();
-            if !t.is_empty() && !t.contains("javascript") && !t.contains("ecmascript") {
+            if t == "module" {
+                is_module = true;
+            } else if !t.is_empty() && !t.contains("javascript") && !t.contains("ecmascript") {
                 continue;
             }
         }
@@ -2350,7 +2466,7 @@ fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<(St
                 let slot = assets.len();
                 assets.push(asset);
                 asset_slots.push(slot);
-                items.push(Err((src.to_string(), Asset::File(PathBuf::new()))));
+                items.push(Err((src.to_string(), Asset::File(PathBuf::new()), is_module)));
             }
             continue;
         }
@@ -2359,25 +2475,35 @@ fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<(St
             // Turbopack 的引导清单（{otherChunks, runtimeModuleIds}）由内联脚本直接 push，
             // 它要等所有 async chunk 都注册完、Next 的 RSC 数据（self.__next_f）都推完才能跑；
             // 浏览器里 async 脚本乱序执行、await 会挂起，这里等价地把清单脚本排到最后。
-            let deferred = text.contains("otherChunks") && text.contains("runtimeModuleIds");
-            items.push(Ok((text, None, deferred)));
+            let deferred = !is_module && text.contains("otherChunks") && text.contains("runtimeModuleIds");
+            items.push(Ok((text, None, deferred, is_module)));
         }
     }
     let fetched = fetch_all(&assets, 6);
-    let mut out = Vec::new();
-    let mut deferred = Vec::new();
+    let mut out: Vec<(String, Option<String>, bool)> = Vec::new();
+    let mut deferred: Vec<(String, Option<String>, bool)> = Vec::new();
     let mut slot_iter = asset_slots.into_iter();
+    let mut asset_modules: Vec<bool> = Vec::new();
+    // 记录每个资产槽位是否 module（asset_slots 与 items 中的 Err 顺序一致）
+    for it in &items {
+        if let Err((_, _, m)) = it {
+            asset_modules.push(*m);
+        }
+    }
+    let mut asset_idx = 0usize;
     for item in items {
         match item {
-            Ok((text, _, true)) => deferred.push((text, None)),
-            Ok((text, _, false)) => out.push((text, None)),
-            Err((src, _)) => {
+            Ok((text, _, true, m)) => deferred.push((text, None, m)),
+            Ok((text, _, false, m)) => out.push((text, None, m)),
+            Err((src, _, m)) => {
                 let slot = slot_iter.next().unwrap_or(usize::MAX);
+                let _ = asset_idx;
                 match fetched.get(slot) {
-                    Some(Ok(b)) => out.push((String::from_utf8_lossy(b).to_string(), Some(src.clone()))),
+                    Some(Ok(b)) => out.push((String::from_utf8_lossy(b).to_string(), Some(src.clone()), m || asset_modules.get(asset_idx).copied().unwrap_or(false))),
                     Some(Err(e)) => eprintln!("[js] {src}: {e}"),
                     None => eprintln!("[js] {src}: 未抓取"),
                 }
+                asset_idx += 1;
             }
         }
     }
@@ -2669,6 +2795,97 @@ mod render_race_tests {
             assert_eq!(r.bmp.data.len(), base.bmp.data.len());
             assert_eq!(r.bmp.data, base.bmp.data, "第 {i} 轮多线程 hover 绘制与单线程不一致");
         }
+    }
+    #[test]
+    fn p5_css_mask_gradient_hides_layer() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = html::parse(
+            r#"<html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff}
+            #m{width:200px;height:60px;background:rgb(255,0,0);mask-image:linear-gradient(to right, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%)}
+            </style></head><body><div id="m"></div></body></html>"#,
+        );
+        let (sheets, _) = main_stylesheets(&doc, None, None);
+        let o = Opts { threads: 1, ..opts(1) };
+        let (r, _) = render_page(&doc, &sheets, &o).unwrap();
+        let left = r.bmp.get(4, 30);
+        let right = r.bmp.get(197, 30);
+        assert!(left[0] > 220 && left[1] < 40 && left[2] < 40, "左侧应几乎不透明红：{left:?}");
+        assert!(right[1] > 200 && right[2] > 200, "右侧 mask 透明后应露出白底：{right:?}");
+        // 渐变解析：角度/stop 位置/alpha 插值
+        let g = crate::style::parse_gradient("linear-gradient(90deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%)").unwrap();
+        let stops = crate::style::resolve_gradient_stops(&g, 200.0);
+        let mid = crate::style::gradient_color_at(&g, &stops, 100.0, 10.0, 0.0, 0.0, 200.0, 60.0);
+        assert!((mid.a as i32 - 128).abs() <= 3, "中点 alpha 应约 128：{}", mid.a);
+    }
+
+    #[test]
+    fn p5_css_backdrop_filter_blurs_pixels_behind() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let html = r#"<html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff}
+        #red{position:absolute;left:20px;top:20px;width:20px;height:60px;background:rgb(255,0,0)}
+        #glass{position:absolute;left:0px;top:0px;width:120px;height:100px;background:rgba(255,255,255,0.01);backdrop-filter:blur(8px)}
+        </style></head><body><div id="red"></div><div id="glass"></div></body></html>"#;
+        // 对照组：没有 backdrop-filter
+        let plain = html.replace("backdrop-filter:blur(8px)", "");
+        let render_px = |src: &str, x: usize, y: usize| -> [u8; 4] {
+            let doc = html::parse(src);
+            let (sheets, _) = main_stylesheets(&doc, None, None);
+            let (r, _) = render_page(&doc, &sheets, &opts(1)).unwrap();
+            r.bmp.get(x, y)
+        };
+        // 玻璃在红块右侧 15px 处：模糊前是白底，模糊后被红色晕染（r 明显大于 g/b）
+        let before = render_px(&plain, 55, 50);
+        let after = render_px(html, 55, 50);
+        assert!(before[1] > 240 && before[2] > 240, "对照组应是白底：{before:?}");
+        assert!(after[0] > after[1] + 15, "backdrop-filter 模糊后应把红色晕到旁边：{after:?}");
+    }
+
+    #[test]
+    fn p5_css_subgrid_uses_parent_tracks() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = html::parse(
+            r#"<html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff}
+            #grid{display:grid;grid-template-columns:100px 150px;gap:10px;width:400px}
+            #sub{display:grid;grid-template-columns:subgrid;grid-column:1 / 3;background:#eeeeee}
+            #a{grid-column:1;height:40px;background:rgb(255,0,0)}
+            #b{grid-column:2;height:40px;background:rgb(0,0,255)}
+            </style></head><body><div id="grid"><div id="sub"><div id="a"></div><div id="b"></div></div></div></body></html>"#,
+        );
+        let (sheets, _) = main_stylesheets(&doc, None, None);
+        let (r, _) = render_page(&doc, &sheets, &opts(1)).unwrap();
+        let a = r.bmp.get(50, 10);
+        let gap = r.bmp.get(105, 10);
+        let b = r.bmp.get(180, 10);
+        assert!(a[0] > 220 && a[2] < 40, "子网格第 1 列应占父网格 100px 轨道：{a:?}");
+        assert!(gap[0] > 230 && gap[1] > 230 && gap[2] > 230, "父网格 10px 间隙应保留：{gap:?}");
+        assert!(b[2] > 220 && b[0] < 40, "子网格第 2 列应占父网格 150px 轨道：{b:?}");
+    }
+
+    #[test]
+    fn p5_css_break_before_and_after_column() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = html::parse(
+            r#"<html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff}
+            #cols{column-count:2;column-gap:20px;width:300px}
+            #a{height:20px;background:rgb(255,0,0)}
+            #b{height:20px;background:rgb(0,0,255);break-before:column}
+            </style></head><body><div id="cols"><div id="a"></div><div id="b"></div></div></body></html>"#,
+        );
+        let (sheets, _) = main_stylesheets(&doc, None, None);
+        let (r, _) = render_page(&doc, &sheets, &opts(1)).unwrap();
+        // 列宽 (300-20)/2 = 140；A 在第 1 栏顶部，B 被 break-before:column 推到第 2 栏顶部（x=160）
+        let a = r.bmp.get(10, 8);
+        let b = r.bmp.get(170, 8);
+        assert!(a[0] > 220 && a[2] < 40, "A 应在第 1 栏：{a:?}");
+        assert!(b[2] > 220 && b[0] < 40, "B 应因 break-before:column 落到第 2 栏：{b:?}");
+        // 属性解析
+        let sheet = crate::css::Stylesheet::parse("#x{break-inside:avoid;break-before:column;break-after:column}");
+        let names: Vec<String> = sheet.rules[0].decls.iter().map(|d| d.name.clone()).collect();
+        assert!(names.contains(&"break-inside".to_string()) && names.contains(&"break-before".to_string()) && names.contains(&"break-after".to_string()), "{names:?}");
     }
 }
 

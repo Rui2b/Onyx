@@ -140,6 +140,26 @@ fn empty_box(kind: Kind, style: Rc<ComputedStyle>, node: Option<NodeId>) -> Layo
     }
 }
 
+/// P5：display: contents 的元素不生成盒子，把子节点摊平进父级（<slot> 的投影节点走这里）
+fn push_contents_children(
+    doc: &Doc,
+    id: NodeId,
+    styles: &[Option<Rc<ComputedStyle>>],
+    images: &HashMap<NodeId, Rc<Bitmap>>,
+    out: &mut Vec<Flow>,
+) {
+    for &c in doc.children(id) {
+        let cs = styles.get(c).and_then(|s| s.clone());
+        if doc.is_element(c) && cs.as_ref().map(|s| s.display == Display::Contents).unwrap_or(false) {
+            push_contents_children(doc, c, styles, images, out);
+            continue;
+        }
+        if let Some(b) = LayoutBox::build(doc, c, styles, images, None) {
+            out.push(Flow::Box(b));
+        }
+    }
+}
+
 impl LayoutBox {
     fn is_block_level(&self) -> bool {
         matches!(self.kind, Kind::Block | Kind::Table | Kind::Flex | Kind::Grid)
@@ -254,6 +274,7 @@ impl LayoutBox {
             Display::Table => Kind::Table,
             Display::TableRow => Kind::TableRow,
             Display::TableCell => Kind::TableCell,
+            Display::Contents => Kind::Block,
             Display::None => return None,
         };
 
@@ -297,7 +318,27 @@ impl LayoutBox {
             }
             synth_text = Some(chosen.or(first).unwrap_or_default());
         }
-        let child_ids: &[NodeId] = if synth_text.is_some() { &[] } else { doc.children(id) };
+        // P5：<slot> 被分配了节点时只渲染被分配的节点；否则渲染自己的 fallback 内容
+        let slot_assigned: Vec<NodeId> = if tag == "slot" {
+            match doc.attr(id, "data-prism-assigned-ids") {
+                Some(ids) => ids
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<usize>().ok())
+                    .filter(|&n| n < doc.nodes.len() && doc.parent(n) == Some(id))
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let has_slot_assignment = tag == "slot" && doc.attr(id, "data-prism-assigned-ids").is_some();
+        let child_ids: &[NodeId] = if synth_text.is_some() {
+            &[]
+        } else if has_slot_assignment {
+            &slot_assigned
+        } else {
+            doc.children(id)
+        };
 
         let mut children: Vec<Flow> = Vec::new();
         let mut li_index = 0usize;
@@ -329,6 +370,12 @@ impl LayoutBox {
                         ListStyle::None => None,
                     };
                 }
+            }
+            if doc.is_element(c)
+                && child_style.as_ref().map(|s| s.display == Display::Contents).unwrap_or(false)
+            {
+                push_contents_children(doc, c, styles, images, &mut children);
+                continue;
             }
             if let Some(b) = LayoutBox::build(doc, c, styles, images, child_marker) {
                 children.push(Flow::Box(b));
@@ -1181,16 +1228,20 @@ impl LayoutBox {
         }
         let total: f32 = heights.iter().sum();
         let target = (total / n as f32).ceil().max(1.0);
-        // 贪心装栏：装不下就换下一栏（最后一栏不限高）
+        // 贪心装栏：装不下就换下一栏（最后一栏不限高）；P5：break-before/after: column 强制换栏
         let mut col = 0usize;
         let mut cy = 0.0f32;
         let mut max_bottom = 0.0f32;
+        let mut force_break = false;
         let mut out: Vec<Flow> = Vec::with_capacity(items.len());
         for (mut it, h) in items.into_iter().zip(heights.into_iter()) {
-            if col < n - 1 && cy > 0.0 && cy + h > target + 0.5 {
+            let before = it.style.break_before_col;
+            let after = it.style.break_after_col;
+            if col < n - 1 && cy > 0.0 && (before || force_break || cy + h > target + 0.5) {
                 col += 1;
                 cy = 0.0;
             }
+            force_break = after;
             let fx = x + col as f32 * (col_w + gap);
             let bb = it.border_box();
             shift_box(&mut it, fx - bb.x, (y + cy) - bb.y);
@@ -1559,6 +1610,14 @@ impl LayoutBox {
                 .map(|c| gapped.get(c).copied().unwrap_or(0.0))
                 .sum();
             let w = (widths[c0..c0 + span_c].iter().sum::<f32>() + gsum).max(0.0);
+            // P5：列方向 subgrid —— 把父网格这跨度的列轨道（固定宽度）注入子网格
+            if it.style.grid_subgrid_cols {
+                let mut st = (*it.style).clone();
+                st.grid_cols = (c0..c0 + span_c).map(|c| Track::Fixed(widths[c])).collect();
+                st.grid_gap = gap;
+                st.grid_subgrid_cols = false;
+                it.style = Rc::new(st);
+            }
             let h = it.layout(cx, y, w, ctx);
             heights[i] = h;
             if cell.span_r == 1 && cell.r0 < nrow {

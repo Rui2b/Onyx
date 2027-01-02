@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 2.8 万行 Rust**（31 个模块），macOS 上 **140 个测试全部通过**、Linux 上 **139 个测试全部通过**，release 可执行文件约 5 MB。
+**约 4.8 万行 Rust**（36 个模块），P5 测试数：macOS 上 **156 个全部通过**、Linux 上 **155 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -62,6 +62,11 @@ cargo build --release
 - **下载与上传**：`<a download>`、`data:` URL、表单提交写入 `~/Downloads`（唯一文件名、`Content-Disposition` 文件名、本地路径复制）；`input type=file` 路径输入面板、`input.files`（name/size/type）与 `multipart/form-data` 上传请求体。
 - **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
 - **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
+
+**本轮 P5 能力**：
+- **ES Modules**：`<script type="module">` 生效，支持静态 `import`/`export`（默认/具名/重导出/命名空间/`export *`）、动态 `import()`、`import.meta`、模块独立作用域、循环依赖先登记后执行；自研 JS 词法器（`src/jsmod.rs`）把顶层声明改写成运行时调用，本地/`file://`/HTTP 路径都能解析（裸模块名报错）。限制：导入绑定是按值快照而非实时绑定，不支持 import map 和顶层 await。
+- **Shadow DOM 完整 slot 与选择器**：`<slot>` 投影（默认槽/具名槽/fallback）、`assignedNodes`/`assignedElements`/`assignedSlot`、`::part()` 与 `::slotted()` 选择器、`element.part.add/remove/toggle/contains`，以及 `display: contents`。投影方式是把 light DOM 节点物理移进槽里（近似实现，`{flatten:true}` 不展平嵌套槽）；声明式 Shadow DOM 仍未做。
+- **CSS**：`mask-image`（线性/径向渐变 alpha 遮罩图层）、`backdrop-filter`（对元素背后已画像素做滤镜，矩形范围无圆角裁剪）、`grid-template-columns: subgrid`（继承父网格列轨道，行方向按自动行）、多列布局的 `break-before`/`break-after: column`（强制换栏）、`break-inside` 解析，并修正 `gap` 对网格不生效的问题。
 
 **本轮 P4 能力**：
 - **EventSource / SSE**：流式 HTTP 读取与 `text/event-stream` 解析（`event`/`data`/`id`、多行 data 拼接、注释行忽略）；JS 暴露 `EventSource`（`readyState`、`onopen`/`onmessage`/`onerror`、`close`、`addEventListener`）。
@@ -301,13 +306,13 @@ DOM         : 413 元素 / 695 文本节点
 - **`.pkg` 缺 `Bom` 文件**：macOS 的 `Installer.app` 会读 Apple 私有的二进制索引 `Bom`，这里不生成（格式没有公开规范，只能在 macOS 上用 `bomutils` 之类补）。所以这个 `.pkg` 目前适合 `xar -tf` / `pkgutil --expand` 检查结构，**真机双击安装还差一个 BOM 生成器**——这条写在「没做的」里，不装作能装。
 
 **没做的（会降级，不会崩）**
-- CSS：没有 `mask` / `backdrop-filter` / `column-span` / `subgrid`；媒体查询已支持宽高、`orientation` 与常见 `prefers-*`/指针特性（`prefers-color-scheme` 固定返回 light），但未覆盖所有特性；`background` 渐变只支持最简的线性/径向；多列只按顶层块分栏，不把单个块（或文本行）劈到下一栏，也没有 `break-inside`。
+- CSS：没有 `column-span`；`mask-image` 只支持线性/径向渐变；`backdrop-filter` 只做矩形区域、不支持圆角裁剪且仅支持内置滤镜函数；`subgrid` 只做列方向；`break-inside: avoid` 只解析，多列布局只整块换栏不拆块；媒体查询已支持宽高、`orientation` 与常见 `prefers-*`/指针特性（`prefers-color-scheme` 固定返回 light），但未覆盖所有特性；`background` 渐变只支持最简的线性/径向；多列只按顶层块分栏，不把单个块（或文本行）劈到下一栏，也没有 `break-inside`。
   - `filter` 支持 `brightness() / contrast() / saturate() / grayscale() / sepia() / invert() / opacity() / hue-rotate() / blur() / drop-shadow()`（可串联，走离屏图层：色彩按 CSS Filter Effects 矩阵逐像素算，`blur` 是可分离盒式模糊，`drop-shadow` 用图层 alpha 平移+染色+模糊后垫在内容下面；不支持 `url()` 引用 SVG 滤镜）。
   - 3D：`transform` 支持 `translateZ/translate3d/scaleZ/scale3d/rotateX/rotateY/rotateZ/rotate3d/perspective/matrix3d`，以及 `perspective` 属性（沿祖先链传给 3D 子元素）；z=0 平面合成 3×3 齐次矩阵后逐像素求逆投影采样。
 - 布局：没有 `grid` 的 `subgrid`。（`flex order`、`grid` 的 `min-content`/`max-content` 轨道、`table-layout: fixed` 已支持。）
 - 图片：Linux/Windows 未内置 AVIF / HEIF / JPEG XL 解码器（macOS 走系统 ImageIO；Linux/Windows 可借助系统 ffmpeg/ffprobe 兜底，未安装 ffmpeg 时仍不支持）；WebP 动图已支持；JPEG 不支持 CMYK / 12 位精度；SVG 没有滤镜与 `mask`。
 - 字体：WOFF1/WOFF2 支持 TrueType 轮廓；WOFF2 的 CFF/CFF2 集合与可变字体轴尚未解释。
-- Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content 与宿主/容器级 CSS 作用域，但 `<slot>` 的完整投影（当前渲染 fallback 子节点）、`::part`/`::slotted` 与声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
+- Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content、宿主/容器级 CSS 作用域、`<slot>` 投影（物理搬移近似，`{flatten:true}` 不展平嵌套槽）与 `::part`/`::slotted`；声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
 - SPA：已实现 `history.scrollRestoration` 与基础 Navigation API（entries/currentEntry/navigate/back/forward）；未实现预取、`navigate` 事件拦截与服务端路由渲染。
 - 合成：光栅化与合成仍是 CPU/软件路线，P2 的合成器是页面位图缓存 + chrome-only 局部重绘，不是 Metal/Vulkan/OpenGL 硬件 GPU 光栅化。
 - 音视频：`<video>` 视频帧依赖外部 `ffmpeg`/`ffprobe`（没有内置解码器；未安装 ffmpeg 时回退 poster/占位 + 控制条；无硬件解码、字幕、全屏）；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
@@ -316,7 +321,7 @@ DOM         : 413 元素 / 695 文本节点
 - 更新：只做检查与提示，不自动下载/替换运行中的二进制；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
 - 真机验证：Linux `.deb` 在构建环境内解包/启动校验；Windows 安装包只做交叉编译，未在真实 Windows x64/arm64 机器上安装运行验证。
 - DPI：Windows 初始缩放与 Linux `Xft.dpi`/工具包环境变量已接入，尚未实现逐显示器热插拔/实时 DPI 变更。
-- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；仍没有 ES Modules、Service Worker 与真正的 HTTP/2/HTTP/3；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
+- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；ES Modules 已实现（按值快照绑定，无裸模块名/import map/顶层 await）；仍没有 Service Worker、WebGL 与真正的 HTTP/2/HTTP/3；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
 - Canvas：没有 WebGL（2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText）。
 - **`.pkg` 的 `Bom` 索引**：`Installer.app` 需要它，Linux 侧生成不了；在 macOS 上用 `mkbom` 对定版二进制生成后 `--make-pkg <out.pkg> --bom <bom>` 即可打出能双击装的 flat package（不带 `--bom` 的包只能被 `xar`/`pkgutil` 展开）。
 - 压缩只支持 gzip/deflate（不支持 brotli）。

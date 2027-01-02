@@ -59,6 +59,8 @@ iframe { display: inline-block; width: 300px; height: 150px; border: 2px solid #
 #onyx-toolbar { display: none }
 /* P1: shadow host defaults to block so shadow tree lays out like a component box */
 [data-prism-shadow-host] { display: block }
+/* P5: <slot> is transparent (display: contents) so assigned nodes participate in the host layout */
+slot { display: contents }
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,8 @@ pub enum Display {
     TableCell,
     Flex,
     Grid,
+    /// display: contents —— 盒子本身不生成，子节点直接参与父级布局（<slot> 默认值）
+    Contents,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +258,19 @@ pub struct ComputedStyle {
     /// `-webkit-text-stroke-width` / color
     pub text_stroke_width: f32,
     pub text_stroke_color: css::Color,
+    // ---- P5：backdrop-filter / mask / 分片控制 / subgrid
+    /// `backdrop-filter: blur(...)` 作用在元素背后的已绘制像素上
+    pub backdrop_filters: Vec<FilterOp>,
+    /// `mask-image: linear-gradient(...)|radial-gradient(...)`（按 alpha 通道遮罩图层）
+    pub mask_image: Option<Gradient>,
+    /// `break-inside: avoid`（多列布局里保持整块不拆）
+    pub break_inside_avoid: bool,
+    /// `break-before: column` —— 强制从新的一栏开始
+    pub break_before_col: bool,
+    /// `break-after: column` —— 本项之后另起一栏
+    pub break_after_col: bool,
+    /// `grid-template-columns: subgrid` —— 列轨道沿用父网格
+    pub grid_subgrid_cols: bool,
     // ---- 动画
     pub anim: Option<AnimSpec>,
 }
@@ -494,6 +511,12 @@ impl ComputedStyle {
             grid_areas: Vec::new(),
             transform: Transform2D::default(),
             filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            mask_image: None,
+            break_inside_avoid: false,
+            break_before_col: false,
+            break_after_col: false,
+            grid_subgrid_cols: false,
             order: 0,
             aspect_ratio: None,
             text_stroke_width: 0.0,
@@ -753,6 +776,7 @@ pub fn apply_declaration(
                 }
                 "flex" | "inline-flex" => Display::Flex,
                 "grid" | "inline-grid" => Display::Grid,
+                "contents" => Display::Contents,
                 "block" | "flow-root" => Display::Block,
                 "list-item" => Display::ListItem,
                 "inline" | "ruby" | "contents" => Display::Inline,
@@ -790,7 +814,10 @@ pub fn apply_declaration(
         "gap" | "column-gap" | "row-gap" => {
             let toks = tokens(raw);
             let first = toks.first().map(|s| s.as_str()).unwrap_or("");
-            style.gap = css::parse_length(first).and_then(|l| l.resolve_px(0.0, 16.0, 16.0)).unwrap_or(0.0);
+            let g = css::parse_length(first).and_then(|l| l.resolve_px(0.0, 16.0, 16.0)).unwrap_or(0.0);
+            style.gap = g;
+            // P5：`gap` 同时作用于网格（此前只认 grid-gap，导致 gap:10px 的网格没有间隙）
+            style.grid_gap = g;
         }
         "vertical-align" => {
             style.vertical_align = match lower.as_str() {
@@ -998,10 +1025,22 @@ pub fn apply_declaration(
             }
         }
         "grid-template-columns" => {
-            style.grid_cols = parse_tracks(&lower, raw, parent_font, root_font);
+            if lower.trim() == "subgrid" {
+                // P5：列方向 subgrid —— 轨道由父网格在布局时注入
+                style.grid_subgrid_cols = true;
+                style.grid_cols = Vec::new();
+            } else {
+                style.grid_subgrid_cols = false;
+                style.grid_cols = parse_tracks(&lower, raw, parent_font, root_font);
+            }
         }
         "grid-template-rows" => {
-            style.grid_rows = parse_tracks(&lower, raw, parent_font, root_font);
+            if lower.trim() == "subgrid" {
+                // 行方向 subgrid 目前按隐式自动行处理（不继承父级行高）
+                style.grid_rows = Vec::new();
+            } else {
+                style.grid_rows = parse_tracks(&lower, raw, parent_font, root_font);
+            }
         }
         "grid-template-areas" => {
             style.grid_areas = parse_grid_areas(raw);
@@ -1103,6 +1142,31 @@ pub fn apply_declaration(
         }
         "filter" => {
             style.filters = parse_filter(&lower);
+        }
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            style.backdrop_filters = parse_filter(&lower);
+        }
+        "mask-image" | "-webkit-mask-image" | "mask" => {
+            if lower.trim() == "none" {
+                style.mask_image = None;
+            } else if let Some(g) = parse_gradient(raw) {
+                style.mask_image = Some(g);
+            }
+        }
+        "break-inside" | "page-break-inside" => {
+            style.break_inside_avoid = matches!(lower.trim(), "avoid" | "avoid-column" | "avoid-page" | "avoid-region");
+        }
+        "break-before" | "page-break-before" => {
+            style.break_before_col = matches!(
+                lower.trim(),
+                "column" | "always" | "page" | "left" | "right" | "recto" | "verso"
+            );
+        }
+        "break-after" | "page-break-after" => {
+            style.break_after_col = matches!(
+                lower.trim(),
+                "column" | "always" | "page" | "left" | "right" | "recto" | "verso"
+            );
         }
         "order" => {
             style.order = lower.trim().parse::<i32>().unwrap_or(0);
@@ -1636,6 +1700,303 @@ fn parse_tracks(lower: &str, _raw: &str, font: f32, root_font: f32) -> Vec<Track
         }
     }
     out
+}
+
+// ---------------------------------------------------------------- P5：CSS 渐变（mask-image 用）
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StopPos {
+    Frac(f32),
+    Px(f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientStop {
+    pub pos: Option<StopPos>,
+    pub color: Color,
+}
+
+#[derive(Clone, Debug)]
+pub enum GradientKind {
+    /// 角度：0deg = 向上，90deg = 向右，180deg = 向下（默认）
+    Linear { angle: f32 },
+    /// 以盒子中心为圆心、到最远角为半径的圆（farthest-corner）
+    Radial,
+}
+
+#[derive(Clone, Debug)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    pub stops: Vec<GradientStop>,
+}
+
+fn split_top_commas(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q { quote = None; }
+            continue;
+        }
+        match c {
+            '"' | '\'' => { quote = Some(c); cur.push(c); }
+            '(' => { depth += 1; cur.push(c); }
+            ')' => { depth -= 1; cur.push(c); }
+            ',' if depth <= 0 => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() { out.push(cur); }
+    out
+}
+
+/// 按顶层空白切词（括号里的逗号/空格不切）
+fn split_top_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for c in s.chars() {
+        match c {
+            '(' => { depth += 1; cur.push(c); }
+            ')' => { depth -= 1; cur.push(c); }
+            c if c.is_whitespace() && depth <= 0 => {
+                if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
+fn parse_angle_deg(s: &str) -> Option<f32> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Some(v) = t.strip_suffix("deg") {
+        return v.trim().parse::<f32>().ok();
+    }
+    if let Some(v) = t.strip_suffix("turn") {
+        return v.trim().parse::<f32>().ok().map(|x| x * 360.0);
+    }
+    if let Some(v) = t.strip_suffix("rad") {
+        return v.trim().parse::<f32>().ok().map(|x| x.to_degrees());
+    }
+    if let Some(v) = t.strip_suffix("grad") {
+        return v.trim().parse::<f32>().ok().map(|x| x * 0.9);
+    }
+    None
+}
+
+fn parse_stop_pos(tok: &str) -> Option<StopPos> {
+    let t = tok.trim().to_ascii_lowercase();
+    if let Some(v) = t.strip_suffix('%') {
+        return v.trim().parse::<f32>().ok().map(|x| StopPos::Frac(x / 100.0));
+    }
+    if let Some(v) = t.strip_suffix("px") {
+        return v.trim().parse::<f32>().ok().map(StopPos::Px);
+    }
+    if let Ok(v) = t.parse::<f32>() {
+        // 无单位数字按 CSS 语义只有在 0 时合法，这里宽松当作比例（0~1）
+        return Some(StopPos::Frac(v));
+    }
+    None
+}
+
+/// 解析 `linear-gradient(...)` / `radial-gradient(...)`（可带 repeating- 前缀）
+pub fn parse_gradient(raw: &str) -> Option<Gradient> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let (kind_linear, open) = if let Some(i) = lower.find("linear-gradient(") {
+        (true, i + "linear-gradient".len())
+    } else if let Some(i) = lower.find("repeating-linear-gradient(") {
+        (true, i + "repeating-linear-gradient".len())
+    } else if let Some(i) = lower.find("radial-gradient(") {
+        (false, i + "radial-gradient".len())
+    } else if let Some(i) = lower.find("repeating-radial-gradient(") {
+        (false, i + "repeating-radial-gradient".len())
+    } else {
+        return None;
+    };
+    // 找到与 open 处 '(' 匹配的 ')'
+    let bytes = raw.as_bytes();
+    let mut depth = 0i32;
+    let mut close = raw.len();
+    for (k, &b) in bytes.iter().enumerate().skip(open) {
+        if b == b'(' { depth += 1; }
+        if b == b')' {
+            depth -= 1;
+            if depth == 0 { close = k; break; }
+        }
+    }
+    if close <= open { return None; }
+    let inner = &raw[open + 1..close];
+    let args = split_top_commas(inner);
+    if args.is_empty() { return None; }
+    let mut stop_start = 0usize;
+    let kind = if kind_linear {
+        let mut angle = 180.0f32;
+        let first = args[0].trim().to_ascii_lowercase();
+        if first.starts_with("to ") {
+            let dirs: Vec<&str> = first[3..].split_whitespace().collect();
+            let (mut has_top, mut has_bottom, mut has_left, mut has_right) = (false, false, false, false);
+            for d in &dirs {
+                match *d {
+                    "top" => has_top = true,
+                    "bottom" => has_bottom = true,
+                    "left" => has_left = true,
+                    "right" => has_right = true,
+                    _ => {}
+                }
+            }
+            angle = match (has_top, has_bottom, has_left, has_right) {
+                (true, _, _, false) if !has_right => 0.0,
+                (true, _, true, _) => 315.0,
+                (true, _, _, true) => 45.0,
+                (_, true, true, _) => 225.0,
+                (_, true, _, true) => 135.0,
+                (_, _, true, _) => 270.0,
+                (_, _, _, true) => 90.0,
+                _ => 180.0,
+            };
+            stop_start = 1;
+        } else if let Some(a) = parse_angle_deg(&first) {
+            angle = a;
+            stop_start = 1;
+        }
+        GradientKind::Linear { angle }
+    } else {
+        // radial：第一段若是形状/位置（circle / ellipse / at ... / closest-* / farthest-*）则跳过
+        let first = args[0].trim().to_ascii_lowercase();
+        let is_shape = first.starts_with("circle")
+            || first.starts_with("ellipse")
+            || first.starts_with("at ")
+            || first.starts_with("closest")
+            || first.starts_with("farthest")
+            || first.contains(" at ");
+        if is_shape && !css::parse_color(&first).is_some() {
+            stop_start = 1;
+        }
+        GradientKind::Radial
+    };
+    let mut stops: Vec<GradientStop> = Vec::new();
+    for a in args.iter().skip(stop_start) {
+        let words = split_top_words(a.trim());
+        if words.is_empty() { continue; }
+        let mut color: Option<Color> = None;
+        let mut positions: Vec<StopPos> = Vec::new();
+        for w in &words {
+            if color.is_none() {
+                if let Some(c) = css::parse_color(w) {
+                    color = Some(c);
+                    continue;
+                }
+            }
+            if let Some(p) = parse_stop_pos(w) {
+                positions.push(p);
+            } else if let Some(c) = css::parse_color(w) {
+                color = Some(c);
+            }
+        }
+        let Some(color) = color else { continue };
+        if positions.is_empty() {
+            stops.push(GradientStop { pos: None, color });
+        } else {
+            for p in positions.into_iter().take(2) {
+                stops.push(GradientStop { pos: Some(p), color });
+            }
+        }
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    Some(Gradient { kind, stops })
+}
+
+/// 把一个渐变的 stop 位置解析成「沿渐变线长度 L 的像素位置」
+pub fn resolve_gradient_stops(g: &Gradient, length: f32) -> Vec<(f32, Color)> {
+    let n = g.stops.len();
+    let mut out: Vec<(Option<f32>, Color)> = Vec::with_capacity(n);
+    for st in &g.stops {
+        let p = st.pos.as_ref().map(|p| match *p {
+            StopPos::Frac(f) => f * length,
+            StopPos::Px(v) => v,
+        });
+        out.push((p, st.color));
+    }
+    // 第一个没写位置 → 0；最后一个没写 → length
+    if n > 0 && out[0].0.is_none() {
+        out[0].0 = Some(0.0);
+    }
+    if n > 0 && out[n - 1].0.is_none() {
+        out[n - 1].0 = Some(length);
+    }
+    // 中间连续的未定位 stop 均匀插值
+    let mut i = 0usize;
+    while i < n {
+        if out[i].0.is_none() {
+            let start = i - 1;
+            let mut j = i;
+            while j < n && out[j].0.is_none() {
+                j += 1;
+            }
+            let a = out[start].0.unwrap_or(0.0);
+            let b = if j < n { out[j].0.unwrap_or(length) } else { length };
+            let cnt = (j - start) as f32;
+            for (k, idx) in (start + 1..j).enumerate() {
+                out[idx].0 = Some(a + (b - a) * (k as f32 + 1.0) / cnt);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.into_iter().map(|(p, c)| (p.unwrap_or(0.0), c)).collect()
+}
+
+/// 计算渐变在盒子内 (px,py) 处的颜色（非预乘 RGBA 线性插值）
+pub fn gradient_color_at(g: &Gradient, stops: &[(f32, Color)], px: f32, py: f32, rx: f32, ry: f32, w: f32, h: f32) -> Color {
+    let (cx, cy) = (rx + w / 2.0, ry + h / 2.0);
+    let (t, length) = match &g.kind {
+        GradientKind::Linear { angle } => {
+            let a = angle.to_radians();
+            let (dx, dy) = (a.sin(), -a.cos());
+            let len = (w * dx.abs() + h * dy.abs()).max(1e-3);
+            (0.5 + ((px - cx) * dx + (py - cy) * dy) / len, len)
+        }
+        GradientKind::Radial => {
+            let radius = ((w / 2.0).powi(2) + (h / 2.0).powi(2)).sqrt().max(1e-3);
+            ((((px - cx).powi(2) + (py - cy).powi(2)).sqrt()) / radius, radius)
+        }
+    };
+    let _ = length;
+    if stops.is_empty() {
+        return Color::rgba(0, 0, 0, 0);
+    }
+    // 把 t∈[0,1] 换算回沿渐变线的像素位置
+    let line_pos = t * match &g.kind {
+        GradientKind::Linear { .. } => {
+            let a = match &g.kind { GradientKind::Linear { angle } => *angle, _ => 180.0 };
+            let ar = a.to_radians();
+            let (dx, dy) = (ar.sin(), -ar.cos());
+            (w * dx.abs() + h * dy.abs()).max(1e-3)
+        }
+        GradientKind::Radial => ((w / 2.0).powi(2) + (h / 2.0).powi(2)).sqrt().max(1e-3),
+    };
+    if line_pos <= stops[0].0 {
+        return stops[0].1;
+    }
+    for k in 0..stops.len() - 1 {
+        let (p0, c0) = stops[k];
+        let (p1, c1) = stops[k + 1];
+        if line_pos <= p1 || k + 2 == stops.len() {
+            let span = (p1 - p0).max(1e-6);
+            let f = ((line_pos - p0) / span).clamp(0.0, 1.0);
+            let mix = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0) as u8 };
+            return Color::rgba(mix(c0.r, c1.r), mix(c0.g, c1.g), mix(c0.b, c1.b), mix(c0.a, c1.a));
+        }
+    }
+    stops[stops.len() - 1].1
 }
 
 /// 解析 CSS `filter`：brightness / contrast / saturate / grayscale / sepia / invert /
