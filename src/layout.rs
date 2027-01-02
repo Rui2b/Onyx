@@ -199,7 +199,26 @@ impl LayoutBox {
             b.attr_h = Some(attr("height").unwrap_or(150.0));
             return Some(b);
         }
-        if tag == "img" {
+        if tag == "svg" {
+            let col = style.color;
+            let hex = format!("#{:02x}{:02x}{:02x}", col.r, col.g, col.b);
+            if let Some(src) = serialize_svg(doc, id, &hex) {
+                let css_w = style.width.resolve_px(0.0, style.font_size, 16.0);
+                let css_h = style.height.resolve_px(0.0, style.font_size, 16.0);
+                let aw = css_w
+                    .or_else(|| doc.attr(id, "width").and_then(|v| v.trim().parse::<f32>().ok()))
+                    .unwrap_or(24.0);
+                if let Ok(bmp) = crate::svg::rasterize(&src, Some((aw * 3.0).max(48.0))) {
+                    let mut b = empty_box(Kind::Image, style.clone(), Some(id));
+                    let bh = css_h.unwrap_or(bmp.h as f32);
+                    b.attr_w = Some(aw);
+                    b.attr_h = Some(bh);
+                    b.image = Some(std::rc::Rc::new(bmp));
+                    return Some(b);
+                }
+            }
+        }
+        if tag == "img" || tag == "iframe" {
             let bmp = images.get(&id).cloned();
             let attr = |name: &str| {
                 doc.attr(id, name)
@@ -223,9 +242,51 @@ impl LayoutBox {
             Display::None => return None,
         };
 
+        // 表单控件用合成文本显示当前 value / 选中项，方便布局、绘制与光标定位
+        let mut synth_text: Option<String> = None;
+        if tag == "input" {
+            let ty = doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase();
+            synth_text = Some(match ty.as_str() {
+                "checkbox" => if doc.attr(id, "checked").is_some() { "✓".into() } else { String::new() },
+                "radio" => if doc.attr(id, "checked").is_some() { "●".into() } else { String::new() },
+                "submit" => doc.attr(id, "value").unwrap_or("Submit").to_string(),
+                "reset" => doc.attr(id, "value").unwrap_or("Reset").to_string(),
+                "button" => doc.attr(id, "value").unwrap_or("Button").to_string(),
+                "file" => "Choose File".into(),
+                "hidden" => String::new(),
+                "password" => "•".repeat(doc.attr(id, "value").unwrap_or("").chars().count()),
+                _ => {
+                    let v = doc.attr(id, "value").unwrap_or("");
+                    if v.is_empty() { doc.attr(id, "placeholder").unwrap_or("").to_string() } else { v.to_string() }
+                }
+            });
+        } else if tag == "textarea" {
+            synth_text = Some(match doc.attr(id, "value") {
+                Some(v) => v.to_string(),
+                None => doc.text_content(id),
+            });
+        } else if tag == "select" {
+            let mut chosen: Option<String> = None;
+            let mut first: Option<String> = None;
+            for &o in doc.children(id) {
+                if doc.tag(o) == Some("option") {
+                    let label = doc.text_content(o);
+                    let label = if label.trim().is_empty() {
+                        doc.attr(o, "value").unwrap_or("").to_string()
+                    } else { label };
+                    if doc.attr(o, "selected").is_some() && chosen.is_none() {
+                        chosen = Some(label.clone());
+                    }
+                    if first.is_none() { first = Some(label); }
+                }
+            }
+            synth_text = Some(chosen.or(first).unwrap_or_default());
+        }
+        let child_ids: &[NodeId] = if synth_text.is_some() { &[] } else { doc.children(id) };
+
         let mut children: Vec<Flow> = Vec::new();
         let mut li_index = 0usize;
-        for &c in doc.children(id) {
+        for &c in child_ids {
             let child_style = styles[c].clone();
             // 行内元素里出现块级子元素 → 提升为块
             if kind == Kind::Inline {
@@ -256,6 +317,14 @@ impl LayoutBox {
             }
             if let Some(b) = LayoutBox::build(doc, c, styles, images, child_marker) {
                 children.push(Flow::Box(b));
+            }
+        }
+        if let Some(txt) = synth_text {
+            if !txt.is_empty() || tag == "textarea" {
+                let ts = Rc::new(style.for_text(false));
+                let mut tb = empty_box(Kind::Text, ts, Some(id));
+                tb.text = txt;
+                children.push(Flow::Box(tb));
             }
         }
 
@@ -329,7 +398,11 @@ impl LayoutBox {
         }
 
         // ---- 宽度
-        let specified_w = resolve(self.style.width, cb_width, font, root);
+        let specified_w = if self.style.width == Length::MaxContent {
+            Some(max_content_width(self, ctx))
+        } else {
+            resolve(self.style.width, cb_width, font, root)
+        };
         let bb = self.style.border_box_sizing;
         let to_content_w = |v: f32| if bb { (v - bb_w_extra).max(0.0) } else { v };
         let mut width = match specified_w {
@@ -551,6 +624,11 @@ impl LayoutBox {
             let mut st = (**style).clone();
             st.margin = Edges::default();
             st.margin_auto = [false; 2];
+            // Anonymous flex items wrap text runs only: the parent's padding,
+            // border and background stay on the flex container, not on the wrapper.
+            st.padding = Edges::default();
+            st.border = Edges::default();
+            st.background = crate::css::Color::rgba(0, 0, 0, 0);
             st.width = Length::Auto;
             let mut wrapper = empty_box(Kind::Block, Rc::new(st), None);
             wrapper.children = children;
@@ -610,15 +688,74 @@ impl LayoutBox {
         let root = ctx.root_font;
 
         if self.style.flex_dir == FlexDir::Column {
-            let mut cy = y;
-            let mut out = Vec::with_capacity(items.len());
+            let n = items.len();
+            let gap = self.style.gap;
+            let cb_h = ctx.cb_h.unwrap_or(0.0);
+            let avail_h = resolve(self.style.height, cb_h, self.style.font_size, ctx.root_font)
+                .or_else(|| resolve(self.style.min_height, cb_h, self.style.font_size, ctx.root_font));
+            // Measure natural heights first (at y=0) so flex-grow / justify-content can use the free space.
+            let mut laid: Vec<(LayoutBox, f32)> = Vec::with_capacity(n);
             for mut b in items {
-                let h = b.layout(x, cy, width, ctx);
-                cy += h;
+                let h = b.layout(x, 0.0, width, ctx);
+                laid.push((b, h));
+            }
+            let mut total = gap * (n as f32 - 1.0).max(0.0);
+            for (_, h) in &laid {
+                total += *h;
+            }
+            let target_h = avail_h.unwrap_or(total).max(total);
+            let free = (target_h - total).max(0.0);
+            let grow_sum: f32 = laid.iter().map(|(b, _)| b.style.flex_grow).sum();
+            let mut grow_extra = vec![0.0f32; n];
+            if free > 0.5 && grow_sum > 0.0 {
+                for (i, (b, _)) in laid.iter().enumerate() {
+                    if b.style.flex_grow > 0.0 {
+                        grow_extra[i] = free * b.style.flex_grow / grow_sum;
+                    }
+                }
+            }
+            let leftover = if grow_sum > 0.0 { 0.0 } else { free };
+            let (start_off, extra_gap) = match self.style.justify {
+                Justify::Center => (leftover / 2.0, 0.0),
+                Justify::End => (leftover, 0.0),
+                Justify::SpaceBetween if n > 1 => (0.0, leftover / (n as f32 - 1.0)),
+                Justify::SpaceAround => (leftover / (2.0 * n as f32), leftover / n as f32),
+                _ => (0.0, 0.0),
+            };
+            let mut cy = y + start_off;
+            let mut out = Vec::with_capacity(n);
+            for (mut b, h) in laid {
+                let idx = out.len();
+                let extra = grow_extra[idx];
+                if extra > 0.0 {
+                    // 不重新布局（会破坏已生成的子树），只把盒体拉高，并按 justify 平移其内部子项
+                    b.rect.h += extra;
+                    if b.kind == Kind::Flex && b.style.flex_dir == FlexDir::Column {
+                        let dy = match b.style.justify {
+                            Justify::Center => extra / 2.0,
+                            Justify::End => extra,
+                            _ => 0.0,
+                        };
+                        if dy.abs() > 0.01 {
+                            for f in b.children.iter_mut() {
+                                match f {
+                                    Flow::Box(c) => shift_box(c, 0.0, dy),
+                                    Flow::Line(l) => {
+                                        l.y += dy;
+                                        l.baseline += dy;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let cur_y = b.border_box().y;
+                shift_box(&mut b, 0.0, cy - cur_y);
+                cy += h + extra + gap + extra_gap;
                 out.push(Flow::Box(b));
             }
             self.children = out;
-            return (cy - y).max(0.0);
+            return (target_h).max(0.0);
         }
 
         let gap = self.style.gap;
@@ -628,9 +765,22 @@ impl LayoutBox {
             .iter()
             .map(|b| {
                 let font = b.style.font_size;
-                resolve(b.style.width, width, font, root_font)
-                    .or_else(|| resolve(b.style.flex_basis, width, font, root_font))
-                    .unwrap_or_else(|| max_content_width(b, ctx).min(width))
+                let extra = b.style.padding.left
+                    + b.style.padding.right
+                    + b.style.border.left
+                    + b.style.border.right;
+                let definite = |v: Option<f32>| -> Option<f32> {
+                    v.map(|w| {
+                        let w = w.max(0.0);
+                        if b.style.border_box_sizing { w } else { w + extra }
+                    })
+                };
+                definite(resolve(b.style.width, width, font, root_font))
+                    .or_else(|| definite(resolve(b.style.flex_basis, width, font, root_font)))
+                    .unwrap_or_else(|| {
+                        let mw = max_content_width(b, ctx) + 4.0;
+                        if b.style.flex_shrink == 0.0 { mw } else { mw.min(width) }
+                    })
                     .max(0.0)
             })
             .collect();
@@ -1227,24 +1377,41 @@ impl LayoutBox {
             if req[i].is_some() {
                 continue;
             }
+            let st = &items[i].style;
+            let span_c = match st.grid_col.1 {
+                GridLine::Span(k) => (k.max(1) as usize).min(ncol),
+                GridLine::Line(k) => resolve_line(GridLine::Line(k), ncol).unwrap_or(1).max(1).min(ncol),
+                GridLine::Auto => 1,
+            };
+            let span_r = match st.grid_row.1 {
+                GridLine::Span(k) => k.max(1) as usize,
+                _ => 1,
+            };
             loop {
-                while occupied.len() <= scan_r {
+                while occupied.len() < scan_r + span_r {
                     occupied.push(vec![false; ncol]);
                 }
-                if scan_c >= ncol {
+                if scan_c + span_c > ncol {
                     scan_c = 0;
                     scan_r += 1;
                     continue;
                 }
-                if !occupied[scan_r][scan_c] {
+                let free = (scan_r..scan_r + span_r).all(|r| {
+                    (scan_c..scan_c + span_c).all(|c| !occupied[r][c])
+                });
+                if free {
+                    for r in scan_r..scan_r + span_r {
+                        for c in scan_c..scan_c + span_c {
+                            occupied[r][c] = true;
+                        }
+                    }
                     cells[i] = Cell {
                         r0: scan_r,
                         c0: scan_c,
-                        span_c: 1,
-                        span_r: 1,
+                        span_c,
+                        span_r,
                     };
-                    occupied[scan_r][scan_c] = true;
-                    scan_c += 1;
+                    scan_c += span_c;
                     break;
                 }
                 scan_c += 1;
@@ -1563,6 +1730,11 @@ fn clamp_height(style: &ComputedStyle, mut h: f32, cb_w: f32, cb_h: Option<f32>,
     let conv = |v: f32| if bb { (v - v_extra).max(0.0) } else { v };
     if let Some(exp) = resolve(style.height, hbase, font, root) {
         h = conv(exp).max(0.0);
+    } else if let Some(r) = style.aspect_ratio {
+        // height:auto 时由 aspect-ratio 和宽度反推高度
+        let bw = if bb { cb_w + v_extra } else { cb_w };
+        let bh = bw / r.max(0.01);
+        h = if bb { (bh - v_extra).max(0.0) } else { bh.max(0.0) };
     }
     if let Some(maxh) = resolve(style.max_height, hbase, font, root) {
         h = h.min(conv(maxh).max(0.0));
@@ -2034,17 +2206,28 @@ fn walk_abs(b: &mut LayoutBox, stack: &mut Vec<Rect>, vp: Rect, ctx: &mut Layout
         let root = ctx.root_font;
         let m = c.style.margin;
         let specified = resolve(c.style.width, cb.w, font, root);
-        let shrink = specified.unwrap_or_else(|| (max_content_width(&c, ctx) + m.left + m.right).min(cb.w));
-        let cb_w = (shrink + m.left + m.right).max(1.0);
+        let left = resolve(c.style.offset[0], cb.w, font, root);
+        let right = resolve(c.style.offset[2], cb.w, font, root);
+        let top = resolve(c.style.offset[1], cb.h, font, root);
+        let bottom = resolve(c.style.offset[3], cb.h, font, root);
+        let cb_w = if specified.is_none() {
+            match (left, right) {
+                // left + right + width:auto stretches the border box across the containing block
+                (Some(l), Some(r)) => (cb.w - l - r).max(1.0),
+                _ => {
+                    let shrink = (max_content_width(&c, ctx) + m.left + m.right).min(cb.w);
+                    (shrink + m.left + m.right).max(1.0)
+                }
+            }
+        } else {
+            let w = specified.unwrap();
+            (w + m.left + m.right + c.style.padding.left + c.style.padding.right + c.style.border.left + c.style.border.right).max(1.0)
+        };
         let prev_cb_h = ctx.cb_h;
         ctx.cb_h = Some(cb.h);
         let _ = c.layout(0.0, 0.0, cb_w, ctx);
         ctx.cb_h = prev_cb_h;
         let bb = c.border_box();
-        let left = resolve(c.style.offset[0], cb.w, font, root);
-        let right = resolve(c.style.offset[2], cb.w, font, root);
-        let top = resolve(c.style.offset[1], cb.h, font, root);
-        let bottom = resolve(c.style.offset[3], cb.h, font, root);
         let tx = match (left, right) {
             (Some(l), _) => cb.x + l,
             (None, Some(r)) => cb.x + cb.w - r - bb.w,
@@ -2157,12 +2340,51 @@ pub fn dump(b: &LayoutBox, doc: &Doc, indent: usize, out: &mut String) {
 }
 
 /// 一个盒子的"最大内容宽度"（不换行、不折行时的最小可能宽度之上的理想宽度）。
+
+fn serialize_svg(doc: &Doc, id: NodeId, cur: &str) -> Option<String> {
+    let mut out = String::new();
+    fn walk(doc: &Doc, id: NodeId, cur: &str, out: &mut String) {
+        match &doc.nodes[id].kind {
+            crate::dom::NodeKind::Text(t) => out.push_str(t),
+            crate::dom::NodeKind::Element(e) => {
+                out.push('<');
+                out.push_str(&e.name);
+                for (k, v) in &e.attrs {
+                    let val = v.replace("currentColor", cur).replace("currentcolor", cur);
+                    let key = if k.eq_ignore_ascii_case("viewbox") { "viewBox" } else { k.as_str() };
+                    out.push_str(&format!(" {}=\"{}\"", key, val.replace('"', "&quot;")));
+                }
+                out.push('>');
+                for &c in &doc.nodes[id].children {
+                    walk(doc, c, cur, out);
+                }
+                out.push_str("</");
+                out.push_str(&e.name);
+                out.push('>');
+            }
+            _ => {}
+        }
+    }
+    if doc.tag(id) != Some("svg") {
+        return None;
+    }
+    walk(doc, id, cur, &mut out);
+    Some(out)
+}
+
 fn max_content_width(b: &LayoutBox, ctx: &mut LayoutCtx) -> f32 {
     // 测量发生在 layout() 之前，盒上的 padding/border 字段还是空的，必须查样式
     let extra = b.style.padding.left
         + b.style.padding.right
         + b.style.border.left
         + b.style.border.right;
+    if b.kind != Kind::Text {
+        if let Some(w) = b.style.width.resolve_px(0.0, b.style.font_size, ctx.root_font) {
+            if w > 0.0 {
+                return if b.style.border_box_sizing { w } else { w + extra };
+            }
+        }
+    }
     match b.kind {
         Kind::Text => {
             let s = &b.style;

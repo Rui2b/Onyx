@@ -176,21 +176,305 @@ fn open_stream(url: &Url) -> Result<Stream, String> {
     }
 }
 
-pub fn fetch(url: &Url) -> Result<Response, String> {
-    fetch_with(url, 5, None)
+
+// ---------------------------------------------------------------- Cookie 罐
+// 浏览器级持久 Cookie：按域名/路径/Secure 匹配，~/.prism-cookies 落盘。
+// fetch 导航/资源请求自动带 Cookie 并收集 Set-Cookie，document.cookie 也读写同一份。
+
+#[derive(Clone, Debug)]
+struct Cookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    secure: bool,
+    http_only: bool,
+    host_only: bool,
 }
 
-/// 以 application/x-www-form-urlencoded 提交一个表单（POST）
+fn cookie_file() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    home.join(".prism-cookies")
+}
+
+fn load_cookies() -> Vec<Cookie> {
+    let text = std::fs::read_to_string(cookie_file()).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 7 { continue; }
+        out.push(Cookie {
+            domain: f[0].to_ascii_lowercase(),
+            path: f[1].to_string(),
+            secure: f[2] == "1",
+            http_only: f[3] == "1",
+            host_only: f[4] == "1",
+            name: f[5].to_string(),
+            value: f[6..].join("\t"),
+        });
+    }
+    out
+}
+
+fn save_cookies(list: &[Cookie]) {
+    let mut s = String::new();
+    for c in list {
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            c.domain, c.path, if c.secure { 1 } else { 0 }, if c.http_only { 1 } else { 0 },
+            if c.host_only { 1 } else { 0 }, c.name, c.value.replace(['\n', '\r', '\t'], " ")
+        ));
+    }
+    let _ = std::fs::write(cookie_file(), s);
+}
+
+fn jar() -> &'static std::sync::Mutex<Vec<Cookie>> {
+    static JAR: std::sync::OnceLock<std::sync::Mutex<Vec<Cookie>>> = std::sync::OnceLock::new();
+    JAR.get_or_init(|| std::sync::Mutex::new(load_cookies()))
+}
+
+fn default_cookie_path(url: &Url) -> String {
+    let p = &url.path;
+    match p.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => p[..i].to_string(),
+    }
+}
+
+fn domain_matches(req_host: &str, c: &Cookie) -> bool {
+    if c.host_only {
+        req_host == c.domain
+    } else {
+        req_host == c.domain || req_host.ends_with(&format!(".{}", c.domain))
+    }
+}
+
+fn path_matches(req_path: &str, cpath: &str) -> bool {
+    if req_path == cpath { return true; }
+    if !req_path.starts_with(cpath) { return false; }
+    cpath.ends_with('/') || req_path.as_bytes().get(cpath.len()) == Some(&b'/')
+}
+
+fn store_set_cookie(url: &Url, raw: &str) {
+    let mut parts = raw.split(';');
+    let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else { return };
+    let name = name.trim().to_string();
+    if name.is_empty() { return; }
+    let value = value.trim().to_string();
+    let mut c = Cookie {
+        name,
+        value,
+        domain: url.host.clone(),
+        path: default_cookie_path(url),
+        secure: false,
+        http_only: false,
+        host_only: true,
+    };
+    let mut expires_now = false;
+    for attr in parts {
+        let attr = attr.trim();
+        let lower = attr.to_ascii_lowercase();
+        if lower == "secure" {
+            c.secure = true;
+        } else if lower == "httponly" {
+            c.http_only = true;
+        } else if let Some(v) = lower.strip_prefix("path=") {
+            c.path = attr[5..].trim().to_string();
+            if c.path.is_empty() || !c.path.starts_with('/') { c.path = "/".into(); }
+        } else if let Some(_v) = lower.strip_prefix("domain=") {
+            let d = attr[7..].trim().trim_start_matches('.').to_ascii_lowercase();
+            // 拒绝不属于请求域的 Domain（防止跨站写 Cookie）
+            if !d.is_empty() && (url.host == d || url.host.ends_with(&format!(".{d}"))) {
+                c.domain = d;
+                c.host_only = false;
+            }
+        } else if let Some(v) = lower.strip_prefix("max-age=") {
+            if let Ok(secs) = v.trim().parse::<i64>() {
+                if secs <= 0 { expires_now = true; }
+            }
+        } else if let Some(v) = lower.strip_prefix("expires=") {
+            if v.contains("1970") || v.contains("1969") { expires_now = true; }
+        }
+    }
+    let mut g = jar().lock().unwrap();
+    g.retain(|x| !(x.name == c.name && x.domain == c.domain && x.path == c.path));
+    if !expires_now {
+        g.push(c);
+    }
+    save_cookies(&g);
+}
+
+fn cookie_header_for_url(url: &Url) -> String {
+    let g = jar().lock().unwrap();
+    let mut out = Vec::new();
+    for c in g.iter() {
+        if c.secure && url.scheme != "https" { continue; }
+        if !domain_matches(&url.host, c) { continue; }
+        if !path_matches(&url.path, &c.path) { continue; }
+        out.push(format!("{}={}", c.name, c.value));
+    }
+    out.join("; ")
+}
+
+/// document.cookie getter：不暴露 HttpOnly
+pub fn document_cookie_get(url: &str) -> String {
+    let Ok(u) = Url::parse(url) else { return String::new() };
+    let g = jar().lock().unwrap();
+    let mut out = Vec::new();
+    for c in g.iter() {
+        if c.http_only { continue; }
+        if c.secure && u.scheme != "https" { continue; }
+        if !domain_matches(&u.host, c) { continue; }
+        if !path_matches(&u.path, &c.path) { continue; }
+        out.push(format!("{}={}", c.name, c.value));
+    }
+    out.join("; ")
+}
+
+/// document.cookie setter：不允许脚本设置 HttpOnly（直接丢弃该属性）
+pub fn document_cookie_set(url: &str, cookie: &str) {
+    let Ok(u) = Url::parse(url) else { return };
+    let cleaned = cookie.replace("httponly", "").replace("HttpOnly", "");
+    store_set_cookie(&u, &cleaned);
+}
+
+/// 两个 URL 是否同源（协议 + 主机 + 端口）
+pub fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+pub fn origin_of(url: &Url) -> String {
+    let default = if url.scheme == "https" { 443 } else { 80 };
+    if url.port == default {
+        format!("{}://{}", url.scheme, url.host)
+    } else {
+        format!("{}://{}:{}", url.scheme, url.host, url.port)
+    }
+}
+
+pub fn fetch(url: &Url) -> Result<Response, String> {
+    fetch_request(url, "GET", None, None, &[], None, true, 5)
+}
+
+/// 以 application/x-www-form-urlencoded 提交一个表单（POST）——导航级请求，带 Cookie
 pub fn post_form(url: &Url, body: &[u8]) -> Result<Response, String> {
+    fetch_request(url, "POST", Some(body), None, &[], None, true, 5)
+}
+
+/// 提交 multipart/form-data（文件上传）
+pub fn post_multipart(url: &Url, content_type: &str, body: &[u8]) -> Result<Response, String> {
+    let headers = vec![("Content-Type".to_string(), content_type.to_string())];
+    fetch_request(url, "POST", Some(body), None, &headers, None, true, 5)
+}
+
+/// 抓取资源；`want` 用于给 Accept 头（css/image 等）。
+pub fn fetch_with(url: &Url, max_redirects: usize, want: Option<&str>) -> Result<Response, String> {
+    fetch_request(url, "GET", None, want, &[], None, true, max_redirects)
+}
+
+/// JS fetch：带页面 origin 的 CORS 请求。
+/// 跨源时自动发 Origin 头、非简单请求先 OPTIONS 预检、校验 ACAO。
+pub fn fetch_cors(
+    url: &Url,
+    origin: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    headers: &[(String, String)],
+) -> Result<Response, String> {
+    let method_up = method.to_ascii_uppercase();
+    let base = Url::parse(origin).ok();
+    let cross = base.as_ref().map(|b| !same_origin(b, url)).unwrap_or(true);
+    if !cross {
+        let mut hs = headers.to_vec();
+        if body.is_some() && !hs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+            hs.push(("Content-Type".into(), "text/plain;charset=UTF-8".into()));
+        }
+        return fetch_request(url, &method_up, body, None, &hs, None, true, 5);
+    }
+    // 跨源：判断要不要预检（非 GET/HEAD/POST，或带自定义头）
+    let simple_method = matches!(method_up.as_str(), "GET" | "HEAD" | "POST");
+    let has_non_simple_header = headers.iter().any(|(k, _)| {
+        !matches!(k.to_ascii_lowercase().as_str(), "accept" | "accept-language" | "content-language" | "content-type")
+    });
+    let simple_ct = headers.iter().all(|(k, v)| {
+        !k.eq_ignore_ascii_case("content-type")
+            || matches!(
+                v.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+                "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+            )
+    });
+    if !simple_method || has_non_simple_header || !simple_ct {
+        let mut pre_headers = vec![
+            ("Origin".into(), origin.to_string()),
+            ("Access-Control-Request-Method".into(), method_up.clone()),
+        ];
+        if !headers.is_empty() {
+            let names: Vec<String> = headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+            pre_headers.push(("Access-Control-Request-Headers".into(), names.join(", ")));
+        }
+        let pre = fetch_request(url, "OPTIONS", None, None, &pre_headers, Some(origin), false, 5)?;
+        if pre.status < 200 || pre.status >= 300 {
+            return Err(format!("CORS 预检失败：HTTP {}", pre.status));
+        }
+        let acao = pre.header("access-control-allow-origin").unwrap_or("");
+        if acao != "*" && acao != origin {
+            return Err("CORS 预检被拒绝：Access-Control-Allow-Origin 不匹配".into());
+        }
+        let acam = pre.header("access-control-allow-methods").unwrap_or("");
+        if !acam.split(',').any(|m| m.trim().eq_ignore_ascii_case(&method_up)) {
+            return Err(format!("CORS 预检被拒绝：未允许方法 {method_up}"));
+        }
+    }
+    let mut hs = headers.to_vec();
+    if body.is_some() && !hs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        hs.push(("Content-Type".into(), "text/plain;charset=UTF-8".into()));
+    }
+    let resp = fetch_request(url, &method_up, body, None, &hs, Some(origin), false, 5)?;
+    let _ = origin;
+    Ok(resp)
+}
+
+/// 发起请求并跟随重定向。`origin_override` 用于给跨源请求附加 Origin 头并关闭 Cookie。
+fn fetch_request(
+    url: &Url,
+    method: &str,
+    body: Option<&[u8]>,
+    want: Option<&str>,
+    headers: &[(String, String)],
+    origin_override: Option<&str>,
+    send_cookies: bool,
+    max_redirects: usize,
+) -> Result<Response, String> {
     let mut current = url.clone();
-    let mut hops = 0;
+    let mut cur_method = method.to_string();
+    let mut cur_body = body.map(|b| b.to_vec());
+    let mut hops = 0usize;
+    let mut req_headers: Vec<(String, String)> = headers.to_vec();
+    if let Some(origin) = origin_override {
+        if !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("origin")) {
+            req_headers.push(("Origin".into(), origin.to_string()));
+        }
+    }
     loop {
-        let resp = fetch_once(&current, None, "POST", Some(body))?;
+        let cross = origin_override
+            .and_then(|o| Url::parse(o).ok())
+            .map(|b| !same_origin(&b, &current))
+            .unwrap_or(false);
+        let resp = fetch_once(&current, want, &cur_method, cur_body.as_deref(), &req_headers, send_cookies && !cross)?;
         let status = resp.status;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location").map(|s| s.to_string()) {
-                if hops < 5 {
+                if hops < max_redirects {
                     if let Some(next) = current.resolve(&loc) {
+                        if matches!(status, 303) || (matches!(status, 301 | 302) && cur_method == "POST") {
+                            cur_method = "GET".into();
+                            cur_body = None;
+                            req_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length"));
+                        }
                         current = next;
                         hops += 1;
                         continue;
@@ -198,26 +482,12 @@ pub fn post_form(url: &Url, body: &[u8]) -> Result<Response, String> {
                 }
             }
         }
-        return Ok(resp);
-    }
-}
-
-/// 抓取资源；`want` 用于给 Accept 头（css/image 等）。
-pub fn fetch_with(url: &Url, max_redirects: usize, want: Option<&str>) -> Result<Response, String> {
-    let mut current = url.clone();
-    let mut hops = 0;
-    loop {
-        let resp = fetch_once(&current, want, "GET", None)?;
-        let status = resp.status;
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = resp.header("location").map(|s| s.to_string()) {
-                if hops < max_redirects {
-                    if let Some(next) = current.resolve(&loc) {
-                        current = next;
-                        hops += 1;
-                        continue;
-                    }
-                }
+        // 跨源 fetch 的响应必须带匹配的 ACAO 才允许页面读取
+        if cross {
+            let acao = resp.header("access-control-allow-origin").unwrap_or("");
+            let origin = origin_override.unwrap_or("");
+            if acao != "*" && acao != origin {
+                return Err(format!("CORS 阻止读取 {}：缺少匹配的 Access-Control-Allow-Origin", current.display()));
             }
         }
         return Ok(resp);
@@ -229,18 +499,35 @@ fn fetch_once(
     want: Option<&str>,
     method: &str,
     body: Option<&[u8]>,
+    headers: &[(String, String)],
+    send_cookies: bool,
 ) -> Result<Response, String> {
     let prof = std::env::var("PRISM_TLS_DEBUG").is_ok();
     let t_open = std::time::Instant::now();
     let mut stream = open_stream(url)?;
     let open_ms = t_open.elapsed().as_millis();
-    let extra = match body {
-        Some(b) => format!(
-            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
-            b.len()
-        ),
-        None => String::new(),
-    };
+    let mut extra = String::new();
+    let mut has_ct = false;
+    let mut has_cl = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-type") { has_ct = true; }
+        if k.eq_ignore_ascii_case("content-length") { has_cl = true; }
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        if !has_ct {
+            extra.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+        }
+        if !has_cl {
+            extra.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+    }
+    if send_cookies {
+        let ck = cookie_header_for_url(url);
+        if !ck.is_empty() {
+            extra.push_str(&format!("Cookie: {ck}\r\n"));
+        }
+    }
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Prism/1.0 (+Onyx; pure-rust engine)\r\nAccept: {}\r\nAccept-Encoding: gzip\r\n{}\r\nConnection: close\r\n\r\n",
         method,
@@ -262,8 +549,6 @@ fn fetch_once(
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
-    // 有些 CDN 即使收到 Connection: close 也要等 keep-alive 超时（约 1 秒）才断开。
-    // 之前死等 EOF，导致每个请求白白多 ~1.1 秒；这里按 Content-Length / chunked 终止块提前收工。
     let mut head_parsed = false;
     let mut content_len: Option<usize> = None;
     let mut chunked_resp = false;
@@ -317,7 +602,6 @@ fn fetch_once(
     }
 
     if prof { eprintln!("[tls] {}: open {open_ms} ms / write(含握手) {write_ms} ms / total {:?}", url.host, t_open.elapsed()); }
-    // 拆分头部与正文
     let sep = find(&raw, b"\r\n\r\n").ok_or_else(|| "响应头不完整".to_string())?;
     let head = String::from_utf8_lossy(&raw[..sep]).to_string();
     let mut body = raw[sep + 4..].to_vec();
@@ -332,7 +616,12 @@ fn fetch_once(
     let mut headers = Vec::new();
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim().to_string();
+            if k == "set-cookie" {
+                store_set_cookie(url, &v);
+            }
+            headers.push((k, v));
         }
     }
     let chunked = headers

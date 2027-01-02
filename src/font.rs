@@ -714,8 +714,37 @@ fn default_font_candidates() -> (Vec<Vec<String>>, Vec<Vec<String>>, Vec<Vec<Str
     (sans, serif, mono)
 }
 
+
+/// Windows：系统自带 Arial / Times New Roman / Consolas 的完整四口之家，
+/// 都是自研光栅器能直接解析的 TrueType 轮廓。
+#[cfg(target_os = "windows")]
+fn default_font_candidates() -> (Vec<Vec<String>>, Vec<Vec<String>>, Vec<Vec<String>>) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let fonts = format!("{windir}\\Fonts");
+    let p = |name: &str| format!("{fonts}\\{name}");
+    let sans = vec![
+        vec![p("arial.ttf"), p("segoeui.ttf")],
+        vec![p("arialbd.ttf"), p("segoeuib.ttf")],
+        vec![p("ariali.ttf"), p("segoeuii.ttf")],
+        vec![p("arialbi.ttf"), p("segoeuiz.ttf")],
+    ];
+    let serif = vec![
+        vec![p("times.ttf"), p("georgia.ttf")],
+        vec![p("timesbd.ttf"), p("georgiab.ttf")],
+        vec![p("timesi.ttf"), p("georgiai.ttf")],
+        vec![p("timesbi.ttf"), p("georgiaz.ttf")],
+    ];
+    let mono = vec![
+        vec![p("consola.ttf"), p("cour.ttf")],
+        vec![p("consolab.ttf"), p("courbd.ttf")],
+        vec![p("consolai.ttf"), p("couri.ttf")],
+        vec![p("consolaz.ttf"), p("courbi.ttf")],
+    ];
+    (sans, serif, mono)
+}
+
 /// 其它平台：给个空表，靠 PRISM_FONT_* 环境变量兜底
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn default_font_candidates() -> (Vec<Vec<String>>, Vec<Vec<String>>, Vec<Vec<String>>) {
     (vec![vec![], vec![], vec![], vec![]], vec![vec![], vec![], vec![], vec![]], vec![vec![], vec![], vec![], vec![]])
 }
@@ -742,7 +771,22 @@ fn default_cjk_candidates() -> Vec<(String, usize)> {
     ]
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+
+/// Windows：微软雅黑 → 宋体/黑体 → 等线，覆盖简体中文
+#[cfg(target_os = "windows")]
+fn default_cjk_candidates() -> Vec<(String, usize)> {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let fonts = format!("{windir}\\Fonts");
+    vec![
+        (format!("{fonts}\\msyh.ttc"), 0usize),
+        (format!("{fonts}\\msyhbd.ttc"), 0),
+        (format!("{fonts}\\simsun.ttc"), 0),
+        (format!("{fonts}\\simhei.ttf"), 0),
+        (format!("{fonts}\\msjh.ttc"), 0),
+    ]
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn default_cjk_candidates() -> Vec<(String, usize)> {
     Vec::new()
 }

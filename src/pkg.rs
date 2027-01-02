@@ -600,20 +600,11 @@ pub fn icon_png() -> Vec<u8> {
     icon_png_sized(128)
 }
 
-/// 任意尺寸的 Onyx 图标：按官方 `Onyx.svg`（32×32 viewBox）的六边形本体 +
-/// 镂空切割线几何做距离场采样与超采样抗锯齿；透明底、深色线条。
+/// 任意尺寸的 Prism 图标：直接按官方 `Prism.svg`（34×34 viewBox）的描边几何
+/// 做距离场采样与超采样抗锯齿；透明底、深色线条，与 SVG 源保持一致。
 pub fn icon_png_sized(size: usize) -> Vec<u8> {
     use crate::png::Bitmap;
-    const POLY: [(f32, f32); 6] = [
-        (16.0, 2.5), (26.0, 9.5), (24.0, 23.0),
-        (16.0, 29.8), (8.0, 23.0), (6.0, 9.5),
-    ];
-    const CUTS: [(f32, f32, f32, f32); 4] = [
-        (16.0, 2.5, 13.5, 15.5),
-        (13.5, 15.5, 8.0, 23.0),
-        (13.5, 15.5, 24.0, 23.0),
-        (13.5, 15.5, 26.0, 9.5),
-    ];
+    const SCALE: f32 = 128.0 / 34.0;
     let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
         let vx = bx - ax;
         let vy = by - ay;
@@ -625,32 +616,26 @@ pub fn icon_png_sized(size: usize) -> Vec<u8> {
         let dy = wy - t * vy;
         (dx * dx + dy * dy).sqrt()
     };
-    let in_hex = |x: f32, y: f32| -> bool {
-        let mut sign = 0.0f32;
-        for i in 0..POLY.len() {
-            let (ax, ay) = POLY[i];
-            let (bx, by) = POLY[(i + 1) % POLY.len()];
-            let cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
-            if cross == 0.0 {
-                continue;
-            }
-            if sign == 0.0 {
-                sign = cross;
-            } else if sign * cross < 0.0 {
-                return false;
-            }
-        }
-        true
-    };
+    // viewBox 坐标系里、translate(0.2 2) 之后的线段：(ax, ay, bx, by, stroke-width)
+    let strokes: [(f32, f32, f32, f32, f32); 7] = [
+        (13.5, 4.5, 24.5, 25.5, 2.5),
+        (24.5, 25.5, 2.5, 25.5, 2.5),
+        (2.5, 25.5, 13.5, 4.5, 2.5),
+        (0.8, 20.0, 8.2, 20.0, 2.1),
+        (20.2, 20.0, 32.8, 13.5, 2.1),
+        (20.2, 20.0, 32.8, 20.0, 2.1),
+        (20.2, 20.0, 32.8, 26.5, 2.1),
+    ];
     let sample = |fx: f32, fy: f32| -> bool {
-        if !in_hex(fx, fy) {
-            return false;
-        }
-        // mask 里白色矩形减去 1.4 宽黑色描边（round join/cap）：离切割线不足 0.7 即被挖空
-        CUTS.iter().all(|&(ax, ay, bx, by)| seg_dist(fx, fy, ax, ay, bx, by) > 0.7)
+        // fx/fy 为 128×128 画布坐标，换回 viewBox 坐标（减去 g transform）
+        let x = fx / SCALE - 0.2;
+        let y = fy / SCALE - 2.0;
+        strokes
+            .iter()
+            .any(|&(ax, ay, bx, by, w)| seg_dist(x, y, ax, ay, bx, by) <= w * 0.5)
     };
     let ss: usize = if size < 64 { 3 } else { 2 };
-    let k = 32.0f32 / size as f32;
+    let k = 128.0f32 / size as f32;
     let mut img = Bitmap::new(size, size, [10, 10, 10, 0]);
     for y in 0..size {
         for x in 0..size {
@@ -699,15 +684,153 @@ pub fn icon_icns() -> Vec<u8> {
     out
 }
 
+
+/// Windows `.ico`：每个条目直接塞 PNG（Vista 起支持），透明底新 Prism 图标。
+pub fn icon_ico() -> Vec<u8> {
+    let sizes = [16usize, 32, 48, 64, 128, 256];
+    let pngs: Vec<Vec<u8>> = sizes.iter().map(|&s| icon_png_sized(s)).collect();
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type 1 = icon
+    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len();
+    for (i, &sz) in sizes.iter().enumerate() {
+        let png = &pngs[i];
+        out.push(if sz >= 256 { 0 } else { sz as u8 });
+        out.push(if sz >= 256 { 0 } else { sz as u8 });
+        out.push(0); // palette
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += png.len();
+    }
+    for png in pngs {
+        out.extend_from_slice(&png);
+    }
+    out
+}
+
+fn zip_push16(v: &mut Vec<u8>, x: u16) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+fn zip_push32(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+/// 纯手写 ZIP（单盘、无加密；UTF-8 文件名；deflate 比原文件小就用 method 8，否则 store）
+fn zip_files(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    const DOS_DATE: u16 = ((2027 - 1980) << 9) | (1 << 5) | 1;
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data) in files {
+        let name_b = name.as_bytes();
+        let crc = crate::deflate::crc32(data);
+        let comp = crate::deflate::deflate(data);
+        let (method, body): (u16, &[u8]) = if comp.len() < data.len() { (8, &comp) } else { (0, data) };
+        let offset = out.len() as u32;
+        zip_push32(&mut out, 0x0403_4b50);
+        zip_push16(&mut out, 20);
+        zip_push16(&mut out, 0x0800);
+        zip_push16(&mut out, method);
+        zip_push16(&mut out, 0);
+        zip_push16(&mut out, DOS_DATE);
+        zip_push32(&mut out, crc);
+        zip_push32(&mut out, body.len() as u32);
+        zip_push32(&mut out, data.len() as u32);
+        zip_push16(&mut out, name_b.len() as u16);
+        zip_push16(&mut out, 0);
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(body);
+
+        zip_push32(&mut central, 0x0201_4b50);
+        zip_push16(&mut central, 20);
+        zip_push16(&mut central, 20);
+        zip_push16(&mut central, 0x0800);
+        zip_push16(&mut central, method);
+        zip_push16(&mut central, 0);
+        zip_push16(&mut central, DOS_DATE);
+        zip_push32(&mut central, crc);
+        zip_push32(&mut central, body.len() as u32);
+        zip_push32(&mut central, data.len() as u32);
+        zip_push16(&mut central, name_b.len() as u16);
+        zip_push16(&mut central, 0);
+        zip_push16(&mut central, 0);
+        zip_push16(&mut central, 0);
+        zip_push16(&mut central, 0);
+        zip_push32(&mut central, 0);
+        zip_push32(&mut central, offset);
+        central.extend_from_slice(name_b);
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    zip_push32(&mut out, 0x0605_4b50);
+    zip_push16(&mut out, 0);
+    zip_push16(&mut out, 0);
+    zip_push16(&mut out, files.len() as u16);
+    zip_push16(&mut out, files.len() as u16);
+    zip_push32(&mut out, central.len() as u32);
+    zip_push32(&mut out, cd_offset);
+    zip_push16(&mut out, 0);
+    out
+}
+
+/// Windows 便携包：prism.exe + 图标 + README + 安装/卸载批处理，解压即用。
+pub fn build_win_zip(binary: &[u8], version: &str, arch: &str, readme: &str) -> Vec<u8> {
+    let readme_win = format!(
+        "Prism {version} for Windows ({arch})\r\n\
+\r\n\
+解压后双击 prism.exe 即可启动浏览器，不需要额外的运行库。\r\n\
+也可以运行 install.bat 安装到当前用户目录并在开始菜单创建快捷方式，\r\n\
+卸载运行 uninstall.bat。\r\n\
+\r\n\
+快捷键：Ctrl+L 地址栏，Ctrl+T 新标签，Ctrl+W 关闭标签，Ctrl+Tab 切换，\r\n\
+Ctrl+1..9 直达标签，Alt+← 后退，Alt+→ 前进，Ctrl+D 书签，Ctrl+S 保存页面，\r\n\
+Ctrl+J 下载列表，Esc 退出。\r\n\
+\r\n\
+命令行：prism.exe <网址或本地 HTML> --gui   打开窗口\r\n\
+        prism.exe <网址或本地 HTML> --out shot.png   无窗口渲染截图\r\n"
+    );
+    let install_bat = "@echo off\r\nsetlocal\r\nset \"DEST=%LOCALAPPDATA%\\Programs\\Prism\"\r\nif not exist \"%DEST%\" mkdir \"%DEST%\"\r\ncopy /Y \"%~dp0prism.exe\" \"%DEST%\\prism.exe\" >nul\r\ncopy /Y \"%~dp0prism.ico\" \"%DEST%\\prism.ico\" >nul\r\npowershell -NoProfile -Command \"$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Programs')+'\\Prism.lnk'); $s.TargetPath='%DEST%\\prism.exe'; $s.WorkingDirectory='%DEST%'; $s.IconLocation='%DEST%\\prism.exe,0'; $s.Save()\"\r\necho Prism installed to %DEST%\r\npause\r\n";
+    let uninstall_bat = "@echo off\r\nsetlocal\r\nset \"DEST=%LOCALAPPDATA%\\Programs\\Prism\"\r\ndel /Q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Prism.lnk\" >nul 2>&1\r\nif exist \"%DEST%\" rmdir /S /Q \"%DEST%\"\r\necho Prism removed.\r\npause\r\n";
+    let files = vec![
+        ("Prism/prism.exe".to_string(), binary.to_vec()),
+        ("Prism/prism.ico".to_string(), icon_ico()),
+        ("Prism/README.md".to_string(), readme.as_bytes().to_vec()),
+        ("Prism/README-Windows.txt".to_string(), readme_win.into_bytes()),
+        ("Prism/install.bat".to_string(), install_bat.as_bytes().to_vec()),
+        ("Prism/uninstall.bat".to_string(), uninstall_bat.as_bytes().to_vec()),
+    ];
+    zip_files(&files)
+}
+
+/// 当前主机的 Debian 架构名
+pub fn host_deb_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "i386",
+        "arm" => "armhf",
+        other => other,
+    }
+}
+
 /// 构建 `.deb`：`!<arch>` 里三个成员 —— debian-binary、control.tar.gz、data.tar.gz
 pub fn build_deb(binary: &[u8], version: &str) -> Vec<u8> {
+    build_deb_arch(binary, version, host_deb_arch())
+}
+
+pub fn build_deb_arch(binary: &[u8], version: &str, arch: &str) -> Vec<u8> {
     let desktop = desktop_entry();
     let icon = icon_png();
+    // amd64 包是动态链接 glibc 的版本；arm64 包是静态 musl，只运行期 dlopen libX11
+    let deps = if arch == "amd64" { "libc6 (>= 2.31), libx11-6" } else { "libx11-6" };
     let mut control_files = vec![File::new(
         "control",
         0o644,
         format!(
-            "Package: prism\nVersion: {version}\nSection: web\nPriority: optional\nArchitecture: amd64\nMaintainer: Onyx Engine <noreply@example.com>\nInstalled-Size: {}\nDepends: libc6 (>= 2.31), libx11-6\nDescription: Prism —— 自研内核（Onyx）浏览器\n 全部用 Rust 从零写的浏览器：自己的 HTTP、HTML、CSS、布局、字体、\n 图片编解码、JS 引擎与 X11 窗口，唯一第三方是 TLS。\n"
+            "Package: prism\nVersion: {version}\nSection: web\nPriority: optional\nArchitecture: {arch}\nMaintainer: Onyx Engine <noreply@example.com>\nInstalled-Size: {}\nDepends: {deps}\nDescription: Prism —— 自研内核（Onyx）浏览器\n 全部用 Rust 从零写的浏览器：自己的 HTTP、HTML、CSS、布局、字体、\n 图片编解码、JS 引擎与 X11/Win32 窗口，唯一第三方是 TLS。\n"
                 , binary.len() / 1024
         )
         .into_bytes(),

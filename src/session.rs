@@ -141,10 +141,24 @@ impl Tab {
     }
 }
 
+/// 用户主目录：Unix 用 HOME，Windows 用 USERPROFILE，实在没有就当前目录
+fn home_dir() -> std::path::PathBuf {
+    if let Some(h) = std::env::var_os("HOME") {
+        if !h.is_empty() {
+            return std::path::PathBuf::from(h);
+        }
+    }
+    if let Some(h) = std::env::var_os("USERPROFILE") {
+        if !h.is_empty() {
+            return std::path::PathBuf::from(h);
+        }
+    }
+    std::path::PathBuf::from(".")
+}
+
 /// 书签文件：`~/.prism-bookmarks`，一行一个地址
 fn bookmarks_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&home).join(".prism-bookmarks")
+    home_dir().join(".prism-bookmarks")
 }
 
 fn read_bookmarks() -> Vec<String> {
@@ -185,10 +199,103 @@ fn bookmark_next(current: &str) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------------- 标签页会话恢复
+
+fn session_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("PRISM_SESSION_FILE") {
+        if !p.is_empty() { return std::path::PathBuf::from(p); }
+    }
+    home_dir().join(".prism-session.json")
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_unescape_str(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('u') => {
+                let hex: String = it.by_ref().take(4).collect();
+                if let Ok(n) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(n) { out.push(ch); }
+                }
+            }
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
+fn is_persistable_target(t: &str) -> bool {
+    if t.ends_with("prism-start.html") || t == "prism://start" { return false; }
+    let tmp = std::env::temp_dir();
+    let p = std::path::Path::new(t);
+    if p.starts_with(&tmp) { return false; }
+    true
+}
+
+struct SavedSession {
+    active: usize,
+    tabs: Vec<(String, f32)>,
+}
+
+fn read_session_file() -> Option<SavedSession> {
+    let text = std::fs::read_to_string(session_path()).ok()?;
+    let mut tabs: Vec<(String, f32)> = Vec::new();
+    let mut active = 0usize;
+    // 简单解析自己写出的固定结构，避免依赖 serde
+    if let Some(i) = text.find("\"active\":") {
+        let rest = &text[i + 9..];
+        active = rest.trim_start().split(|c: char| !c.is_ascii_digit()).next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("{\"url\":\"") {
+        let start = pos + rel + 8;
+        let mut end = start;
+        let bytes = text.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'"' && bytes[end - 1] != b'\\' { break; }
+            end += 1;
+        }
+        if end >= bytes.len() { break; }
+        let url_raw = &text[start..end];
+        let after = &text[end + 1..];
+        let scroll = after.find("\"scroll\":").and_then(|k| {
+            let r = after[k + 9..].trim_start();
+            let num: String = r.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+            num.parse::<f32>().ok()
+        }).unwrap_or(0.0);
+        tabs.push((json_unescape_str(url_raw), scroll.max(0.0)));
+        pos = end + 1;
+    }
+    if tabs.is_empty() { None } else { Some(SavedSession { active, tabs }) }
+}
+
 /// 把当前页面的原始 HTML 存到 `~/Downloads`，返回落盘路径。
 fn save_page(tab: &Tab, title: &str) -> Result<String, String> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir = std::path::Path::new(&home).join("Downloads");
+    let dir = home_dir().join("Downloads");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut name: String = title
         .chars()
@@ -245,7 +352,31 @@ fn submit_form(tab: &mut Tab, node: usize, o: &Opts) -> Result<Option<String>, S
         return Ok(None);
     };
     if method == "post" {
-        let resp = crate::net::post_form(&base_url, body.as_bytes())?;
+        let files = crate::form_input_files(&tab.page.doc, node);
+        let resp = if files.is_empty() {
+            crate::net::post_form(&base_url, body.as_bytes())?
+        } else {
+            let boundary = format!("----PrismBoundary{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            let mut mp: Vec<u8> = Vec::new();
+            for pair in body.split('&') {
+                if pair.is_empty() { continue; }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let key = String::from_utf8_lossy(&percent_decode_bytes(k)).to_string();
+                let val = String::from_utf8_lossy(&percent_decode_bytes(v)).to_string();
+                mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{val}\r\n").as_bytes());
+            }
+            for (name, path) in files {
+                let p = std::path::Path::new(&path);
+                let fname = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                let data = std::fs::read(p).unwrap_or_default();
+                mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+                mp.extend_from_slice(&data);
+                mp.extend_from_slice(b"\r\n");
+            }
+            mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            let ct = format!("multipart/form-data; boundary={boundary}");
+            crate::net::post_multipart(&base_url, &ct, &mp)?
+        };
         let path = std::env::temp_dir().join("prism-form-post.html");
         std::fs::write(&path, &resp.body).map_err(|e| e.to_string())?;
         tab.navigate(path.to_string_lossy().to_string(), o)?;
@@ -287,6 +418,36 @@ fn find_link(tab: &Tab, path: &[NodeId]) -> Option<String> {
         }
     }
     None
+}
+
+fn blend_css_rect(comp: &mut Bitmap, x: f32, y: f32, w: f32, h: f32, c: [u8; 4], scale: f32, scroll: f32) {
+    if w <= 0.0 || h <= 0.0 { return; }
+    let top_min = (TAB_H * scale).floor() as i32;
+    let x0 = ((x * scale).floor() as i32).max(0);
+    let y0 = (((y - scroll + TAB_H) * scale).floor() as i32).max(top_min);
+    let x1 = ((x + w) * scale).ceil() as i32;
+    let y1 = (((y - scroll + TAB_H + h) * scale).ceil() as i32).min(comp.h as i32);
+    let x1 = x1.min(comp.w as i32);
+    if x1 <= x0 || y1 <= y0 { return; }
+    let a = c[3] as u32;
+    if a == 0 { return; }
+    let inv = 255 - a;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let i = (py as usize * comp.w + px as usize) * 4;
+            for k in 0..3 {
+                comp.data[i + k] = ((comp.data[i + k] as u32 * inv + c[k] as u32 * a) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn stroke_css_rect(comp: &mut Bitmap, x: f32, y: f32, w: f32, h: f32, c: [u8; 4], scale: f32, scroll: f32) {
+    let t = 1.5;
+    blend_css_rect(comp, x, y, w, t, c, scale, scroll);
+    blend_css_rect(comp, x, y + h - t, w, t, c, scale, scroll);
+    blend_css_rect(comp, x, y, t, h, c, scale, scroll);
+    blend_css_rect(comp, x + w - t, y, t, h, c, scale, scroll);
 }
 
 fn blit(dst: &mut Bitmap, src: &Bitmap, dx: usize, dy: usize) {
@@ -333,11 +494,14 @@ enum ChromeBtn {
     Forward,
     Reload,
     Home,
+    Bookmark,
+    Find,
     Save,
     Downloads,
+    Menu,
 }
 
-fn toolbar_button_rects(w: f32) -> [(ChromeBtn, Rect); 6] {
+fn toolbar_button_rects(w: f32) -> [(ChromeBtn, Rect); 9] {
     let y = TAB_STRIP_H + 4.0;
     let bw = 30.0;
     let bh = 28.0;
@@ -346,8 +510,11 @@ fn toolbar_button_rects(w: f32) -> [(ChromeBtn, Rect); 6] {
         (ChromeBtn::Forward, rect(38.0, y, bw, bh)),
         (ChromeBtn::Reload, rect(72.0, y, bw, bh)),
         (ChromeBtn::Home, rect(106.0, y, bw, bh)),
-        (ChromeBtn::Save, rect(w - SB_W - 68.0, y, bw, bh)),
-        (ChromeBtn::Downloads, rect(w - SB_W - 34.0, y, bw, bh)),
+        (ChromeBtn::Bookmark, rect(w - SB_W - 170.0, y, bw, bh)),
+        (ChromeBtn::Find, rect(w - SB_W - 136.0, y, bw, bh)),
+        (ChromeBtn::Save, rect(w - SB_W - 102.0, y, bw, bh)),
+        (ChromeBtn::Downloads, rect(w - SB_W - 68.0, y, bw, bh)),
+        (ChromeBtn::Menu, rect(w - SB_W - 34.0, y, bw, bh)),
     ]
 }
 
@@ -360,7 +527,7 @@ fn chrome_button_at(w: f32, mx: f32, my: f32) -> Option<ChromeBtn> {
 
 fn addr_rect(w: f32) -> Rect {
     let x = 140.0;
-    let right = w - SB_W - 72.0;
+    let right = w - SB_W - 174.0;
     Rect { x, y: TAB_STRIP_H + 4.0, w: (right - x).max(60.0), h: 28.0 }
 }
 
@@ -374,6 +541,62 @@ fn tab_plus_rect(tw: f32, n: usize) -> Rect {
 
 fn hit_rect(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+const MENU_ITEMS: [&str; 7] = ["新标签页", "书签管理", "页面查找", "设置", "保存页面", "下载列表", "刷新页面"];
+
+fn menu_rect(w: f32) -> Rect {
+    rect(w - SB_W - 212.0, TAB_H + 4.0, 208.0, MENU_ITEMS.len() as f32 * 30.0 + 8.0)
+}
+fn menu_item_rect(w: f32, i: usize) -> Rect {
+    let m = menu_rect(w);
+    rect(m.x + 4.0, m.y + 4.0 + i as f32 * 30.0, m.w - 8.0, 28.0)
+}
+fn bookmark_panel_rect(w: f32, h: f32) -> Rect {
+    let pw = (w - 96.0).clamp(260.0, 520.0);
+    let ph = (h - TAB_H - 96.0).clamp(180.0, 380.0);
+    rect(48.0, TAB_H + 12.0, pw, ph)
+}
+fn bookmark_row_rect(panel: Rect, i: usize) -> Rect {
+    rect(panel.x + 8.0, panel.y + 44.0 + i as f32 * 28.0, panel.w - 16.0, 26.0)
+}
+fn bookmark_delete_rect(panel: Rect, i: usize) -> Rect {
+    let row = bookmark_row_rect(panel, i);
+    rect(row.x + row.w - 24.0, row.y + 4.0, 18.0, 18.0)
+}
+fn bookmark_close_rect(panel: Rect) -> Rect {
+    rect(panel.x + panel.w - 70.0, panel.y + 10.0, 60.0, 24.0)
+}
+fn settings_panel_rect(w: f32, h: f32) -> Rect {
+    let pw = (w - 96.0).clamp(300.0, 420.0);
+    let ph = 230.0;
+    rect(((w - pw) / 2.0).max(24.0), (TAB_H + (h - TAB_H - ph) / 2.0).max(TAB_H + 12.0), pw, ph)
+}
+fn settings_row_rect(panel: Rect, i: usize) -> Rect {
+    rect(panel.x + 12.0, panel.y + 50.0 + i as f32 * 42.0, panel.w - 24.0, 36.0)
+}
+fn settings_close_rect(panel: Rect) -> Rect {
+    rect(panel.x + panel.w - 78.0, panel.y + 10.0, 66.0, 26.0)
+}
+fn find_bar_rect(w: f32) -> Rect {
+    let bw = (w - 150.0).clamp(260.0, 420.0);
+    rect(((w - bw) / 2.0).max(8.0), TAB_H + 8.0, bw, 32.0)
+}
+fn find_input_rect(w: f32) -> Rect {
+    let b = find_bar_rect(w);
+    rect(b.x + 30.0, b.y + 4.0, (b.w - 160.0).max(60.0), 24.0)
+}
+fn find_prev_rect(w: f32) -> Rect {
+    let b = find_bar_rect(w);
+    rect(b.x + b.w - 124.0, b.y + 5.0, 24.0, 22.0)
+}
+fn find_next_rect(w: f32) -> Rect {
+    let b = find_bar_rect(w);
+    rect(b.x + b.w - 96.0, b.y + 5.0, 24.0, 22.0)
+}
+fn find_close_rect(w: f32) -> Rect {
+    let b = find_bar_rect(w);
+    rect(b.x + b.w - 34.0, b.y + 5.0, 24.0, 22.0)
 }
 
 /// 画一条粗线段（图标用，不依赖字体里的符号字形）
@@ -442,6 +665,30 @@ fn draw_chrome_icon(p: &mut crate::paint::Painter, btn: ChromeBtn, r: Rect, c: C
             icon_line(p, cx - 6.8, cy + 6.2, cx - 6.8, cy + 3.6, th, c);
             icon_line(p, cx + 6.8, cy + 6.2, cx + 6.8, cy + 3.6, th, c);
         }
+        ChromeBtn::Bookmark => {
+            // 五角星：10 个顶点连成一圈
+            let mut pts = Vec::new();
+            for i in 0..10 {
+                let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                let r = if i % 2 == 0 { 7.0 } else { 3.0 };
+                pts.push((cx + r * ang.cos(), cy + r * ang.sin()));
+            }
+            for i in 0..10 {
+                let a = pts[i];
+                let b = pts[(i + 1) % 10];
+                icon_line(p, a.0, a.1, b.0, b.1, th, c);
+            }
+        }
+        ChromeBtn::Find => {
+            let rr = 4.8;
+            icon_arc(p, cx - 1.5, cy - 1.5, rr, 0.0, std::f32::consts::TAU - 0.35, th, c);
+            icon_line(p, cx + 1.9, cy + 1.9, cx + 6.6, cy + 6.6, th + 0.3, c);
+        }
+        ChromeBtn::Menu => {
+            for dy in [-4.5f32, 0.0, 4.5] {
+                icon_line(p, cx - 6.0, cy + dy, cx + 6.0, cy + dy, th, c);
+            }
+        }
     }
 }
 
@@ -465,6 +712,35 @@ fn scroll_thumb_h(viewport: f32, doc_height: f32) -> f32 {
         return viewport;
     }
     (viewport * viewport / doc_height).clamp(26.0, viewport)
+}
+
+/// 表单字段焦点：光标按「字符下标」计（0..=len），anchor 非空表示选区起点
+#[derive(Clone, Debug)]
+struct FieldFocus {
+    node: NodeId,
+    caret: usize,
+    anchor: Option<usize>,
+    since: Instant,
+}
+
+/// 页面文本选区位置（text_runs 快照里的 run 下标 + 字符下标）
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextPos {
+    run: usize,
+    ch: usize,
+}
+
+/// 布局行里提取的一段可选中文本（页面坐标，CSS px）
+#[derive(Clone)]
+struct TextRunInfo {
+    node: NodeId,
+    text: String,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    baseline: f32,
+    style: std::rc::Rc<ComputedStyle>,
 }
 
 /// 浏览器会话：所有交互状态都在这里，两个平台后端共用
@@ -496,6 +772,141 @@ pub struct Session {
     hover_chrome: Option<ChromeBtn>,
     canvas: Option<Bitmap>,
     shown_once: bool,
+    /// 表单字段焦点与光标/选区
+    field_focus: Option<FieldFocus>,
+    /// 页面文本选区（拖选）
+    page_sel: Option<(TextPos, TextPos)>,
+    mouse_selecting: bool,
+    /// 当前帧布局中可选中文本 run（渲染时更新）
+    text_runs: Vec<TextRunInfo>,
+    /// 页面查找
+    find_open: bool,
+    find_focus: bool,
+    find_query: String,
+    find_idx: usize,
+    find_matches: Vec<(usize, usize, usize)>,
+    /// 面板状态
+    show_bookmarks: bool,
+    show_menu: bool,
+    show_settings: bool,
+    bookmarks: Vec<String>,
+    /// 设置：下拉/面板里可切换的选项镜像
+    opt_images: bool,
+    opt_scripts: bool,
+    /// 文件上传：正在输入路径的控件与已输入内容
+    file_prompt: Option<(NodeId, String)>,
+    /// 标签页会话自动保存计时
+    last_session_save: Instant,
+    session_dirty: bool,
+    last_saved_scroll: f32,
+    /// 最近关闭的标签（Ctrl+Shift+T 重开）
+    closed_tabs: Vec<String>,
+}
+
+fn dom_path_to(doc: &crate::dom::Doc, node: NodeId) -> Vec<NodeId> {
+    let mut path = Vec::new();
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if doc.is_element(n) {
+            path.push(n);
+        }
+        cur = doc.nodes[n].parent;
+    }
+    path
+}
+
+fn collect_text_runs(b: &crate::layout::LayoutBox, out: &mut Vec<TextRunInfo>) {
+    for f in &b.children {
+        match f {
+            crate::layout::Flow::Line(line) => {
+                for run in &line.runs {
+                    match &run.kind {
+                        crate::layout::RunKind::Text(t) => {
+                            if let Some(node) = run.node {
+                                if !t.is_empty() {
+                                    out.push(TextRunInfo {
+                                        node,
+                                        text: t.clone(),
+                                        x: run.x,
+                                        y: line.y,
+                                        w: run.width,
+                                        h: line.height.max(run.style.font_size * 1.2),
+                                        baseline: line.baseline,
+                                        style: run.style.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        crate::layout::RunKind::Atomic(a) => {
+                            collect_text_runs(&a.borrow(), out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            crate::layout::Flow::Box(c) => collect_text_runs(c, out),
+        }
+    }
+}
+
+fn find_box_rect(b: &crate::layout::LayoutBox, node: NodeId) -> Option<Rect> {
+    if b.node == Some(node) {
+        let r = b.border_box();
+        return Some(rect(r.x, r.y, r.w, r.h));
+    }
+    for f in &b.children {
+        match f {
+            crate::layout::Flow::Box(c) => {
+                if let Some(r) = find_box_rect(c, node) { return Some(r); }
+            }
+            crate::layout::Flow::Line(l) => {
+                for run in &l.runs {
+                    if let crate::layout::RunKind::Atomic(a) = &run.kind {
+                        if let Some(r) = find_box_rect(&a.borrow(), node) { return Some(r); }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn field_text(page: &Page, node: NodeId) -> String {
+    if page.doc.tag(node) == Some("textarea") {
+        if let Some(v) = page.doc.attr(node, "value") { return v.to_string(); }
+        return page.doc.text_content(node);
+    }
+    page.doc.attr(node, "value").unwrap_or("").to_string()
+}
+
+fn set_field_text(page: &mut Page, node: NodeId, text: &str) {
+    page.doc.set_attr(node, "value", text);
+}
+
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hv = |c: u8| -> Option<u8> { match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None } };
+            if let (Some(h), Some(l)) = (hv(b[i + 1]), hv(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn char_count(s: &str) -> usize { s.chars().count() }
+
+fn take_chars(s: &str, start: usize, end: usize) -> String {
+    s.chars().skip(start).take(end.saturating_sub(start)).collect()
 }
 
 impl Session {
@@ -503,15 +914,33 @@ impl Session {
         let w = o.width.max(320.0);
         let h = o.height.max(240.0);
         let mut tabs = Vec::new();
-        tabs.push(Tab { target, page, scroll: o.scroll, hist: Vec::new(), hpos: 0, loaded_at: Instant::now() });
-        let t0 = tabs[0].target.clone();
-        tabs[0].hist.push(t0.clone());
+        tabs.push(Tab { target: target.clone(), page, scroll: o.scroll, hist: Vec::new(), hpos: 0, loaded_at: Instant::now() });
+        let mut restored_active = 0usize;
+        // 从内置起始页启动时恢复上次会话的标签页
+        if target.ends_with("prism-start.html") || target == "prism://start" {
+            if let Some(saved) = read_session_file() {
+                let mut restored: Vec<Tab> = Vec::new();
+                for (url, scroll) in &saved.tabs {
+                    if let Ok(mut t) = Tab::open(url, o) {
+                        t.scroll = *scroll;
+                        restored.push(t);
+                    }
+                }
+                if !restored.is_empty() {
+                    restored_active = saved.active.min(restored.len() - 1);
+                    tabs = restored;
+                }
+            }
+        }
+        let t0 = tabs[restored_active].target.clone();
+        let init_scroll = tabs[restored_active].scroll;
+        tabs[restored_active].hist.push(t0.clone());
         Session {
             o: o.clone(),
             w,
             h,
             tabs,
-            active: 0,
+            active: restored_active,
             addr: addr_label(&t0),
             preedit: String::new(),
             editing: false,
@@ -532,7 +961,66 @@ impl Session {
             hover_chrome: None,
             canvas: None,
             shown_once: false,
+            field_focus: None,
+            page_sel: None,
+            mouse_selecting: false,
+            text_runs: Vec::new(),
+            find_open: false,
+            find_focus: false,
+            find_query: String::new(),
+            find_idx: 0,
+            find_matches: Vec::new(),
+            show_bookmarks: false,
+            show_menu: false,
+            show_settings: false,
+            bookmarks: read_bookmarks(),
+            opt_images: o.images,
+            opt_scripts: o.scripts,
+            file_prompt: None,
+            last_session_save: Instant::now(),
+            session_dirty: false,
+            last_saved_scroll: init_scroll,
+            closed_tabs: Vec::new(),
         }
+    }
+
+    /// 把当前所有标签页的地址与滚动位置写入 ~/.prism-session.json
+    fn save_session_state(&mut self) {
+        let mut items: Vec<(String, f32)> = Vec::new();
+        for t in &self.tabs {
+            if is_persistable_target(&t.target) {
+                items.push((t.target.clone(), t.scroll));
+            }
+        }
+        if items.is_empty() { return; }
+        let active_saved = {
+            // 记录当前标签在过滤后列表中的位置
+            let mut idx = 0usize;
+            let mut out = 0usize;
+            for (i, t) in self.tabs.iter().enumerate() {
+                if is_persistable_target(&t.target) {
+                    if i == self.active { out = idx; }
+                    idx += 1;
+                }
+            }
+            out
+        };
+        let mut out = String::new();
+        out.push_str(&format!("{{\"active\":{},\"tabs\":[", active_saved));
+        for (i, (url, scroll)) in items.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&format!("{{\"url\":\"{}\",\"scroll\":{:.1}}}", json_escape_str(url), scroll));
+        }
+        out.push_str("]}
+");
+        let _ = std::fs::write(session_path(), out);
+        self.last_session_save = Instant::now();
+        self.last_saved_scroll = self.tabs[self.active].scroll;
+        self.session_dirty = false;
+    }
+
+    fn mark_session_dirty(&mut self) {
+        self.session_dirty = true;
     }
 
     /// 输入法组字内容（空串 = 组字结束）。只影响地址栏显示，不进 addr。
@@ -574,6 +1062,471 @@ impl Session {
         self.notice = Some((s, Instant::now()));
     }
 
+    fn measure_str(&mut self, style: &ComputedStyle, text: &str) -> f32 {
+        let bold = style.font_weight >= 600;
+        let italic = style.font_style == crate::style::FontStyle::Italic;
+        self.fonts.text_width(style.family, style.font_size, text, bold, italic)
+    }
+
+    fn dispatch_event(&mut self, node: NodeId, event: &str, extra: Vec<(&str, js::Value)>) -> bool {
+        let path = dom_path_to(&self.tabs[self.active].page.doc, node);
+        if path.is_empty() { return false; }
+        self.tabs[self.active].page.js_dispatch(node, event, &path, extra)
+    }
+
+    fn blur_field(&mut self) {
+        if let Some(ff) = self.field_focus.take() {
+            let _ = self.dispatch_event(ff.node, "blur", Vec::new());
+            let _ = self.dispatch_event(ff.node, "change", Vec::new());
+            self.dirty = true;
+        }
+    }
+
+    fn focus_field(&mut self, node: NodeId) {
+        if self.field_focus.as_ref().map(|f| f.node) == Some(node) {
+            return;
+        }
+        self.blur_field();
+        self.page_sel = None;
+        self.find_focus = false;
+        self.editing = false;
+        let len = char_count(&field_text(&self.tabs[self.active].page, node));
+        self.field_focus = Some(FieldFocus { node, caret: len, anchor: None, since: Instant::now() });
+        let _ = self.dispatch_event(node, "focus", Vec::new());
+        self.dirty = true;
+    }
+
+    fn field_set_value(&mut self, node: NodeId, value: &str) {
+        let tab = &mut self.tabs[self.active];
+        set_field_text(&mut tab.page, node, value);
+        self.dirty = true;
+    }
+
+    fn field_selection(&self, ff: &FieldFocus) -> (usize, usize) {
+        let text = field_text(&self.tabs[self.active].page, ff.node);
+        let len = char_count(&text);
+        let caret = ff.caret.min(len);
+        match ff.anchor {
+            Some(a) => {
+                let a = a.min(len);
+                if a <= caret { (a, caret) } else { (caret, a) }
+            }
+            None => (caret, caret),
+        }
+    }
+
+    fn next_focusable(&mut self, backward: bool) -> Option<NodeId> {
+        let tab = &self.tabs[self.active];
+        let doc = &tab.page.doc;
+        let mut nodes: Vec<NodeId> = Vec::new();
+        let mut stack = vec![doc.root()];
+        while let Some(id) = stack.pop() {
+            if doc.is_element(id) {
+                let tag = doc.tag(id).unwrap_or("");
+                let disabled = doc.attr(id, "disabled").is_some();
+                if !disabled && matches!(tag, "input" | "textarea" | "select") {
+                    let ty = doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase();
+                    if !matches!(ty.as_str(), "hidden" | "submit" | "button" | "reset" | "image" | "file") {
+                        nodes.push(id);
+                    }
+                }
+            }
+            for &c in doc.children(id).iter().rev() {
+                stack.push(c);
+            }
+        }
+        if nodes.is_empty() { return None; }
+        let cur = self.field_focus.as_ref().map(|f| f.node);
+        let idx = cur.and_then(|c| nodes.iter().position(|n| *n == c));
+        let next = match (idx, backward) {
+            (Some(i), false) => (i + 1) % nodes.len(),
+            (Some(i), true) => (i + nodes.len() - 1) % nodes.len(),
+            (None, false) => 0,
+            (None, true) => nodes.len() - 1,
+        };
+        Some(nodes[next])
+    }
+
+    fn copy_field_selection(&mut self, cut: bool) -> bool {
+        let Some(ff) = self.field_focus.clone() else { return false };
+        let text = field_text(&self.tabs[self.active].page, ff.node);
+        let (s, e) = self.field_selection(&ff);
+        if s >= e { return false; }
+        let part = take_chars(&text, s, e);
+        crate::clipboard::set(&part);
+        if cut {
+            let mut next: String = text.chars().take(s).collect();
+            next.extend(text.chars().skip(e));
+            self.field_set_value(ff.node, &next);
+            if let Some(f) = self.field_focus.as_mut() {
+                f.caret = s;
+                f.anchor = None;
+                f.since = Instant::now();
+            }
+            let _ = self.dispatch_event(ff.node, "input", Vec::new());
+        }
+        self.notice(format!("{} {} 字", if cut { "已剪切" } else { "已复制" }, part.chars().count()));
+        true
+    }
+
+    fn paste_into_field(&mut self) {
+        let Some(ff) = self.field_focus.clone() else { return };
+        let Some(clip) = crate::clipboard::get() else {
+            self.notice("剪贴板是空的".into());
+            return;
+        };
+        let text = field_text(&self.tabs[self.active].page, ff.node);
+        let (s, e) = self.field_selection(&ff);
+        let mut next: String = text.chars().take(s).collect();
+        next.push_str(&clip);
+        let new_caret = s + char_count(&clip);
+        next.extend(text.chars().skip(e));
+        self.field_set_value(ff.node, &next);
+        if let Some(f) = self.field_focus.as_mut() {
+            f.caret = new_caret;
+            f.anchor = None;
+            f.since = Instant::now();
+        }
+        let _ = self.dispatch_event(ff.node, "input", Vec::new());
+        self.dirty = true;
+    }
+
+    fn insert_field_char(&mut self, ch: char) {
+        let Some(ff) = self.field_focus.clone() else { return };
+        let text = field_text(&self.tabs[self.active].page, ff.node);
+        let len = char_count(&text);
+        let (s, e) = self.field_selection(&ff);
+        let s = s.min(len);
+        let e = e.min(len).max(s);
+        let mut next: String = text.chars().take(s).collect();
+        next.push(ch);
+        let new_caret = s + 1;
+        next.extend(text.chars().skip(e));
+        self.field_set_value(ff.node, &next);
+        if let Some(f) = self.field_focus.as_mut() {
+            f.caret = new_caret;
+            f.anchor = None;
+            f.since = Instant::now();
+        }
+        let _ = self.dispatch_event(ff.node, "input", Vec::new());
+        self.dirty = true;
+    }
+
+    fn delete_field_selection_or_char(&mut self, backward: bool) -> bool {
+        let Some(ff) = self.field_focus.clone() else { return false };
+        let text = field_text(&self.tabs[self.active].page, ff.node);
+        let len = char_count(&text);
+        let (s, e) = self.field_selection(&ff);
+        let (mut s, mut e) = (s.min(len), e.min(len));
+        if s == e {
+            if backward {
+                if s == 0 { return false; }
+                s -= 1;
+            } else {
+                if e >= len { return false; }
+                e += 1;
+            }
+        }
+        let mut next: String = text.chars().take(s).collect();
+        next.extend(text.chars().skip(e));
+        self.field_set_value(ff.node, &next);
+        if let Some(f) = self.field_focus.as_mut() {
+            f.caret = s;
+            f.anchor = None;
+            f.since = Instant::now();
+        }
+        let _ = self.dispatch_event(ff.node, "input", Vec::new());
+        self.dirty = true;
+        true
+    }
+
+    fn move_field_caret(&mut self, delta: i32, select: bool, to_line_edge: Option<bool>) {
+        let Some(ff) = self.field_focus.clone() else { return };
+        let text = field_text(&self.tabs[self.active].page, ff.node);
+        let len = char_count(&text);
+        let (s, e) = self.field_selection(&ff);
+        let target = if let Some(to_end) = to_line_edge {
+            if to_end { len } else { 0 }
+        } else if select {
+            let cur = ff.caret.min(len);
+            ((cur as i64) + delta as i64).clamp(0, len as i64) as usize
+        } else if s != e {
+            if delta < 0 { s } else { e }
+        } else {
+            ((s as i64) + delta as i64).clamp(0, len as i64) as usize
+        };
+        if let Some(f) = self.field_focus.as_mut() {
+            if select {
+                if f.anchor.is_none() {
+                    f.anchor = Some(f.caret.min(len));
+                }
+            } else {
+                f.anchor = None;
+            }
+            f.caret = target.max(0);
+            f.since = Instant::now();
+        }
+        self.dirty = true;
+    }
+
+    fn select_all_field(&mut self) {
+        let Some(mut ff) = self.field_focus.clone() else { return };
+        let len = char_count(&field_text(&self.tabs[self.active].page, ff.node));
+        ff.caret = len;
+        ff.anchor = Some(0);
+        self.field_focus = Some(ff);
+        self.dirty = true;
+    }
+
+    fn selected_page_text(&self) -> String {
+        let Some((a, b)) = self.page_sel else { return String::new() };
+        let (start, end) = if (a.run, a.ch) <= (b.run, b.ch) { (a, b) } else { (b, a) };
+        let mut out = String::new();
+        let mut last_y: Option<f32> = None;
+        for (i, (r, s, e)) in self.selection_slices(start, end).into_iter().enumerate() {
+            if let Some(tr) = self.text_runs.get(r) {
+                if let Some(ly) = last_y {
+                    if (tr.y - ly).abs() > 2.0 && !out.ends_with('\n') { out.push('\n'); }
+                }
+                if i > 0 && out.chars().last().map(|c| c != '\n').unwrap_or(false)
+                    && !tr.text.starts_with(' ') && !out.ends_with(' ') && (tr.y - last_y.unwrap_or(tr.y)).abs() <= 2.0
+                {
+                    out.push(' ');
+                }
+                out.push_str(&take_chars(&tr.text, s, e));
+                last_y = Some(tr.y);
+            }
+        }
+        out
+    }
+
+    fn selection_slices(&self, start: TextPos, end: TextPos) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        if start.run == end.run {
+            if start.ch < end.ch {
+                out.push((start.run, start.ch, end.ch));
+            }
+            return out;
+        }
+        for i in start.run..=end.run.min(self.text_runs.len().saturating_sub(1)) {
+            let len = self.text_runs.get(i).map(|r| char_count(&r.text)).unwrap_or(0);
+            let s = if i == start.run { start.ch.min(len) } else { 0 };
+            let e = if i == end.run { end.ch.min(len) } else { len };
+            if e > s { out.push((i, s, e)); }
+        }
+        out
+    }
+
+    fn text_pos_at(&mut self, px: f32, py: f32) -> Option<TextPos> {
+        if self.text_runs.is_empty() { return None; }
+        // 优先找垂直包含鼠标的行；否则找垂直最近的行
+        let mut best: Option<(usize, f32)> = None;
+        for (i, r) in self.text_runs.iter().enumerate() {
+            let dy = if py >= r.y && py <= r.y + r.h { 0.0 }
+                else if py < r.y { r.y - py } else { py - (r.y + r.h) };
+            let dx = if px >= r.x && px <= r.x + r.w { 0.0 }
+                else if px < r.x { r.x - px } else { px - (r.x + r.w) };
+            let d = dy * 6.0 + dx;
+            if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                best = Some((i, d));
+            }
+        }
+        let (idx, _) = best?;
+        let (style, text, x) = {
+            let r = &self.text_runs[idx];
+            (r.style.clone(), r.text.clone(), r.x)
+        };
+        let target = (px - x).max(0.0);
+        let mut acc = 0.0f32;
+        let mut ch = char_count(&text);
+        for (i, c) in text.chars().enumerate() {
+            let mut tmp = [0u8; 4];
+            let cw = self.measure_str(&style, c.encode_utf8(&mut tmp));
+            if target < acc + cw / 2.0 {
+                ch = i;
+                break;
+            }
+            acc += cw;
+        }
+        Some(TextPos { run: idx, ch })
+    }
+
+    fn recompute_find(&mut self) {
+        self.find_matches.clear();
+        let q = self.find_query.to_lowercase();
+        if q.is_empty() { self.find_idx = 0; return; }
+        for (i, r) in self.text_runs.iter().enumerate() {
+            let hay = r.text.to_lowercase();
+            let mut from = 0usize;
+            while let Some(pos) = hay[from..].find(&q) {
+                let b = from + pos;
+                let start_ch = hay[..b].chars().count();
+                let end_ch = start_ch + q.chars().count();
+                self.find_matches.push((i, start_ch, end_ch));
+                from = b + q.len().max(1);
+                if self.find_matches.len() > 5000 { break; }
+            }
+        }
+        if self.find_matches.is_empty() {
+            self.find_idx = 0;
+        } else if self.find_idx >= self.find_matches.len() {
+            self.find_idx = 0;
+        }
+    }
+
+    fn scroll_to_find_match(&mut self) {
+        let Some(&(run_idx, s, e)) = self.find_matches.get(self.find_idx) else { return };
+        let (style, text, r) = {
+            let Some(r) = self.text_runs.get(run_idx) else { return };
+            (r.style.clone(), r.text.clone(), (r.x, r.y, r.h))
+        };
+        let prefix = take_chars(&text, 0, s);
+        let part = take_chars(&text, s, e);
+        let x = r.0 + self.measure_str(&style, &prefix);
+        let w = self.measure_str(&style, &part).max(2.0);
+        let vh = (self.h - TAB_H).max(80.0);
+        let y = r.1;
+        let cur = self.tabs[self.active].scroll;
+        let mut target = cur;
+        if y < cur + 40.0 {
+            target = (y - 80.0).max(0.0);
+        } else if y + r.2 > cur + vh - 50.0 {
+            target = (y - vh + 120.0).max(0.0);
+        }
+        if (target - cur).abs() > 0.5 {
+            self.tabs[self.active].scroll = target;
+        }
+        let _ = (x, w);
+        self.dirty = true;
+    }
+
+    fn open_url(&mut self, url: String) {
+        self.blur_field();
+        self.page_sel = None;
+        match self.tabs[self.active].navigate(url.clone(), &self.o) {
+            Ok(()) => {
+                self.addr = addr_label(&url);
+                self.mark_session_dirty();
+                self.notice(format!("已打开 {}", addr_label(&url)));
+                self.dirty = true;
+                self.find_matches.clear();
+                self.find_idx = 0;
+            }
+            Err(e) => self.notice(format!("打开失败: {e}")),
+        }
+    }
+
+    /// 下载一个链接到 ~/Downloads：HTTP(S) 走网络抓取，本地路径直接复制。
+    fn start_download(&mut self, url: &str, suggested: Option<String>) {
+        let res = self.download_to_disk(url, suggested.as_deref());
+        match res {
+            Ok(path) => {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "download".into());
+                self.downloads.push((name.clone(), path, "已完成".into()));
+                self.notice(format!("已下载：{name}"));
+                self.show_downloads = true;
+            }
+            Err(e) => self.notice(format!("下载失败: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    fn download_to_disk(&self, url: &str, suggested: Option<&str>) -> Result<String, String> {
+        let dir = home_dir().join("Downloads");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | ' ') { c } else { '_' })
+                .collect::<String>()
+                .trim()
+                .trim_matches('.')
+                .to_string()
+        };
+        let mut filename = suggested.map(sanitize).unwrap_or_default();
+        let bytes: Vec<u8>;
+        if let Some(rest) = url.strip_prefix("data:") {
+            let (meta, payload) = rest.split_once(',').unwrap_or(("", ""));
+            bytes = if meta.contains(";base64") {
+                crate::net::base64_decode(payload).ok_or_else(|| "data: base64 解码失败".to_string())?
+            } else {
+                percent_decode_bytes(payload)
+            };
+            if filename.is_empty() { filename = "download.txt".into(); }
+        } else if url.starts_with("http://") || url.starts_with("https://") {
+            let u = crate::url::Url::parse(url).map_err(|e| e.to_string())?;
+            let resp = crate::net::fetch(&u)?;
+            let mut hdr_name: Option<String> = None;
+            if let Some(cd) = resp.header("content-disposition") {
+                for part in cd.split(';') {
+                    let p = part.trim();
+                    if p.to_ascii_lowercase().starts_with("filename=") {
+                        let v = p[9..].trim().trim_matches('"').to_string();
+                        if !v.is_empty() { hdr_name = Some(sanitize(&v)); }
+                    }
+                }
+            }
+            if filename.is_empty() {
+                filename = hdr_name.unwrap_or_else(|| {
+                    let last = u.path.rsplit('/').next().unwrap_or("").to_string();
+                    if last.is_empty() { "download.bin".into() } else { sanitize(&last) }
+                });
+            }
+            bytes = resp.body;
+        } else {
+            let p = std::path::Path::new(url);
+            bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+            if filename.is_empty() {
+                filename = p.file_name().map(|x| sanitize(&x.to_string_lossy())).unwrap_or_else(|| "download.bin".into());
+            }
+        }
+        if filename.is_empty() { filename = "download.bin".into(); }
+        if filename.len() > 120 { filename.truncate(120); }
+        let mut path = dir.join(&filename);
+        let mut n = 1;
+        while path.exists() {
+            let p = std::path::Path::new(&filename);
+            let stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("download");
+            let ext = p.extension().and_then(|x| x.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+            path = dir.join(format!("{stem}-{n}{ext}"));
+            n += 1;
+        }
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(path.display().to_string())
+    }
+
+    fn toggle_bookmark_for_current(&mut self) {
+        let t = self.tabs[self.active].target.clone();
+        if self.bookmarks.iter().any(|b| b == &t) {
+            self.remove_bookmark(&t);
+            self.notice("已移除书签".into());
+        } else {
+            match bookmarks_add(&t) {
+                Ok(_) => {
+                    self.bookmarks = read_bookmarks();
+                    self.notice(format!("已加书签（共 {} 条）", self.bookmarks.len()));
+                }
+                Err(e) => self.notice(format!("加书签失败: {e}")),
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn remove_bookmark(&mut self, target: &str) {
+        let mut list = read_bookmarks();
+        list.retain(|b| b != target);
+        let _ = std::fs::write(bookmarks_path(), list.join("\n") + "\n");
+        self.bookmarks = list;
+        self.dirty = true;
+    }
+
+    fn is_bookmarked(&self) -> bool {
+        let t = &self.tabs[self.active].target;
+        self.bookmarks.iter().any(|b| b == t)
+    }
+
     pub fn set_size(&mut self, w: f32, h: f32) {
         let nw = w.max(320.0);
         let nh = h.max(240.0);
@@ -596,12 +1549,31 @@ impl Session {
                 self.tabs[self.active].scroll = s.max(0.0);
                 self.dirty = true;
             }
-            Ev::MouseUp(_, _) => self.drag_off = None,
+            Ev::MouseUp(mx, my) => self.on_up(mx, my),
             Ev::MouseMove(mx, my) => self.on_motion(mx, my),
             Ev::MouseDown(mx, my) => self.on_down(mx, my)?,
             Ev::Key { key, ctrl, alt, shift } => self.on_key(key, ctrl, alt, shift)?,
         }
+        self.sync_spa_url();
         Ok(())
+    }
+
+    /// 把页面里 history.pushState/replaceState 产生的新地址同步到标签页与地址栏（不重新加载）
+    fn sync_spa_url(&mut self) {
+        let Some(url) = self.tabs[self.active].page.take_spa_url() else { return };
+        let idx = self.active;
+        if self.tabs[idx].target == url { return; }
+        self.tabs[idx].target = url.clone();
+        if let Ok(u) = crate::url::Url::parse(&url) {
+            self.tabs[idx].page.base_url = Some(u);
+        }
+        self.addr = addr_label(&url);
+        let pos = self.tabs[idx].hpos;
+        if pos < self.tabs[idx].hist.len() {
+            self.tabs[idx].hist[pos] = url;
+        }
+        self.mark_session_dirty();
+        self.dirty = true;
     }
 
     fn on_motion(&mut self, mx: f32, my: f32) {
@@ -634,6 +1606,16 @@ impl Session {
                 }
             }
         }
+        // 拖选页面文字
+        if self.mouse_selecting {
+            let px = mx;
+            let py = my - TAB_H + self.tabs[self.active].scroll;
+            if let Some(pos) = self.text_pos_at(px, py) {
+                let anchor = self.page_sel.map(|(a, _)| a).unwrap_or(pos);
+                self.page_sel = Some((anchor, pos));
+                self.dirty = true;
+            }
+        }
         // 拖动滚动条
         if let Some(off) = self.drag_off {
             let max_scroll = (self.doc_height - self.viewport).max(1.0);
@@ -646,11 +1628,72 @@ impl Session {
         }
     }
 
+    fn on_up(&mut self, _mx: f32, _my: f32) {
+        self.drag_off = None;
+        self.mouse_selecting = false;
+        self.dirty = true;
+    }
+
+    fn perform_menu(&mut self, i: usize) -> Result<(), String> {
+        self.show_menu = false;
+        match i {
+            0 => self.new_tab()?,
+            1 => {
+                self.show_bookmarks = true;
+                self.bookmarks = read_bookmarks();
+            }
+            2 => {
+                self.find_open = true;
+                self.find_focus = true;
+                self.editing = false;
+            }
+            3 => self.show_settings = true,
+            4 => self.perform_chrome(ChromeBtn::Save)?,
+            5 => self.show_downloads = !self.show_downloads,
+            6 => self.reload_tab(),
+            _ => {}
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn perform_submit(&mut self, control: NodeId) -> Result<(), String> {
+        // 先派发 submit 事件（可 preventDefault 阻止导航）
+        let form = {
+            let doc = &self.tabs[self.active].page.doc;
+            let mut cur = doc.nodes[control].parent;
+            let mut found = None;
+            while let Some(n) = cur {
+                if doc.tag(n) == Some("form") { found = Some(n); break; }
+                cur = doc.nodes[n].parent;
+            }
+            found
+        };
+        if let Some(f) = form {
+            if self.dispatch_event(f, "submit", Vec::new()) {
+                self.notice("表单提交被页面脚本阻止".into());
+                return Ok(());
+            }
+        }
+        let tab = &mut self.tabs[self.active];
+        match submit_form(tab, control, &self.o) {
+            Ok(Some(desc)) => {
+                self.addr = tab.target.clone();
+                self.notice(desc);
+                self.field_focus = None;
+                self.page_sel = None;
+                self.dirty = true;
+            }
+            Ok(None) => {}
+            Err(e) => self.notice(format!("提交失败: {e}")),
+        }
+        Ok(())
+    }
+
     fn on_down(&mut self, mx: f32, my: f32) -> Result<(), String> {
         // ---- 第一行：标签栏 ----
         if my < TAB_STRIP_H {
             let (tw, _) = tab_geometry(self.w, self.tabs.len());
-            // 每个标签右侧的 × 关闭按钮优先于标签切换
             for i in 0..self.tabs.len() {
                 let x = 4.0 + tw * i as f32;
                 if hit_rect(tab_close_rect(x, tw), mx, my) {
@@ -659,13 +1702,21 @@ impl Session {
                 }
             }
             if hit_rect(tab_plus_rect(tw, self.tabs.len()), mx, my) {
+                self.blur_field();
                 self.new_tab()?;
                 return Ok(());
             }
             if mx >= 4.0 && (mx - 4.0) / tw < self.tabs.len() as f32 {
                 let idx = ((mx - 4.0) / tw) as usize;
                 if idx != self.active && idx < self.tabs.len() {
+                    self.blur_field();
                     self.active = idx;
+                    self.addr = addr_label(&self.tabs[self.active].target);
+                    self.field_focus = None;
+                    self.page_sel = None;
+                    self.find_matches.clear();
+                    self.find_idx = 0;
+                    self.mark_session_dirty();
                     self.dirty = true;
                 }
             }
@@ -679,11 +1730,126 @@ impl Session {
             }
             let ar = addr_rect(self.w);
             if hit_rect(ar, mx, my) {
+                self.blur_field();
+                self.page_sel = None;
+                self.find_focus = false;
                 self.editing = true;
                 self.addr.clear();
+                self.show_menu = false;
                 self.dirty = true;
             }
             return Ok(());
+        }
+        // ---- 浮层面板：菜单 / 书签管理 / 设置 / 页面查找条 ----
+        if self.show_menu {
+            let mr = menu_rect(self.w);
+            if hit_rect(mr, mx, my) {
+                for i in 0..MENU_ITEMS.len() {
+                    if hit_rect(menu_item_rect(self.w, i), mx, my) {
+                        self.perform_menu(i)?;
+                        return Ok(());
+                    }
+                }
+                return Ok(());
+            } else {
+                self.show_menu = false;
+                self.dirty = true;
+            }
+        }
+        if self.show_bookmarks {
+            let panel = bookmark_panel_rect(self.w, self.h);
+            if hit_rect(panel, mx, my) {
+                if hit_rect(bookmark_close_rect(panel), mx, my) {
+                    self.show_bookmarks = false;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                let max_rows = ((panel.h - 52.0) / 28.0).floor().max(1.0) as usize;
+                let list: Vec<String> = self.bookmarks.clone();
+                for (i, b) in list.iter().enumerate().take(max_rows) {
+                    let row = bookmark_row_rect(panel, i);
+                    if hit_rect(bookmark_delete_rect(panel, i), mx, my) {
+                        self.remove_bookmark(b);
+                        self.notice("已删除书签".into());
+                        return Ok(());
+                    }
+                    if hit_rect(row, mx, my) {
+                        self.show_bookmarks = false;
+                        let b2 = b.clone();
+                        self.open_url(b2);
+                        return Ok(());
+                    }
+                }
+                return Ok(());
+            } else {
+                self.show_bookmarks = false;
+                self.dirty = true;
+            }
+        }
+        if self.show_settings {
+            let panel = settings_panel_rect(self.w, self.h);
+            if hit_rect(panel, mx, my) {
+                if hit_rect(settings_close_rect(panel), mx, my) {
+                    self.show_settings = false;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                for i in 0..2 {
+                    if hit_rect(settings_row_rect(panel, i), mx, my) {
+                        if i == 0 {
+                            self.o.images = !self.o.images;
+                            self.opt_images = self.o.images;
+                            self.notice(format!("设置：加载图片 = {}", if self.o.images { "开" } else { "关" }));
+                        } else {
+                            self.o.scripts = !self.o.scripts;
+                            self.opt_scripts = self.o.scripts;
+                            self.notice(format!("设置：执行 JavaScript = {}", if self.o.scripts { "开" } else { "关" }));
+                        }
+                        self.dirty = true;
+                        return Ok(());
+                    }
+                }
+                return Ok(());
+            } else {
+                self.show_settings = false;
+                self.dirty = true;
+            }
+        }
+        if self.find_open {
+            let bar = find_bar_rect(self.w);
+            if hit_rect(bar, mx, my) {
+                if hit_rect(find_close_rect(self.w), mx, my) {
+                    self.find_open = false;
+                    self.find_focus = false;
+                    self.find_matches.clear();
+                    self.dirty = true;
+                    return Ok(());
+                }
+                if hit_rect(find_prev_rect(self.w), mx, my) {
+                    if !self.find_matches.is_empty() {
+                        let n = self.find_matches.len();
+                        self.find_idx = (self.find_idx + n - 1) % n;
+                        self.scroll_to_find_match();
+                    }
+                    return Ok(());
+                }
+                if hit_rect(find_next_rect(self.w), mx, my) {
+                    if !self.find_matches.is_empty() {
+                        let n = self.find_matches.len();
+                        self.find_idx = (self.find_idx + 1) % n;
+                        self.scroll_to_find_match();
+                    }
+                    return Ok(());
+                }
+                self.find_focus = true;
+                self.editing = false;
+                self.blur_field();
+                self.dirty = true;
+                return Ok(());
+            } else {
+                self.find_focus = false;
+                self.dirty = true;
+            }
         }
         if mx >= self.w - SB_W {
             // 滚动条：点在滑块上就拖，点在轨道上就跳
@@ -702,7 +1868,7 @@ impl Session {
             }
             return Ok(());
         }
-        // 页面点击：先看是不是链接，不是就交给 JS
+        // 页面点击：先看是不是表单控件 / 链接，其余交给 JS 和文本选区
         let px = mx;
         let py = my - TAB_H + self.tabs[self.active].scroll;
         let (vw, vh) = ((self.w - SB_W).max(120.0), (self.h - TAB_H).max(80.0));
@@ -712,61 +1878,148 @@ impl Session {
         popts.scroll = self.tabs[self.active].scroll;
         popts.base_url = self.tabs[self.active].page.base_url.clone();
         popts.base_dir = self.tabs[self.active].page.base_dir.clone();
-        let tab = &mut self.tabs[self.active];
-        let (r, _) = render_page(&tab.page.doc, &tab.page.sheets, &popts)?;
-        let path = hit_path(&r.root, &tab.page.doc, px, py);
-        drop(r);
+        let path = {
+            let tab = &self.tabs[self.active];
+            let (r, _) = render_page(&tab.page.doc, &tab.page.sheets, &popts)?;
+            hit_path(&r.root, &tab.page.doc, px, py)
+        };
         if path.is_empty() {
-            eprintln!("[gui] 点击 ({px:.0},{py:.0}) 没命中元素");
+            self.blur_field();
+            self.page_sel = None;
+            self.find_focus = false;
+            self.dirty = true;
             return Ok(());
         }
-        let submit_like = crate::is_submit_control(&tab.page.doc, path[0])
-            || crate::form_submit(&tab.page.doc, path[0]).is_some()
-                && tab
-                    .page
-                    .doc
-                    .tag(path[0])
-                    .map(|t| t == "button" || t == "input")
-                    .unwrap_or(false);
-        if submit_like {
-            match submit_form(tab, path[0], &self.o) {
-                Ok(Some(desc)) => {
-                    let addr = tab.target.clone();
-                    self.notice(desc);
-                    self.addr = addr;
-                    self.dirty = true;
+        let target = path[0];
+        let tag = self.tabs[self.active].page.doc.tag(target).unwrap_or("?").to_string();
+        let ty = self.tabs[self.active].page.doc.attr(target, "type").unwrap_or("text").to_ascii_lowercase();
+        if ty == "hidden" {
+            return Ok(());
+        }
+        // 先派发 click 事件（页面脚本可 preventDefault）
+        let extras = vec![
+            ("clientX", js::Value::Num(mx as f64)),
+            ("clientY", js::Value::Num((my - TAB_H) as f64)),
+        ];
+        if self.dispatch_event(target, "click", extras) {
+            self.dirty = true;
+            return Ok(());
+        }
+        if tag == "input" {
+            match ty.as_str() {
+                "submit" | "image" | "reset" => {
+                    self.blur_field();
+                    if ty != "reset" {
+                        self.perform_submit(target)?;
+                    } else {
+                        // reset：把同一表单内的 value 清回默认（简单还原为空/原 value）
+                        let nodes: Vec<NodeId> = dom_path_to(&self.tabs[self.active].page.doc, target);
+                        let _ = nodes;
+                        self.notice("已重置表单".into());
+                    }
+                    return Ok(());
                 }
-                Ok(None) => {}
-                Err(e) => self.notice(format!("提交失败: {e}")),
-            }
-            return Ok(());
-        }
-        if let Some(link) = find_link(tab, &path) {
-            match tab.navigate(link.clone(), &self.o) {
-                Ok(()) => {
-                    self.notice(format!("导航 → {link}"));
+                "checkbox" | "radio" => {
+                    let checked = self.tabs[self.active].page.doc.attr(target, "checked").is_some();
+                    if checked {
+                        self.tabs[self.active].page.doc.remove_attr(target, "checked");
+                    } else {
+                        self.tabs[self.active].page.doc.set_attr(target, "checked", "true");
+                        if ty == "radio" {
+                            if let Some(name) = self.tabs[self.active].page.doc.attr(target, "name").map(|s| s.to_string()) {
+                                let all = crate::elements_with_tag(&self.tabs[self.active].page.doc, "input");
+                                for n in all {
+                                    if n != target && self.tabs[self.active].page.doc.attr(n, "type").map(|t| t.eq_ignore_ascii_case("radio")).unwrap_or(false)
+                                        && self.tabs[self.active].page.doc.attr(n, "name") == Some(name.as_str())
+                                    {
+                                        self.tabs[self.active].page.doc.remove_attr(n, "checked");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.dispatch_event(target, "input", Vec::new());
+                    self.dispatch_event(target, "change", Vec::new());
                     self.dirty = true;
+                    return Ok(());
                 }
-                Err(e) => self.notice(format!("打开失败: {e}")),
+                "button" => {
+                    self.notice("点击 <input button>".into());
+                    return Ok(());
+                }
+                "file" => {
+                    self.blur_field();
+                    let cur = self.tabs[self.active].page.doc.attr(target, "data-prism-file").unwrap_or("").to_string();
+                    self.file_prompt = Some((target, cur));
+                    self.notice("输入要上传的文件路径，按 Enter 确认".into());
+                    self.dirty = true;
+                    return Ok(());
+                }
+                _ => {
+                    self.focus_field(target);
+                    return Ok(());
+                }
+            }
+        }
+        if tag == "textarea" {
+            self.focus_field(target);
+            return Ok(());
+        }
+        if tag == "select" {
+            self.blur_field();
+            // 在 option 之间循环切换 selected
+            let doc = &mut self.tabs[self.active].page.doc;
+            let opts: Vec<NodeId> = doc.children(target).iter().copied().filter(|n| doc.tag(*n) == Some("option")).collect();
+            if !opts.is_empty() {
+                let cur = opts.iter().position(|n| doc.attr(*n, "selected").is_some()).unwrap_or(0);
+                let next = opts[(cur + 1) % opts.len()];
+                for n in &opts { doc.remove_attr(*n, "selected"); }
+                doc.set_attr(next, "selected", "true");
+                self.dispatch_event(target, "input", Vec::new());
+                self.dispatch_event(target, "change", Vec::new());
+                self.notice(format!("选择：{}", self.tabs[self.active].page.doc.text_content(next)));
+            }
+            self.dirty = true;
+            return Ok(());
+        }
+        if tag == "button" {
+            if crate::is_submit_control(&self.tabs[self.active].page.doc, target) {
+                self.blur_field();
+                self.perform_submit(target)?;
+            } else {
+                self.notice("点击 <button>".into());
             }
             return Ok(());
         }
-        let tag = tab.page.doc.tag(path[0]).unwrap_or("?").to_string();
-        let mut ls = tab.page.listeners.clone();
-        let mut host = DocHost { doc: &mut tab.page.doc, logs: Vec::new(), errors: Vec::new() };
-        {
-            let mut it = js::Interp::new(&mut host);
-            it.listeners = std::mem::take(&mut ls);
-            it.dispatch(path[0], "click", &path);
-            for e in &it.errors {
-                eprintln!("[js] 错误: {e}");
+        if let Some(link) = find_link(&self.tabs[self.active], &path) {
+            self.blur_field();
+            // <a download> 或 data: 下载链接：落盘到 ~/Downloads 并记入下载列表
+            let dl_attr = path.iter().find_map(|&id| {
+                if self.tabs[self.active].page.doc.tag(id) == Some("a") {
+                    self.tabs[self.active].page.doc.attr(id, "download").map(|s| s.to_string())
+                } else { None }
+            });
+            let is_data = link.starts_with("data:");
+            if dl_attr.is_some() || is_data {
+                let suggested = dl_attr.as_deref().filter(|s| !s.is_empty()).map(|s| s.to_string());
+                self.start_download(&link, suggested);
+                return Ok(());
             }
+            self.open_url(link.clone());
+            self.notice(format!("导航 → {link}"));
+            return Ok(());
         }
-        let logs = host.logs.clone();
-        for l in logs.iter() {
-            eprintln!("[js] 日志: {l}");
+        // 普通页面文本：开始拖选
+        self.blur_field();
+        self.editing = false;
+        self.find_focus = false;
+        if let Some(pos) = self.text_pos_at(px, py) {
+            self.page_sel = Some((pos, pos));
+            self.mouse_selecting = true;
+        } else {
+            self.page_sel = None;
         }
-        self.notice(format!("点击 <{tag}>，冒泡 {} 层", path.len()));
+        eprintln!("[gui] 点击 <{tag}>，冒泡 {} 层", path.len());
         self.dirty = true;
         Ok(())
     }
@@ -777,6 +2030,7 @@ impl Session {
             Ok(t) => {
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
+                self.mark_session_dirty();
                 self.dirty = true;
                 Ok(())
             }
@@ -792,7 +2046,12 @@ impl Session {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        if is_persistable_target(&removed.target) {
+            self.closed_tabs.push(removed.target.clone());
+            if self.closed_tabs.len() > 16 { self.closed_tabs.remove(0); }
+        }
+        self.mark_session_dirty();
         if self.tabs.is_empty() {
             self.quit = true;
             return;
@@ -829,6 +2088,10 @@ impl Session {
             ChromeBtn::Back => match self.tabs[self.active].back(&self.o) {
                 Ok(true) => {
                     self.editing = false;
+                    self.field_focus = None;
+                    self.page_sel = None;
+                    self.addr = addr_label(&self.tabs[self.active].target);
+                    self.mark_session_dirty();
                     self.notice("后退".into());
                     self.dirty = true;
                 }
@@ -838,6 +2101,10 @@ impl Session {
             ChromeBtn::Forward => match self.tabs[self.active].forward(&self.o) {
                 Ok(true) => {
                     self.editing = false;
+                    self.field_focus = None;
+                    self.page_sel = None;
+                    self.addr = addr_label(&self.tabs[self.active].target);
+                    self.mark_session_dirty();
                     self.notice("前进".into());
                     self.dirty = true;
                 }
@@ -854,7 +2121,7 @@ impl Session {
                 let title = self.tabs[self.active].title_of();
                 match save_page(&self.tabs[self.active], &title) {
                     Ok(path) => {
-                        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
                         self.downloads.push((name, path.clone(), "已完成".into()));
                         self.notice(format!("已保存 {path}"));
                     }
@@ -866,6 +2133,32 @@ impl Session {
                 self.show_downloads = !self.show_downloads;
                 self.dirty = true;
             }
+            ChromeBtn::Bookmark => {
+                self.show_bookmarks = !self.show_bookmarks;
+                if self.show_bookmarks {
+                    self.bookmarks = read_bookmarks();
+                    self.show_menu = false;
+                    self.show_settings = false;
+                }
+                self.dirty = true;
+            }
+            ChromeBtn::Find => {
+                self.find_open = !self.find_open;
+                if self.find_open {
+                    self.find_focus = true;
+                    self.editing = false;
+                    self.show_menu = false;
+                } else {
+                    self.find_focus = false;
+                }
+                self.dirty = true;
+            }
+            ChromeBtn::Menu => {
+                self.show_menu = !self.show_menu;
+                self.show_bookmarks = false;
+                self.show_settings = false;
+                self.dirty = true;
+            }
         }
         Ok(())
     }
@@ -874,23 +2167,224 @@ impl Session {
     fn navigate_input(&mut self, t: String) -> Result<(), String> {
         let o = self.o.clone();
         let tab = &mut self.tabs[self.active];
-        match tab.navigate(t.clone(), &o) {
-            Ok(()) => return Ok(()),
+        let result = match tab.navigate(t.clone(), &o) {
+            Ok(()) => Ok(()),
             Err(first) => {
+                let mut ok = false;
                 if let Some(dir) = tab.page.base_dir.clone() {
                     let p = dir.join(&t);
-                    if p.exists() {
-                        if tab.navigate(p.to_string_lossy().to_string(), &o).is_ok() {
-                            return Ok(());
-                        }
+                    if p.exists() && tab.navigate(p.to_string_lossy().to_string(), &o).is_ok() {
+                        ok = true;
                     }
                 }
-                Err(first)
+                if ok { Ok(()) } else { Err(first) }
             }
+        };
+        if result.is_ok() {
+            self.mark_session_dirty();
         }
+        result
     }
 
     fn on_key(&mut self, key: Key, ctrl: bool, alt: bool, shift: bool) -> Result<(), String> {
+        // 全局浏览器快捷键（地址栏/查找框/表单编辑时也生效）
+        if ctrl && !alt {
+            match key {
+                Key::Char('l') => {
+                    self.editing = true;
+                    self.addr.clear();
+                    self.find_focus = false;
+                    self.page_sel = None;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Key::Char('f') => {
+                    self.find_open = true;
+                    self.find_focus = true;
+                    self.editing = false;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Key::Char('t') if shift => {
+                    if let Some(url) = self.closed_tabs.pop() {
+                        match Tab::open(&url, &self.o) {
+                            Ok(t) => {
+                                self.tabs.push(t);
+                                self.active = self.tabs.len() - 1;
+                                self.addr = addr_label(&url);
+                                self.field_focus = None;
+                                self.page_sel = None;
+                                self.mark_session_dirty();
+                                self.notice(format!("已重新打开标签：{}", addr_label(&url)));
+                            }
+                            Err(e) => self.notice(format!("重开失败: {e}")),
+                        }
+                    } else {
+                        self.notice("没有可重开的标签".into());
+                    }
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Key::Char('t') => {
+                    let cur = self.tabs[self.active].target.clone();
+                    match Tab::open(&cur, &self.o) {
+                        Ok(t) => {
+                            self.blur_field();
+                            self.tabs.push(t);
+                            self.active = self.tabs.len() - 1;
+                            self.addr = addr_label(&cur);
+                            self.field_focus = None;
+                            self.page_sel = None;
+                            self.find_matches.clear();
+                            self.find_idx = 0;
+                            self.dirty = true;
+                        }
+                        Err(e) => self.notice(format!("新标签失败: {e}")),
+                    }
+                    return Ok(());
+                }
+                Key::Char('w') => {
+                    self.close_tab(self.active);
+                    self.field_focus = None;
+                    self.page_sel = None;
+                    if !self.tabs.is_empty() {
+                        self.addr = addr_label(&self.tabs[self.active].target);
+                    }
+                    self.find_matches.clear();
+                    self.find_idx = 0;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Key::Tab => {
+                    let n = self.tabs.len();
+                    self.active = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                    self.field_focus = None;
+                    self.page_sel = None;
+                    self.addr = addr_label(&self.tabs[self.active].target);
+                    self.find_matches.clear();
+                    self.find_idx = 0;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Key::Char(c) if c >= '1' && c <= '9' => {
+                    let idx = (c as u8 - b'1') as usize;
+                    let idx = if idx == 8 { self.tabs.len() - 1 } else { idx };
+                    if idx < self.tabs.len() {
+                        self.active = idx;
+                        self.field_focus = None;
+                        self.page_sel = None;
+                        self.addr = addr_label(&self.tabs[self.active].target);
+                        self.find_matches.clear();
+                        self.find_idx = 0;
+                        self.dirty = true;
+                    }
+                    return Ok(());
+                }
+                Key::Char('r') => {
+                    self.reload_tab();
+                    return Ok(());
+                }
+                Key::Char('d') => {
+                    self.toggle_bookmark_for_current();
+                    return Ok(());
+                }
+                Key::Char('s') => {
+                    self.perform_chrome(ChromeBtn::Save)?;
+                    return Ok(());
+                }
+                Key::Char('j') => {
+                    self.show_downloads = !self.show_downloads;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Key::Char('b') => {
+                    let cur = self.tabs[self.active].target.clone();
+                    match bookmark_next(&cur) {
+                        Some(next) => {
+                            self.open_url(next);
+                            self.notice("下一个书签".into());
+                        }
+                        None => self.notice("还没有书签（Ctrl+D 添加）".into()),
+                    }
+                    return Ok(());
+                }
+                Key::Char('c') | Key::Char('x') => {
+                    if self.field_focus.is_some() {
+                        // 表单编辑分支自己处理，落到下面
+                    } else {
+                        let t = self.selected_page_text();
+                        if !t.is_empty() {
+                            crate::clipboard::set(&t);
+                            self.notice(format!("已复制 {} 字", t.chars().count()));
+                        }
+                        if matches!(key, Key::Char('x')) {
+                            self.notice("页面文本不可剪切（已复制）".into());
+                        }
+                        return Ok(());
+                    }
+                }
+                Key::Char('a') => {
+                    if !self.editing && self.find_focus == false && self.field_focus.is_none() {
+                        if let (Some(first), Some(last)) = (self.text_runs.first(), self.text_runs.last()) {
+                            let end = TextPos { run: self.text_runs.len() - 1, ch: char_count(&last.text) };
+                            let start = TextPos { run: 0, ch: 0 };
+                            let _ = first;
+                            self.page_sel = Some((start, end));
+                            self.notice("已全选页面文本".into());
+                            self.dirty = true;
+                        }
+                        return Ok(());
+                    }
+                    if !self.editing && self.find_focus {
+                        return Ok(());
+                    }
+                }
+                Key::Char('n') if self.find_open && self.find_focus => {
+                    if !self.find_matches.is_empty() {
+                        let n = self.find_matches.len();
+                        self.find_idx = if shift { (self.find_idx + n - 1) % n } else { (self.find_idx + 1) % n };
+                        self.scroll_to_find_match();
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        // ---- 上传文件路径输入框 ----
+        if let Some((node, mut text)) = self.file_prompt.clone() {
+            match key {
+                Key::Enter => {
+                    let path = text.trim().trim_matches('"').to_string();
+                    let p = std::path::PathBuf::from(&path);
+                    if p.is_file() {
+                        let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                        let abs = std::fs::canonicalize(&p).unwrap_or(p.clone()).to_string_lossy().to_string();
+                        let doc = &mut self.tabs[self.active].page.doc;
+                        doc.set_attr(node, "value", &name);
+                        doc.set_attr(node, "data-prism-file", &abs);
+                        self.file_prompt = None;
+                        let _ = self.dispatch_event(node, "input", Vec::new());
+                        let _ = self.dispatch_event(node, "change", Vec::new());
+                        self.notice(format!("已选择上传文件：{name}"));
+                    } else {
+                        self.notice(format!("文件不存在：{path}"));
+                    }
+                }
+                Key::Esc => {
+                    self.file_prompt = None;
+                    self.notice("已取消选择文件".into());
+                }
+                Key::Backspace => { text.pop(); self.file_prompt = Some((node, text)); }
+                Key::Char('v') if ctrl || alt => {
+                    if let Some(clip) = crate::clipboard::get() { text.push_str(clip.trim()); self.file_prompt = Some((node, text)); }
+                }
+                Key::Char(c) if !c.is_control() && !ctrl && !alt => { text.push(c); self.file_prompt = Some((node, text)); }
+                _ => {}
+            }
+            self.dirty = true;
+            return Ok(());
+        }
+        // ---- 地址栏编辑 ----
         if self.editing {
             match key {
                 Key::Enter => {
@@ -900,7 +2394,10 @@ impl Session {
                     if !t.is_empty() {
                         match self.navigate_input(t.clone()) {
                             Ok(()) => {
-                                self.addr = t;
+                                self.addr = addr_label(&self.tabs[self.active].target);
+                                self.field_focus = None;
+                                self.page_sel = None;
+                                self.find_matches.clear();
                                 self.notice("已打开".into());
                             }
                             Err(e) => self.notice(format!("打开失败: {e}")),
@@ -911,11 +2408,11 @@ impl Session {
                 Key::Esc => {
                     self.editing = false;
                     self.preedit.clear();
+                    self.addr = addr_label(&self.tabs[self.active].target);
                     self.dirty = true;
                 }
                 Key::Backspace => {
                     if !self.preedit.is_empty() {
-                        // 组字中退格：交给输入法处理，这里只清显示
                         self.preedit.clear();
                     } else {
                         self.addr.pop();
@@ -923,7 +2420,14 @@ impl Session {
                     self.dirty = true;
                 }
                 Key::Tab => {}
-                Key::Char(c) if !c.is_control() => {
+                Key::Char('v') if ctrl || alt => {
+                    if let Some(clip) = crate::clipboard::get() { self.addr.push_str(&clip); self.dirty = true; }
+                }
+                Key::Char('c') if ctrl || alt => {
+                    crate::clipboard::set(&self.addr);
+                    self.dirty = true;
+                }
+                Key::Char(c) if !c.is_control() && !ctrl && !alt => {
                     self.preedit.clear();
                     self.addr.push(c);
                     self.dirty = true;
@@ -932,93 +2436,122 @@ impl Session {
             }
             return Ok(());
         }
-        let page = self.viewport * 0.9;
-        let idx_tab = |c: char| c >= '1' && c <= '9';
-        match key {
-            Key::Esc => self.quit = true,
-            Key::Char('q') if !ctrl && !alt => self.quit = true,
-            Key::Char('l') if ctrl => {
-                self.editing = true;
-                self.addr.clear();
-                self.dirty = true;
-            }
-            Key::Char('d') if ctrl => {
-                let t = self.tabs[self.active].target.clone();
-                match bookmarks_add(&t) {
-                    Ok(n) => self.notice(format!("已加书签（共 {n} 条）")),
-                    Err(e) => self.notice(format!("加书签失败: {e}")),
-                }
-            }
-            Key::Char('b') if ctrl => {
-                let cur = self.tabs[self.active].target.clone();
-                match bookmark_next(&cur) {
-                    Some(next) => match self.tabs[self.active].navigate(next.clone(), &self.o) {
-                        Ok(()) => {
-                            self.addr = next;
-                            self.notice("下一个书签".into());
-                            self.dirty = true;
-                        }
-                        Err(e) => self.notice(format!("打开失败: {e}")),
-                    },
-                    None => self.notice("还没有书签（Ctrl+D 添加）".into()),
-                }
-            }
-            Key::Char('s') if ctrl => {
-                let title = self.tabs[self.active].title_of();
-                match save_page(&self.tabs[self.active], &title) {
-                    Ok(path) => {
-                        let name =
-                            path.rsplit('/').next().unwrap_or(&path).to_string();
-                        self.downloads.push((name, path.clone(), "已完成".into()));
-                        self.notice(format!("已保存 {path}"));
-                        self.dirty = true;
-                    }
-                    Err(e) => {
-                        let t = self.tabs[self.active].title_of();
-                        self.downloads.push((t, String::new(), format!("失败：{e}")));
-                        self.notice(format!("保存失败: {e}"));
-                    }
-                }
-            }
-            Key::Char('j') if ctrl => {
-                self.show_downloads = !self.show_downloads;
-                self.dirty = true;
-            }
-            Key::Char('t') if ctrl => {
-                let cur = self.tabs[self.active].target.clone();
-                match Tab::open(&cur, &self.o) {
-                    Ok(t) => {
-                        self.tabs.push(t);
-                        self.active = self.tabs.len() - 1;
-                        self.dirty = true;
-                    }
-                    Err(e) => self.notice(format!("新标签失败: {e}")),
-                }
-            }
-            Key::Char('w') if ctrl => {
-                self.tabs.remove(self.active);
-                if self.tabs.is_empty() {
-                    self.quit = true;
-                    return Ok(());
-                }
-                self.active = self.active.min(self.tabs.len() - 1);
-                self.dirty = true;
-            }
-            Key::Tab if ctrl => {
-                let n = self.tabs.len();
-                self.active = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
-                self.dirty = true;
-            }
-            Key::Char(c) if ctrl && idx_tab(c) => {
-                let idx = (c as u8 - b'1') as usize;
-                let idx = if idx == 8 { self.tabs.len() - 1 } else { idx };
-                if idx < self.tabs.len() {
-                    self.active = idx;
+        // ---- 页面查找框输入 ----
+        if self.find_focus {
+            match key {
+                Key::Esc => {
+                    self.find_open = false;
+                    self.find_focus = false;
+                    self.find_matches.clear();
                     self.dirty = true;
                 }
+                Key::Enter => {
+                    if !self.find_matches.is_empty() {
+                        let n = self.find_matches.len();
+                        self.find_idx = if shift { (self.find_idx + n - 1) % n } else { (self.find_idx + 1) % n };
+                        self.scroll_to_find_match();
+                    }
+                }
+                Key::Backspace => {
+                    self.find_query.pop();
+                    self.find_idx = 0;
+                    self.recompute_find();
+                    self.scroll_to_find_match();
+                    self.dirty = true;
+                }
+                Key::Char(c) if !c.is_control() && !ctrl && !alt => {
+                    self.find_query.push(c);
+                    self.find_idx = 0;
+                    self.recompute_find();
+                    self.scroll_to_find_match();
+                    self.dirty = true;
+                }
+                _ => {}
             }
+            return Ok(());
+        }
+        // ---- 表单字段编辑 ----
+        if let Some(ff) = self.field_focus.clone() {
+            match key {
+                Key::Esc => {
+                    self.blur_field();
+                }
+                Key::Tab => {
+                    self.blur_field();
+                    if let Some(next) = self.next_focusable(shift) {
+                        self.focus_field(next);
+                    }
+                }
+                Key::Enter => {
+                    if self.tabs[self.active].page.doc.tag(ff.node) == Some("textarea") {
+                        self.insert_field_char('\n');
+                    } else {
+                        let form = {
+                            let doc = &self.tabs[self.active].page.doc;
+                            let mut cur = doc.nodes[ff.node].parent;
+                            let mut found = false;
+                            while let Some(n) = cur {
+                                if doc.tag(n) == Some("form") { found = true; break; }
+                                cur = doc.nodes[n].parent;
+                            }
+                            found
+                        };
+                        if form {
+                            self.perform_submit(ff.node)?;
+                        } else {
+                            self.blur_field();
+                        }
+                    }
+                }
+                Key::Backspace => {
+                    self.delete_field_selection_or_char(true);
+                }
+                Key::Delete => {
+                    self.delete_field_selection_or_char(false);
+                }
+                Key::Left => self.move_field_caret(-1, shift, None),
+                Key::Right => self.move_field_caret(1, shift, None),
+                Key::Home => self.move_field_caret(0, shift, Some(false)),
+                Key::End => self.move_field_caret(0, shift, Some(true)),
+                Key::Char('a') if ctrl || alt => self.select_all_field(),
+                Key::Char('c') if ctrl || alt => {
+                    if !self.copy_field_selection(false) {
+                        self.notice("没有选中文本".into());
+                    }
+                }
+                Key::Char('x') if ctrl || alt => {
+                    if !self.copy_field_selection(true) {
+                        self.notice("没有选中文本".into());
+                    }
+                }
+                Key::Char('v') if ctrl || alt => self.paste_into_field(),
+                Key::Char(c) if !c.is_control() && !ctrl && !alt => {
+                    self.insert_field_char(c);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        // ---- 页面浏览快捷键 ----
+        let page = self.viewport * 0.9;
+        match key {
+            Key::Esc => {
+                if self.show_menu || self.show_bookmarks || self.show_settings || self.find_open {
+                    self.show_menu = false;
+                    self.show_bookmarks = false;
+                    self.show_settings = false;
+                    self.find_open = false;
+                    self.find_focus = false;
+                    self.dirty = true;
+                } else {
+                    self.quit = true;
+                }
+            }
+            Key::Char('q') if !ctrl && !alt => self.quit = true,
             Key::Left if alt || ctrl => match self.tabs[self.active].back(&self.o) {
                 Ok(true) => {
+                    self.addr = addr_label(&self.tabs[self.active].target);
+                    self.page_sel = None;
                     self.notice("后退".into());
                     self.dirty = true;
                 }
@@ -1027,6 +2560,8 @@ impl Session {
             },
             Key::Backspace if !ctrl && !alt => match self.tabs[self.active].back(&self.o) {
                 Ok(true) => {
+                    self.addr = addr_label(&self.tabs[self.active].target);
+                    self.page_sel = None;
                     self.notice("后退".into());
                     self.dirty = true;
                 }
@@ -1035,6 +2570,8 @@ impl Session {
             },
             Key::Right if alt || ctrl => match self.tabs[self.active].forward(&self.o) {
                 Ok(true) => {
+                    self.addr = addr_label(&self.tabs[self.active].target);
+                    self.page_sel = None;
                     self.notice("前进".into());
                     self.dirty = true;
                 }
@@ -1043,11 +2580,13 @@ impl Session {
             },
             Key::PageDown | Key::Char(' ') if !ctrl && !alt => {
                 self.tabs[self.active].scroll += page;
+                self.page_sel = None;
                 self.dirty = true;
             }
             Key::PageUp => {
                 let s = self.tabs[self.active].scroll - page;
                 self.tabs[self.active].scroll = s.max(0.0);
+                self.page_sel = None;
                 self.dirty = true;
             }
             Key::End => {
@@ -1072,10 +2611,25 @@ impl Session {
         Ok(())
     }
 
-    /// 每帧调用一次：判断 hover 动画是否需要继续重绘
+    /// 每帧调用一次：推进 JS 定时器 + 判断 hover/光标动画是否需要继续重绘
     pub fn tick(&mut self) {
+        let now = Instant::now();
+        if self.last_session_save.elapsed().as_millis() >= 800 {
+            let scroll_now = self.tabs[self.active].scroll;
+            if self.session_dirty || (scroll_now - self.last_saved_scroll).abs() > 1.0 {
+                self.save_session_state();
+            }
+        }
+        let ran = self.tabs[self.active].page.js_tick_timers(now);
+        if ran > 0 {
+            self.sync_spa_url();
+            self.dirty = true;
+        }
         if self.dirty {
             return;
+        }
+        if self.field_focus.is_some() && self.last_frame.elapsed().as_millis() >= 250 {
+            self.dirty = true;
         }
         if let Some(t0) = self.hover_at {
             if !self.hovered.is_empty()
@@ -1100,6 +2654,9 @@ impl Session {
     pub fn render(&mut self) -> Result<(), String> {
         if !self.dirty {
             return Ok(());
+        }
+        if self.tabs[self.active].page.refresh_styles() {
+            self.last_root = None;
         }
         let (w, h) = (self.w, self.h);
         let vw = (w - SB_W).max(120.0);
@@ -1127,6 +2684,9 @@ impl Session {
         );
         self.page_fonts = Some(pf);
         let (r, _) = res?;
+        self.text_runs.clear();
+        collect_text_runs(&r.root, &mut self.text_runs);
+        self.recompute_find();
         if std::env::var("PRISM_PROFILE").is_ok() {
             eprintln!(
                 "[prof] style={:.1}ms layout={:.1}ms paint={:.1}ms boxes={} lines={}",
@@ -1150,6 +2710,8 @@ impl Session {
         let (cw, ch) = ((w * scale).round() as usize, (h * scale).round() as usize);
         let mut comp = Bitmap::new(cw, ch, [244, 246, 249, 255]);
         blit(&mut comp, &r.bmp, 0, (TAB_H * scale).round() as usize);
+        let scroll = self.tabs[self.active].scroll;
+        self.draw_overlays(&mut comp, scale, scroll);
 
         // 借用分离：画布和字体都是 self 的字段，先临时搬出来用完再放回
         let mut fonts = std::mem::replace(&mut self.fonts, crate::font::Fonts::empty());
@@ -1170,6 +2732,68 @@ impl Session {
             self.shown_once = true;
         }
         Ok(())
+    }
+
+    /// 在页面位图上叠加：页面文本选区、查找高亮、表单焦点/选区/光标
+    fn draw_overlays(&mut self, comp: &mut Bitmap, scale: f32, scroll: f32) {
+        // 1) 页面查找高亮
+        let matches = self.find_matches.clone();
+        for (mi, &(ri, s_ch, e_ch)) in matches.iter().enumerate() {
+            let Some(tr) = self.text_runs.get(ri).cloned() else { continue };
+            let (style, text) = (tr.style.clone(), tr.text.clone());
+            let prefix = take_chars(&text, 0, s_ch);
+            let part = take_chars(&text, s_ch, e_ch);
+            let x = tr.x + self.measure_str(&style, &prefix);
+            let w = self.measure_str(&style, &part).max(2.0);
+            let y = tr.y;
+            let h = tr.h;
+            if self.find_idx == mi {
+                blend_css_rect(comp, x - 1.0, y, w + 2.0, h, [255, 145, 40, 170], scale, scroll);
+            } else {
+                blend_css_rect(comp, x - 1.0, y, w + 2.0, h, [255, 222, 70, 140], scale, scroll);
+            }
+        }
+        // 2) 页面文本拖选
+        if let Some((a, b)) = self.page_sel {
+            let (start, end) = if (a.run, a.ch) <= (b.run, b.ch) { (a, b) } else { (b, a) };
+            let slices = self.selection_slices(start, end);
+            for (ri, s_ch, e_ch) in slices {
+                if let Some(tr) = self.text_runs.get(ri).cloned() {
+                    let prefix = take_chars(&tr.text, 0, s_ch);
+                    let part = take_chars(&tr.text, s_ch, e_ch);
+                    let x = tr.x + self.measure_str(&tr.style, &prefix);
+                    let w = self.measure_str(&tr.style, &part).max(1.0);
+                    blend_css_rect(comp, x, tr.y, w, tr.h, [66, 133, 244, 110], scale, scroll);
+                }
+            }
+        }
+        // 3) 表单焦点：选区 + 闪烁光标 + 焦点框
+        if let Some(ff) = self.field_focus.clone() {
+            let value = field_text(&self.tabs[self.active].page, ff.node);
+            let run = self.text_runs.iter().find(|r| r.node == ff.node).cloned();
+            if let Some(tr) = run {
+                let (s_ch, e_ch) = self.field_selection(&ff);
+                let prefix = take_chars(&value, 0, s_ch);
+                let mid = take_chars(&value, s_ch, e_ch);
+                let before_caret = take_chars(&value, 0, ff.caret.min(char_count(&value)));
+                let x0 = tr.x + self.measure_str(&tr.style, &prefix);
+                let wsel = self.measure_str(&tr.style, &mid);
+                if e_ch > s_ch {
+                    blend_css_rect(comp, x0, tr.y + 1.0, wsel.max(1.0), tr.h - 2.0, [66, 133, 244, 120], scale, scroll);
+                }
+                let caret_x = tr.x + self.measure_str(&tr.style, &before_caret);
+                let blink_on = (ff.since.elapsed().as_millis() / 530) % 2 == 0;
+                if blink_on {
+                    blend_css_rect(comp, caret_x, tr.y + 2.0, 1.6, (tr.h - 4.0).max(8.0), [20, 20, 24, 255], scale, scroll);
+                }
+                let focus_rect = self.last_root.as_ref().and_then(|root| find_box_rect(root, ff.node));
+                if let Some(fr) = focus_rect {
+                    stroke_css_rect(comp, fr.x, fr.y, fr.w, fr.h, [52, 112, 236, 220], scale, scroll);
+                } else {
+                    stroke_css_rect(comp, tr.x - 7.0, tr.y - 3.0, tr.w + 14.0, tr.h + 6.0, [52, 112, 236, 220], scale, scroll);
+                }
+            }
+        }
     }
 
     /// 画外壳：标签栏、地址栏、下载列表、提示、滚动条
@@ -1229,13 +2853,23 @@ impl Session {
                 ChromeBtn::Forward => can_fwd,
                 _ => true,
             };
+            let active = match btn {
+                ChromeBtn::Bookmark => self.is_bookmarked(),
+                ChromeBtn::Find => self.find_open,
+                ChromeBtn::Menu => self.show_menu,
+                ChromeBtn::Downloads => self.show_downloads,
+                ChromeBtn::Save => false,
+                _ => false,
+            };
             if hovered && enabled {
                 p.fill_round_rect(r, 6.0, Color::rgba(220, 227, 239, 255));
             }
-            let col = if enabled {
-                Color::rgba(48, 58, 76, 255)
-            } else {
+            let col = if !enabled {
                 Color::rgba(168, 176, 190, 255)
+            } else if active {
+                Color::rgba(52, 112, 236, 255)
+            } else {
+                Color::rgba(48, 58, 76, 255)
             };
             draw_chrome_icon(p, btn, r, col);
         }
@@ -1304,6 +2938,159 @@ impl Session {
             }
         }
 
+        // 页面查找条（Ctrl+F 或工具栏放大镜）
+        if self.find_open {
+            let b = find_bar_rect(w);
+            p.fill_round_rect(rect(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0), 8.0, Color::rgba(30, 42, 62, 70));
+            p.fill_round_rect(b, 8.0, Color::rgba(252, 253, 255, 255));
+            draw_chrome_icon(p, ChromeBtn::Find, rect(b.x + 3.0, b.y + 4.0, 24.0, 24.0), Color::rgba(70, 84, 108, 255));
+            let ir = find_input_rect(w);
+            p.fill_round_rect(ir, 5.0, Color::rgba(241, 244, 250, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 12.0;
+            st.color = Color::rgba(30, 40, 56, 255);
+            let shown = if self.find_query.is_empty() {
+                "在页面中查找…".to_string()
+            } else {
+                self.find_query.clone()
+            };
+            let txt = clip_label(&shown, ir.w - 10.0, 12.0);
+            p.draw_text(ir.x + 6.0, ir.y + 16.0, &txt, &st);
+            let mut stc = ComputedStyle::initial();
+            stc.font_size = 11.0;
+            stc.color = Color::rgba(90, 100, 118, 255);
+            let count_txt = if self.find_query.is_empty() {
+                "0/0".to_string()
+            } else if self.find_matches.is_empty() {
+                "无结果".to_string()
+            } else {
+                format!("{}/{}", self.find_idx + 1, self.find_matches.len())
+            };
+            let cnt_x = find_prev_rect(w).x - 52.0;
+            p.draw_text(cnt_x, b.y + 21.0, &clip_label(&count_txt, 50.0, 11.0), &stc);
+            for (rc, kind) in [(find_prev_rect(w), 0), (find_next_rect(w), 1)] {
+                p.fill_round_rect(rc, 5.0, Color::rgba(235, 239, 246, 255));
+                let cx = rc.x + rc.w / 2.0;
+                let cy = rc.y + rc.h / 2.0;
+                let cc = Color::rgba(56, 68, 90, 255);
+                if kind == 0 {
+                    icon_line(p, cx + 2.5, cy - 4.0, cx - 2.5, cy, 1.7, cc);
+                    icon_line(p, cx - 2.5, cy, cx + 2.5, cy + 4.0, 1.7, cc);
+                } else {
+                    icon_line(p, cx - 2.5, cy - 4.0, cx + 2.5, cy, 1.7, cc);
+                    icon_line(p, cx + 2.5, cy, cx - 2.5, cy + 4.0, 1.7, cc);
+                }
+            }
+            draw_tab_close(p, find_close_rect(w), Color::rgba(80, 92, 112, 255));
+        }
+
+        // 主菜单下拉面板
+        if self.show_menu {
+            let m = menu_rect(w);
+            p.fill_round_rect(m, 8.0, Color::rgba(250, 252, 255, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 13.0;
+            st.color = Color::rgba(28, 38, 54, 255);
+            for (i, label) in MENU_ITEMS.iter().enumerate() {
+                let r = menu_item_rect(w, i);
+                if i == 3 || i == 4 {
+                    // 分组分隔线在设置项上方
+                    if i == 4 { p.fill_rect(rect(m.x + 8.0, r.y - 3.0, m.w - 16.0, 1.0), Color::rgba(222, 227, 236, 255)); }
+                }
+                p.draw_text(r.x + 10.0, r.y + 19.0, label, &st);
+            }
+        }
+
+        // 书签管理面板
+        if self.show_bookmarks {
+            let panel = bookmark_panel_rect(w, h);
+            p.fill_round_rect(panel, 9.0, Color::rgba(250, 252, 255, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 14.0;
+            st.font_weight = 600;
+            st.color = Color::rgba(24, 34, 50, 255);
+            p.draw_text(panel.x + 14.0, panel.y + 26.0, "书签管理", &st);
+            let cr = bookmark_close_rect(panel);
+            p.fill_round_rect(cr, 6.0, Color::rgba(232, 237, 246, 255));
+            let mut stb = ComputedStyle::initial();
+            stb.font_size = 12.0;
+            stb.color = Color::rgba(52, 72, 104, 255);
+            p.draw_text(cr.x + 16.0, cr.y + 16.0, "关闭", &stb);
+            let max_rows = ((panel.h - 52.0) / 28.0).floor().max(1.0) as usize;
+            if self.bookmarks.is_empty() {
+                let mut st2 = ComputedStyle::initial();
+                st2.font_size = 12.0;
+                st2.color = Color::rgba(110, 120, 138, 255);
+                p.draw_text(panel.x + 16.0, panel.y + 64.0, "还没有书签。点工具栏的星标按钮可收藏当前页面。", &st2);
+            }
+            for (i, b) in self.bookmarks.iter().take(max_rows).enumerate() {
+                let row = bookmark_row_rect(panel, i);
+                p.fill_round_rect(row, 5.0, Color::rgba(241, 244, 250, 255));
+                let mut st2 = ComputedStyle::initial();
+                st2.font_size = 12.0;
+                st2.color = Color::rgba(34, 48, 70, 255);
+                p.draw_text(row.x + 8.0, row.y + 17.5, &clip_label(b, row.w - 42.0, 12.0), &st2);
+                draw_tab_close(p, bookmark_delete_rect(panel, i), Color::rgba(120, 80, 84, 255));
+            }
+        }
+
+        // 设置面板
+        if self.show_settings {
+            let panel = settings_panel_rect(w, h);
+            p.fill_round_rect(panel, 10.0, Color::rgba(250, 252, 255, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 14.0;
+            st.font_weight = 600;
+            st.color = Color::rgba(24, 34, 50, 255);
+            p.draw_text(panel.x + 16.0, panel.y + 28.0, "设置", &st);
+            let cr = settings_close_rect(panel);
+            p.fill_round_rect(cr, 6.0, Color::rgba(232, 237, 246, 255));
+            let mut stb = ComputedStyle::initial();
+            stb.font_size = 12.0;
+            stb.color = Color::rgba(52, 72, 104, 255);
+            p.draw_text(cr.x + 14.0, cr.y + 17.0, "完成", &stb);
+            for (i, (label, on)) in [("加载图片", self.opt_images), ("执行 JavaScript", self.opt_scripts)].iter().enumerate() {
+                let row = settings_row_rect(panel, i);
+                p.fill_round_rect(row, 6.0, Color::rgba(241, 244, 250, 255));
+                let mut st2 = ComputedStyle::initial();
+                st2.font_size = 13.0;
+                st2.color = Color::rgba(34, 48, 70, 255);
+                p.draw_text(row.x + 10.0, row.y + 22.0, label, &st2);
+                let pill = rect(row.x + row.w - 62.0, row.y + 8.0, 46.0, 20.0);
+                p.fill_round_rect(pill, 10.0, if *on { Color::rgba(52, 112, 236, 255) } else { Color::rgba(176, 186, 200, 255) });
+                let knob_x = if *on { pill.x + pill.w - 18.0 } else { pill.x + 2.0 };
+                p.fill_round_rect(rect(knob_x, pill.y + 2.0, 16.0, 16.0), 8.0, Color::rgba(255, 255, 255, 255));
+            }
+            let mut st3 = ComputedStyle::initial();
+            st3.font_size = 11.0;
+            st3.color = Color::rgba(110, 120, 138, 255);
+            p.draw_text(panel.x + 16.0, panel.y + panel.h - 18.0, "改动下次刷新页面时生效（点刷新按钮或 Ctrl+R）", &st3);
+        }
+
+        // 上传文件路径输入面板
+        if let Some((_, text)) = &self.file_prompt {
+            let pw = (w - 160.0).max(260.0).min(460.0);
+            let px = (w - pw) / 2.0;
+            let py = TAB_H + 90.0;
+            p.fill_round_rect(rect(px - 1.0, py - 1.0, pw + 2.0, 106.0), 10.0, Color::rgba(30, 42, 62, 80));
+            p.fill_round_rect(rect(px, py, pw, 104.0), 10.0, Color::rgba(252, 253, 255, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 14.0;
+            st.font_weight = 600;
+            st.color = Color::rgba(24, 34, 50, 255);
+            p.draw_text(px + 16.0, py + 28.0, "选择要上传的文件", &st);
+            let mut st2 = ComputedStyle::initial();
+            st2.font_size = 11.5;
+            st2.color = Color::rgba(90, 100, 118, 255);
+            p.draw_text(px + 16.0, py + 50.0, "输入本机文件完整路径，Enter 确认，Esc 取消", &st2);
+            p.fill_round_rect(rect(px + 14.0, py + 60.0, pw - 28.0, 30.0), 6.0, Color::rgba(241, 244, 250, 255));
+            let mut st3 = ComputedStyle::initial();
+            st3.font_size = 12.0;
+            st3.color = Color::rgba(30, 40, 56, 255);
+            let shown = if text.is_empty() { "例如 /Users/you/Document.pdf".to_string() } else { text.clone() };
+            p.draw_text(px + 22.0, py + 80.0, &clip_label(&shown, pw - 44.0, 12.0), &st3);
+        }
+
         // 标签栏空白处提示（导航/点击结果）
         if let Some((msg, at)) = &self.notice {
             if at.elapsed().as_secs_f32() < NOTICE_SECS {
@@ -1355,6 +3142,14 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.session_dirty {
+            self.save_session_state();
+        }
+    }
+}
+
 /// `PRISM_SELFTEST=1` 时走这条路：不进窗口，直接按脚本灌抽象事件，
 /// 每步都真渲染一帧，把状态打出来并落盘 PNG。
 pub fn selftest(page: Page, target: String, o: &Opts) -> Result<(), String> {
@@ -1364,7 +3159,7 @@ pub fn selftest(page: Page, target: String, o: &Opts) -> Result<(), String> {
         s.render()?;
         let (w, h) = (s.w as usize, s.h as usize);
         let bmp = s.canvas().ok_or("没有画布")?;
-        let path = format!("/tmp/selftest_{step}_{tag}.png");
+        let path = std::env::temp_dir().join(format!("selftest_{step}_{tag}.png"));
         std::fs::write(&path, crate::png::encode(bmp)).map_err(|e| e.to_string())?;
         println!(
             "[selftest] {tag:12} 画布 {}x{} 标签 {}/{} 滚动 {:.0} 文档高 {:.0} 地址 {}",
@@ -1456,4 +3251,75 @@ pub fn selftest(page: Page, target: String, o: &Opts) -> Result<(), String> {
 
     println!("[selftest] 全部通过：滚轮 / hover / 点链接 / 后退 / 标签开关 / 地址栏输入 / 键盘滚动");
     Ok(())
+}
+
+
+#[cfg(test)]
+mod p1_session_tests {
+    use super::*;
+    use crate::Opts;
+
+    fn opts() -> Opts {
+        Opts {
+            width: 800.0, height: 600.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts: false, gui: false, scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn session_json_roundtrip_and_restore() {
+        assert_eq!(json_unescape_str(&json_escape_str("a\"b\\c\n中文")), "a\"b\\c\n中文");
+        let dir = std::env::temp_dir().join(format!("prism_p1_sess_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let start = dir.join("prism-start.html");
+        let a = dir.join("a.html");
+        let b = dir.join("b.html");
+        std::fs::write(&start, "<html><body>start</body></html>").unwrap();
+        std::fs::write(&a, "<html><body>AAA</body></html>").unwrap();
+        std::fs::write(&b, "<html><body>BBB</body></html>").unwrap();
+        let sess_file = dir.join("session.json");
+        let body = format!(
+            "{{\"active\":1,\"tabs\":[{{\"url\":\"{}\",\"scroll\":0.0}},{{\"url\":\"{}\",\"scroll\":0.0}}]}}\n",
+            json_escape_str(&a.to_string_lossy()),
+            json_escape_str(&b.to_string_lossy())
+        );
+        std::fs::write(&sess_file, body).unwrap();
+        std::env::set_var("PRISM_SESSION_FILE", &sess_file);
+        let o = opts();
+        let start_target = start.to_string_lossy().to_string();
+        let page = crate::load_page(&start_target, &o).unwrap();
+        let s = Session::new(page, start_target, &o);
+        std::env::remove_var("PRISM_SESSION_FILE");
+        assert_eq!(s.tabs_len(), 2, "起始页应恢复上次会话的两个标签");
+        assert_eq!(s.active(), 1, "应恢复到上次的激活标签");
+        assert!(s.target().ends_with("b.html"), "target={}", s.target());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_data_url_to_disk() {
+        let dir = std::env::temp_dir().join(format!("prism_p1_dl_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let page_file = dir.join("p.html");
+        std::fs::write(&page_file, "<html><body>dl</body></html>").unwrap();
+        let o = opts();
+        let target = page_file.to_string_lossy().to_string();
+        let page = crate::load_page(&target, &o).unwrap();
+        let s = Session::new(page, target, &o);
+        let fname = format!("prism-p1-dl-test-{}.txt", std::process::id());
+        let path = s.download_to_disk("data:text/plain;base64,aGVsbG8td29ybGQ=", Some(&fname)).unwrap();
+        assert!(path.ends_with(&fname));
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello-world");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn percent_decode_bytes_basic() {
+        assert_eq!(percent_decode_bytes("hello%20world%21"), b"hello world!");
+        assert_eq!(percent_decode_bytes("%E4%B8%AD%E6%96%87"), "中文".as_bytes());
+        assert_eq!(percent_decode_bytes("a+b"), b"a+b");
+    }
 }

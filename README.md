@@ -2,11 +2,11 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Prism is a browser written **entirely from scratch in Rust**. Its rendering engine is called **Onyx** and the executable is `prism`. There is no Chromium, no WebKit, no Gecko, and no Servo: every stage from a TCP packet to a pixel on screen is implemented in this repository, including a native window layer for X11 and macOS.
+Prism is a browser written **entirely from scratch in Rust**. Its rendering engine is called **Onyx** and the executable is `prism`. There is no Chromium, no WebKit, no Gecko, and no Servo: every stage from a TCP packet to a pixel on screen is implemented in this repository, including native window layers for X11, macOS AppKit and Win32/GDI.
 
 - Browser repository: <https://github.com/Rui2b/Prism>
 - Engine repository: <https://github.com/Rui2b/Onyx>
-- Download 1.0: <https://github.com/Rui2b/Prism/releases/tag/1.0> (macOS arm64 pkg / zip, Linux deb / tar.gz, source zip)
+- Download 1.0: <https://github.com/Rui2b/Prism/releases/tag/1.0> (single-file installers: macOS universal pkg for Intel and Apple Silicon, Linux amd64 / arm64 deb, Windows x86_64 / arm64 setup.exe)
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [中文架构文档](docs/ARCHITECTURE.zh-CN.md)
 
 ```bash
@@ -20,6 +20,7 @@ cargo build --release
 ./target/release/prism --make-deb dist/prism_1.0_amd64.deb
 ./target/release/prism --make-pkg dist/Prism-1.0.pkg
 ./target/release/prism --make-tar dist/prism-1.0-linux-x86_64.tar.gz
+./target/release/prism --make-win dist/prism-1.0-windows-x86_64.zip --arch x86_64
 ./target/release/prism --inspect-pkg dist/Prism-1.0.pkg
 ```
 
@@ -40,6 +41,8 @@ cargo build --release
 | OpenType CFF outlines (Type 2 charstrings, including CID) | `src/cff.rs` | Own code |
 | Painting (backgrounds, radii, borders, text, images, layer compositing) | `src/paint.rs` | Own code |
 | DEFLATE compression / decompression (LZ77 + Huffman) | `src/deflate.rs` | Own code |
+| WOFF1 sfnt rebuild / WOFF2 decompression | `src/fontweb.rs` | Own code + `wuff` (WOFF2 / Brotli decode) |
+| BMP / ICO / TIFF decoders | `src/imgmore.rs` | Own code |
 | PNG encoder / decoder (adaptive filters) | `src/png.rs` | Own code |
 | JPEG decoder (baseline + progressive, Huffman + IDCT) | `src/jpeg.rs` | Own code |
 | GIF decoder (LZW, palettes, transparency, interlacing) | `src/gif.rs` | Own code |
@@ -51,7 +54,7 @@ cargo build --release
 | Canvas 2D (`fillRect`, paths, `arc`, text, `drawImage`, gradients, clips, transforms) | `src/canvas.rs` | Own code |
 | Packages: gzip / tar / ar / cpio (odc) / xar / SHA-1 | `src/pkg.rs` | Own code |
 
-The only third-party code is TLS (`rustls` + `ring`); cryptography should not be hand-written. No rendering, codec, font, compression, or scripting crates are used. About 24,000 lines of Rust across 24 modules, with 100+ unit tests and a release binary around 3.4 MB.
+The only third-party code is TLS (`rustls` + `ring`) and `wuff` (a small no_std WOFF2/Brotli decoder used only to unpack WOFF2 containers into sfnt tables, after which Onyx's own font reader takes over). No rendering, image codec, or scripting crates are used. About 24,000 lines of Rust across 26 modules, with 120 tests passing on macOS and 119 on Linux, and a release binary around 3.4 MB.
 
 ---
 
@@ -100,6 +103,9 @@ prism <URL or local HTML path> [options]
   --make-pkg <file> Build a macOS flat package
   --bom <file>      Include a Bom file in a macOS package
   --make-tar <file> Build a portable Linux tarball
+  --make-win <file> Build a portable Windows zip
+  --binary <file>   Package the given binary (cross-arch packaging)
+  --arch <arch>     Target arch for deb/win packages
   --inspect-pkg     Parse and verify a .pkg
   --make-app <dir>  Build Prism.app for macOS
 ```
@@ -183,19 +189,29 @@ Full tokenizer and tree builder with entity decoding, void elements, raw-text el
 - GIF 87a/89a with local/global palettes, transparency, interlacing, LZW.
 - SVG shapes, paths including arcs, transforms, fill/stroke, linear/radial gradients, text, clipPath, viewBox.
 - WebP lossless (VP8L) and lossy (VP8) decoders, animated WebP, plus fallback to macOS ImageIO on macOS.
-- CSS `::before` / `::after` materialization and `@font-face` registration (TrueType/OpenType).
+- BMP (24/32-bit, bottom-up and top-down), ICO/CUR (embedded BMP DIB payloads) and uncompressed TIFF (little/big endian RGB) decoders, plus a macOS ImageIO fallback for other variants.
+- CSS `::before` / `::after` materialization and `@font-face` registration for TrueType/OpenType, WOFF1 (rebuilt into sfnt tables with the in-house DEFLATE decoder) and WOFF2 (Brotli-decompressed into sfnt and loaded through the same font reader).
 
 ### JavaScript
-Classes and prototype chains, arrow functions, try/catch/finally, regular expressions, Promise/async/await/fetch, DOM queries and mutation, `addEventListener`, classList, style, localStorage, Canvas 2D, `requestAnimationFrame`, console, JSON, Math, and common string/number methods.
+Classes and prototype chains, arrow functions, try/catch/finally, regular expressions, Promise/async/await/fetch, DOM queries and mutation, `addEventListener`, classList, style, localStorage, Canvas 2D, `requestAnimationFrame`, console, JSON, Math, and common string/number methods. The JS state persists across events and frames; `setTimeout`/`setInterval` run on a real timer queue driven by the frame loop; `document.cookie` shares a persistent cookie jar with network requests; `fetch` enforces same-origin/CORS rules and supports request methods, headers, bodies and response headers.
+- **SPA support:** `history.pushState` / `replaceState` / `back` / `forward` / `go` with same-origin checks, forward-stack truncation, URL/base-URL/location sync without reload, `popstate` and `hashchange` events (with `state`), `document.readyState` transitions (`loading` → `interactive` → `complete`) with `readystatechange`, `DOMContentLoaded` and `load`; `onclick`/`onpopstate`/`on*` property handlers; `MutationObserver` (`childList`, `subtree`, `attributes`, `characterData`, `takeRecords`, `disconnect`).
+- **Web Components / Shadow DOM:** global `Event`, `CustomEvent`, `Node`, `Element`, `DocumentFragment`, `Document`, `Window`, `HTMLElement`, `MutationObserver`, `customElements` (`define`/`get`/`whenDefined`); up to prototype-chain method/getter lookup on custom element classes; `attachShadow`/`shadowRoot`, `shadowRoot.querySelector(All)` scoping, `template.content` cloning, `cloneNode`, `matches`, `closest`, `getRootNode`, `replaceWith`/`prepend`/`before`/`after`, `connectedCallback`/`disconnectedCallback`; dynamic and shadow `<style>` are re-collected on render and shadow styles are scoped to their host/container, with `:host` / `:host(.class)` support.
 
 ### Browser UI
-- **Two-row interface with visible icon buttons and shortcuts.** Row 1 is the tab strip with a `×` close button and `＋` new-tab button. Row 2 is the toolbar: back, forward, reload, and home on the left; address bar in the middle; save-page and downloads buttons on the right. All icons are vector-drawn by Onyx, with hover highlights and disabled states. Shortcuts: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+L, Ctrl+S, Ctrl+J, Alt+Left/Right, PageUp/PageDown, Home/End, j/k.
+- **Two-row interface with visible icon buttons and shortcuts.** Row 1 is the tab strip with a `×` close button and `＋` new-tab button. Row 2 is the toolbar: back, forward, reload, and home on the left; address bar in the middle; bookmark, find-in-page, save, downloads and menu buttons on the right. All icons are vector-drawn by Onyx, with hover highlights, active states and disabled states. Shortcuts: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+L, Ctrl+R, Ctrl+S, Ctrl+J, Ctrl+D, Ctrl+F, Ctrl+B, Ctrl+H, Alt+Left/Right, PageUp/PageDown, Home/End, j/k.
 - Per-tab history stack, scroll position restoration, draggable scrollbar, wheel scrolling.
 - Hit testing through layout boxes and line runs, link navigation, form encoding and GET/POST submission, download list.
-- Native window backends: X11 (`src/window.rs`) and macOS AppKit/CoreGraphics (`src/window_mac.rs`) with a shared platform-independent session layer (`src/session.rs`).
+- **Form input and text selection.** Click any input, textarea or select to focus it: type text, use Backspace/Delete/arrows/Home/End, Shift+arrows to select, Ctrl+A/C/X/V to select-all/copy/cut/paste (system clipboard on macOS, Windows and Linux), Tab to move between fields, and Enter to submit. Checkboxes toggle, radio buttons select, selects cycle options, and buttons submit forms. Scripts receive `input`, `change`, `focus`, `blur`, `submit` and `click` events. Drag to select page text and press Ctrl+C to copy it; `input.value`/`checked` reflect live state.
+- **Find, bookmarks, settings and menu.** The find bar highlights all matches and shows the current position (Ctrl+F, Enter/Shift+Enter, Esc). The star button bookmarks the current page (stored in `~/.prism-bookmarks`) and the bookmark panel manages/deletes entries. The menu button opens a dropdown; Settings toggles image loading and JavaScript execution for subsequent loads.
+- **Iframes.** `<iframe src>` and `srcdoc` are loaded and rendered into the page as bitmaps (up to 8 per page).
+- **Downloads and uploads.** `<a download>` links, `data:` URLs and form submissions save to `~/Downloads` with unique names and `Content-Disposition` filename handling (plain links to local paths are copied there too); `input type=file` opens a path input panel, exposes `input.files` (name/size/type) to scripts, and multipart/form-data uploads send the file body through `fetch`/form POST.
+- **Tabs and session restore.** Open tabs, the active tab and scroll offsets are persisted to `~/.prism-session.json` on navigation/tab changes and on exit (overridable with `PRISM_SESSION_FILE`), and restored on the next start page launch; closing a tab can be undone with the visible reopen shortcut `Ctrl+Shift+T` (up to 16 closed tabs).
+- Native window backends: X11 (`src/window.rs`), macOS AppKit/CoreGraphics (`src/window_mac.rs`) and Win32/GDI (`src/window_win.rs`) with a shared platform-independent session layer (`src/session.rs`).
 
 ### Packaging
-Prism creates its own `.deb`, `.tar.gz`, `.pkg`, and `.app` outputs using self-written gzip, tar, ar, cpio, xar, and SHA-1 implementations. On macOS, a flat package built with `--bom` installs into `/Applications/Prism.app`.
+Prism creates its own `.deb`, `.tar.gz`, `.pkg`, `.app`, `.zip` (Windows) and `.ico` outputs using self-written gzip, tar, ar, cpio, xar, zip and SHA-1 implementations. On macOS, a flat package built with `--bom` installs into `/Applications/Prism.app`.
+
+Release downloads are single-file installers: `Prism-1.0.pkg` (macOS universal), `prism_1.0_amd64.deb` / `prism_1.0_arm64.deb` (Linux), and `Prism-1.0-windows-x86_64-setup.exe` / `Prism-1.0-windows-arm64-setup.exe` (Windows). The Windows setup executable is a self-contained Win32 installer that embeds `prism.exe`; its source is in `installer/windows/`.
 
 ---
 
@@ -203,10 +219,12 @@ Prism creates its own `.deb`, `.tar.gz`, `.pkg`, and `.app` outputs using self-w
 
 - CSS: no `mask`, `backdrop-filter`, `column-span`, `subgrid`, `break-inside`; media queries cover width only; gradients are basic; multi-column does not split inside a block.
 - Images: no AVIF, HEIF, or JPEG XL; JPEG is 8-bit RGB/grayscale only; SVG has no filters or masks.
-- JavaScript: no real event loop yet, no `setTimeout`/`setInterval`; `Proxy` supports `get` and `set`; some complex page scripts fail with syntax errors and event listeners are limited.
+- JavaScript: timers use the frame loop rather than a separate thread per document; `Proxy` supports `get` and `set`; some complex page scripts still fail with syntax errors and DOM events cover the common set only.
 - Canvas: 2D only, no WebGL.
 - Compression: gzip/deflate only, no brotli.
-- Fonts: WOFF/WOFF2 are skipped (TrueType/OpenType fallback is used).
+- Fonts: WOFF1 and WOFF2 are supported for TrueType-outline fonts; WOFF2 CFF/CFF2 collections and variable-font axes are not interpreted.
+- Shadow DOM: custom elements, attachShadow/shadowRoot, template content and host/container CSS scoping are implemented, but full `<slot>` assignment/projection (fallback children render), `::part`/`::slotted` and declarative shadow DOM are not. `MutationObserver` observes common DOM mutation paths, not every attribute/characterData corner case.
+- SPA: `history.scrollRestoration`, `navigation` API and speculative prefetch are not implemented; pushState updates the URL/history and fires popstate/hashchange without server-side route rendering.
 
 The complete Chinese changelog and detailed implementation notes are in [README.zh-CN.md](README.zh-CN.md) and [docs/ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md).
 
@@ -233,7 +251,7 @@ cargo build --release
 cargo test --release
 ```
 
-Test counts: 103 passed on macOS, 102 passed on Linux.
+Test counts for P1: 120 passed on macOS (aarch64) and 119 passed on Linux.
 
 Mac packaging commands:
 

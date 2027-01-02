@@ -88,61 +88,112 @@ struct XConfigureEvent {
     override_redirect: c_int,
 }
 
-#[link(name = "X11")]
 extern "C" {
-    fn XOpenDisplay(name: *const c_char) -> *mut c_void;
-    fn XCloseDisplay(dpy: *mut c_void) -> c_int;
-    fn XDefaultScreen(dpy: *mut c_void) -> c_int;
-    fn XDefaultRootWindow(dpy: *mut c_void) -> c_ulong;
-    fn XDefaultVisual(dpy: *mut c_void, screen: c_int) -> *mut c_void;
-    fn XDefaultDepth(dpy: *mut c_void, screen: c_int) -> c_int;
-    fn XCreateSimpleWindow(
-        dpy: *mut c_void,
-        parent: c_ulong,
-        x: c_int,
-        y: c_int,
-        w: c_uint,
-        h: c_uint,
-        border_w: c_uint,
-        border: c_ulong,
-        background: c_ulong,
-    ) -> c_ulong;
-    fn XStoreName(dpy: *mut c_void, w: c_ulong, name: *const c_char) -> c_int;
-    fn XSelectInput(dpy: *mut c_void, w: c_ulong, mask: c_long) -> c_int;
-    fn XMapWindow(dpy: *mut c_void, w: c_ulong) -> c_int;
-    fn XFlush(dpy: *mut c_void) -> c_int;
-    fn XSync(dpy: *mut c_void, discard: c_int) -> c_int;
-    fn XNextEvent(dpy: *mut c_void, ev: *mut c_void) -> c_int;
-    fn XPending(dpy: *mut c_void) -> c_int;
-    fn XCreateGC(dpy: *mut c_void, w: c_ulong, vmask: c_ulong, vlist: *mut c_void) -> *mut c_void;
-    fn XCreateImage(
-        dpy: *mut c_void,
-        visual: *mut c_void,
-        depth: c_uint,
-        format: c_int,
-        offset: c_int,
-        data: *mut c_char,
-        w: c_uint,
-        h: c_uint,
-        bitmap_pad: c_int,
-        bytes_per_line: c_int,
-    ) -> *mut c_void;
-    fn XPutImage(
-        dpy: *mut c_void,
-        w: c_ulong,
-        gc: *mut c_void,
-        img: *mut c_void,
-        sx: c_int,
-        sy: c_int,
-        dx: c_int,
-        dy: c_int,
-        sw: c_uint,
-        sh: c_uint,
-    ) -> c_int;
-    fn XDestroyImage(img: *mut c_void) -> c_int;
-    fn XDestroyWindow(dpy: *mut c_void, w: c_ulong) -> c_int;
-    fn XLookupKeysym(ev: *mut c_void, index: c_int) -> c_ulong;
-    fn XResizeWindow(dpy: *mut c_void, w: c_ulong, width: c_uint, height: c_uint) -> c_int;
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
+
+/// 运行期从 libX11.so.6 取函数指针：这样二进制不写死 libX11 链接依赖，
+/// 静态 musl / ARM64 版本也能编出来，在没装 X11 的服务器上仍可只跑截图/打包命令。
+struct X11 {
+    open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
+    default_screen: unsafe extern "C" fn(*mut c_void) -> c_int,
+    default_root_window: unsafe extern "C" fn(*mut c_void) -> c_ulong,
+    default_visual: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
+    default_depth: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    create_simple_window: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_ulong,
+    ) -> c_ulong,
+    store_name: unsafe extern "C" fn(*mut c_void, c_ulong, *const c_char) -> c_int,
+    select_input: unsafe extern "C" fn(*mut c_void, c_ulong, c_long) -> c_int,
+    map_window: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
+    flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    next_event: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    pending: unsafe extern "C" fn(*mut c_void) -> c_int,
+    create_gc: unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, *mut c_void) -> *mut c_void,
+    create_image: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        c_uint,
+        c_int,
+        c_int,
+        *mut c_char,
+        c_uint,
+        c_uint,
+        c_int,
+        c_int,
+    ) -> *mut c_void,
+    put_image: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_void,
+        *mut c_void,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+    ) -> c_int,
+    destroy_image: unsafe extern "C" fn(*mut c_void) -> c_int,
+    destroy_window: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
+    lookup_keysym: unsafe extern "C" fn(*mut c_void, c_int) -> c_ulong,
+}
+
+unsafe fn sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, String> {
+    let cname = CString::new(name).map_err(|_| format!("非法符号名 {name}"))?;
+    let p = dlsym(lib, cname.as_ptr());
+    if p.is_null() {
+        return Err(format!("libX11 缺少符号 {name}"));
+    }
+    Ok(std::mem::transmute_copy(&p))
+}
+
+fn load_x11() -> Result<X11, String> {
+    unsafe {
+        let mut lib = dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, RTLD_NOW | RTLD_GLOBAL);
+        if lib.is_null() {
+            lib = dlopen(b"libX11.so\0".as_ptr() as *const c_char, RTLD_NOW | RTLD_GLOBAL);
+        }
+        if lib.is_null() {
+            return Err("加载 libX11 失败（请安装 X11 运行库 libX11.so.6）".into());
+        }
+        Ok(X11 {
+            open_display: sym(lib, "XOpenDisplay")?,
+            close_display: sym(lib, "XCloseDisplay")?,
+            default_screen: sym(lib, "XDefaultScreen")?,
+            default_root_window: sym(lib, "XDefaultRootWindow")?,
+            default_visual: sym(lib, "XDefaultVisual")?,
+            default_depth: sym(lib, "XDefaultDepth")?,
+            create_simple_window: sym(lib, "XCreateSimpleWindow")?,
+            store_name: sym(lib, "XStoreName")?,
+            select_input: sym(lib, "XSelectInput")?,
+            map_window: sym(lib, "XMapWindow")?,
+            flush: sym(lib, "XFlush")?,
+            sync: sym(lib, "XSync")?,
+            next_event: sym(lib, "XNextEvent")?,
+            pending: sym(lib, "XPending")?,
+            create_gc: sym(lib, "XCreateGC")?,
+            create_image: sym(lib, "XCreateImage")?,
+            put_image: sym(lib, "XPutImage")?,
+            destroy_image: sym(lib, "XDestroyImage")?,
+            destroy_window: sym(lib, "XDestroyWindow")?,
+            lookup_keysym: sym(lib, "XLookupKeysym")?,
+        })
+    }
 }
 
 const EXPOSURE_MASK: c_long = 1 << 15;
@@ -180,20 +231,21 @@ fn keysym_to_key(ks: u32, shift: bool) -> Option<Key> {
 
 /// X11 后端主循环：开窗 → 把事件翻译成 `Ev` → 会话渲染 → XPutImage 贴图
 pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
+    let x = load_x11()?;
     unsafe {
-        let dpy = XOpenDisplay(std::ptr::null());
+        let dpy = (x.open_display)(std::ptr::null());
         if dpy.is_null() {
             return Err("连不上 X 显示（DISPLAY 未设置？）".into());
         }
-        let screen = XDefaultScreen(dpy);
-        let root_win = XDefaultRootWindow(dpy);
-        let visual = XDefaultVisual(dpy, screen);
-        let depth = XDefaultDepth(dpy, screen);
+        let screen = (x.default_screen)(dpy);
+        let root_win = (x.default_root_window)(dpy);
+        let visual = (x.default_visual)(dpy, screen);
+        let depth = (x.default_depth)(dpy, screen);
 
         let mut sess = Session::new(page, target, o);
         let win_w = sess.w;
         let win_h = sess.h;
-        let win = XCreateSimpleWindow(
+        let win = (x.create_simple_window)(
             dpy,
             root_win,
             40,
@@ -205,8 +257,8 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
             0xffffff,
         );
         let name = CString::new(sess.title()).unwrap_or_else(|_| CString::new("Prism").unwrap());
-        XStoreName(dpy, win, name.as_ptr());
-        XSelectInput(
+        (x.store_name)(dpy, win, name.as_ptr());
+        (x.select_input)(
             dpy,
             win,
             EXPOSURE_MASK
@@ -216,16 +268,16 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
                 | POINTER_MOTION_MASK
                 | STRUCTURE_NOTIFY_MASK,
         );
-        XMapWindow(dpy, win);
-        XFlush(dpy);
-        let gc = XCreateGC(dpy, win, 0, std::ptr::null_mut());
+        (x.map_window)(dpy, win);
+        (x.flush)(dpy);
+        let gc = (x.create_gc)(dpy, win, 0, std::ptr::null_mut());
 
         let mut evbuf = [0u8; 256];
         let mut image: *mut XImage = std::ptr::null_mut();
 
         loop {
-            while XPending(dpy) > 0 {
-                if XNextEvent(dpy, evbuf.as_mut_ptr() as *mut c_void) != 0 {
+            while (x.pending)(dpy) > 0 {
+                if (x.next_event)(dpy, evbuf.as_mut_ptr() as *mut c_void) != 0 {
                     break;
                 }
                 let typ = *(evbuf.as_ptr() as *const c_int);
@@ -256,14 +308,14 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
                         sess.handle(Ev::MouseMove(me.x as f32, me.y as f32))?;
                     }
                     2 => {
-                        let ks = XLookupKeysym(evbuf.as_mut_ptr() as *mut c_void, 0) as u32;
+                        let ks = (x.lookup_keysym)(evbuf.as_mut_ptr() as *mut c_void, 0) as u32;
                         let state = (*(evbuf.as_ptr() as *const XKeyEvent)).state;
                         let ctrl = state & 4 != 0;
                         let alt = state & 8 != 0;
                         let shift = state & 1 != 0;
                         // 编辑态要用「移位后」的 keysym，否则 `:` 会变成 `;`
                         let ks_shift = if shift {
-                            let k1 = XLookupKeysym(evbuf.as_mut_ptr() as *mut c_void, 1) as u32;
+                            let k1 = (x.lookup_keysym)(evbuf.as_mut_ptr() as *mut c_void, 1) as u32;
                             if k1 != 0 { k1 } else { ks }
                         } else {
                             ks
@@ -286,7 +338,7 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
                 let comp = sess.canvas().ok_or("会话没有画布")?;
                 let (fw, fh) = (comp.w, comp.h);
                 if !image.is_null() {
-                    XDestroyImage(image as *mut c_void);
+                    (x.destroy_image)(image as *mut c_void);
                     image = std::ptr::null_mut();
                 }
                 let n = fw * fh * 4;
@@ -309,7 +361,7 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
                     buf[s + 2] = ((px >> 16) & 0xff) as u8;
                     buf[s + 3] = 0;
                 }
-                let img = XCreateImage(
+                let img = (x.create_image)(
                     dpy,
                     visual,
                     depth as c_uint,
@@ -325,7 +377,7 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
                     return Err("创建 XImage 失败".into());
                 }
                 image = img;
-                XPutImage(
+                (x.put_image)(
                     dpy,
                     win,
                     gc,
@@ -337,37 +389,29 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
                     fw as c_uint,
                     fh as c_uint,
                 );
-                XSync(dpy, 0);
+                (x.sync)(dpy, 0);
                 let t = sess.title();
                 if let Ok(cs) = CString::new(t) {
-                    XStoreName(dpy, win, cs.as_ptr());
+                    (x.store_name)(dpy, win, cs.as_ptr());
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
 
         if !image.is_null() {
-            XDestroyImage(image as *mut c_void);
+            (x.destroy_image)(image as *mut c_void);
         }
-        XDestroyWindow(dpy, win);
-        XCloseDisplay(dpy);
+        (x.destroy_window)(dpy, win);
+        (x.close_display)(dpy);
         Ok(())
     }
 }
 
 extern "C" {
     #[link_name = "malloc"]
-    fn c_malloc(size: usize) -> *mut u8;
+    fn c_malloc(size: usize) -> *mut c_void;
 }
 
 fn libc_malloc(n: usize) -> *mut u8 {
-    unsafe { c_malloc(n) }
-}
-
-/// 让编译器别抱怨未使用的符号
-#[allow(dead_code)]
-fn _unused(dpy: *mut c_void, w: c_ulong) {
-    unsafe {
-        XResizeWindow(dpy, w, 1, 1);
-    }
+    unsafe { c_malloc(n) as *mut u8 }
 }

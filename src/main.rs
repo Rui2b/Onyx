@@ -3,10 +3,12 @@
 //! 流水线：抓取 → HTML 解析 → CSS 层叠 → 布局 → 绘制 → PNG
 
 mod canvas;
+mod clipboard;
 mod css;
 mod deflate;
 mod dom;
 mod font;
+mod fontweb;
 mod gif;
 mod js;
 mod html;
@@ -25,6 +27,9 @@ mod vp8;
 mod webp;
 #[cfg(target_os = "linux")]
 mod window;
+#[cfg(target_os = "windows")]
+mod window_win;
+mod imgmore;
 /// macOS 上把系统解不了的格式交给 ImageIO（WebP 有损等）
 #[cfg(target_os = "macos")]
 mod imageio;
@@ -83,13 +88,16 @@ fn usage() {
          --threads <n>      光栅化/编码线程数（默认自动取 CPU 核数）\n  \
          --click <x,y>      渲染后在该坐标点一次鼠标左键，再重新渲染\n  \
          --no-scripts       不执行页面 JavaScript\n  \
-         --gui              开一个真实窗口显示（需 X11），可点击交互\n\
+         --gui              开一个真实窗口显示（需 X11 / Win32），可点击交互\n\
          \n\
          分发（引擎自己打包自己，不借助 dpkg-deb / xar / tar）:\n  \
          --make-deb <out.deb>     生成 Debian 安装包\n  \
          --make-pkg <out.pkg>     生成 macOS flat package（xar + cpio.gz）\n  \
          --bom <bom>              配合 --make-pkg：把 mkbom 生成的 Bom 一起打进包（macOS 上不给会自动生成）\n  \
          --make-tar <out.tar.gz>  生成便携包（含 install.sh / .desktop / 图标）\n  \
+         --make-win <out.zip>     生成 Windows 便携包（prism.exe / 图标 / 安装脚本）\n  \
+         --binary <file>          配合 --make-*：指定要打包的二进制（跨架构打包用）\n  \
+         --arch <arch>            配合 --make-deb/--make-win：指定目标架构（amd64/arm64/x86_64）\n  \
          --inspect-pkg <file.pkg> 读回并校验一个 .pkg（xar 解析 + gunzip）\n  \
          --make-app <Prism.app>   生成 macOS 应用包（Contents/MacOS + Info.plist）"
     );
@@ -102,6 +110,7 @@ fn dist_cli(args: &[String]) {
         "--make-deb" => "prism.deb".to_string(),
         "--make-pkg" => "prism.pkg".to_string(),
         "--make-tar" => "prism.tar.gz".to_string(),
+        "--make-win" => "prism-windows.zip".to_string(),
         "--make-app" => "Prism.app".to_string(),
         _ => String::new(),
     });
@@ -144,12 +153,49 @@ fn dist_cli(args: &[String]) {
         }
         return;
     }
-    let me = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("prism"));
-    let binary = std::fs::read(&me).unwrap_or_default();
-    if binary.is_empty() {
-        eprintln!("读不到当前可执行文件 {:?}", me);
-        return;
-    }
+    let binary_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--binary")
+        .and_then(|w| w.get(1))
+        .cloned();
+    let binary = if let Some(p) = binary_arg {
+        match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("读不到 {p}: {e}");
+                return;
+            }
+        }
+    } else {
+        let me = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("prism"));
+        let b = std::fs::read(&me).unwrap_or_default();
+        if b.is_empty() {
+            eprintln!("读不到当前可执行文件 {:?}", me);
+            return;
+        }
+        b
+    };
+    let arch_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--arch")
+        .and_then(|w| w.get(1))
+        .cloned();
+    let deb_arch = match arch_arg.as_deref() {
+        Some("amd64") | Some("x86_64") => "amd64",
+        Some("arm64") | Some("aarch64") => "arm64",
+        Some(other) => other,
+        None => pkg::host_deb_arch(),
+    };
+    let win_arch = match arch_arg.as_deref() {
+        Some("amd64") | Some("x86_64") => "x86_64",
+        Some("arm64") | Some("aarch64") => "arm64",
+        Some(other) => other,
+        None => match std::env::consts::ARCH {
+            "x86_64" => "x86_64",
+            "aarch64" => "arm64",
+            other => other,
+        },
+    };
     if what == "--make-app" {
         match pkg::build_app(std::path::Path::new(&out), &binary, pkg::VERSION) {
             Ok(()) => println!("app -> {out}（{}）", out),
@@ -158,7 +204,7 @@ fn dist_cli(args: &[String]) {
         return;
     }
     let built = match what {
-        "--make-deb" => pkg::build_deb(&binary, pkg::VERSION),
+        "--make-deb" => pkg::build_deb_arch(&binary, pkg::VERSION, deb_arch),
         "--make-pkg" => {
             let mut bom = args
                 .windows(2)
@@ -188,6 +234,10 @@ fn dist_cli(args: &[String]) {
                 eprintln!("note: 没有 --bom <file>（且自动 mkbom 未成功），包内不含 Bom，只能 pkgutil --expand 展开，不能在 Installer 里安装");
             }
             pkg::build_pkg(&binary, pkg::VERSION, bom.as_deref())
+        }
+        "--make-win" => {
+            let readme = std::fs::read_to_string("README.md").unwrap_or_default();
+            pkg::build_win_zip(&binary, pkg::VERSION, win_arch, &readme)
         }
         _ => {
             let readme = std::fs::read_to_string("README.md").unwrap_or_default();
@@ -236,7 +286,7 @@ ul {{ margin:6px 0 0 18px; padding:0; font-size:14px; line-height:1.8; }}
 </ul></div>
 <div class="card"><h2>这个窗口是怎么来的</h2>
 <p>窗口层没有用 winit / glutin / sdl / Electron 任何框架：macOS 上是薄薄一层 AppKit + CoreGraphics FFI，
-Linux 上是薄薄一层 X11 FFI。引擎把整帧画成一张 RGBA 位图，窗口只负责「贴上去 + 收键鼠」。</p>
+Linux 上是薄薄一层 X11 FFI，Windows 上是薄薄一层 Win32/GDI FFI。引擎把整帧画成一张 RGBA 位图，窗口只负责「贴上去 + 收键鼠」。</p>
 <p class="small">引擎模块：html 解析 · css 层叠 · 布局（块/行内/flex/grid）· 绘制（含圆角、渐变、阴影）·
 字体（TrueType/CFF 自研光栅器，中文走系统 CJK 字体）· PNG/JPEG/GIF/WebP/SVG 解码 · 自研 JS 解释器 · TLS 走 rustls</p>
 <p class="small">已加载字体：{face}</p>
@@ -251,8 +301,13 @@ Canvas 缺 transform/clip/渐变/drawImage；JS 层没有 Map/Set/Symbol、正�
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // 没有任何参数 = 被 Finder 双击启动：开窗口看内置起始页
-    if args.is_empty() {
+    // 没有任何参数 = 被 Finder / 资源管理器双击启动：开窗口看内置起始页
+    let bare_launch = args.is_empty();
+    #[cfg(target_os = "windows")]
+    if bare_launch {
+        window_win::hide_console();
+    }
+    if bare_launch {
         let path = std::env::temp_dir().join("prism-start.html");
         if std::fs::write(&path, start_page_html()).is_ok() {
             args = vec![path.to_string_lossy().to_string(), "--gui".into()];
@@ -381,7 +436,7 @@ fn load_source(target: &str) -> Result<(String, Option<Url>, Option<PathBuf>), S
 }
 
 fn main_stylesheets(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> (Vec<Stylesheet>, usize) {
-    let mut sheets = vec![Stylesheet::parse(style::UA_CSS)];
+    let mut sheets = vec![Stylesheet::parse_ua(style::UA_CSS)];
     for id in elements_with_tag(doc, "style") {
         let text = doc.own_text(id);
         if !text.trim().is_empty() {
@@ -424,10 +479,53 @@ fn main_stylesheets(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> (Vec<S
     (sheets, external)
 }
 
+/// Shadow DOM 内的 <style> 做作用域改写：普通规则加上影子容器祖先约束，
+/// `:host` / `:host(.cls)` 改写成宿主元素匹配。
+fn scope_shadow_stylesheet(sheet: &mut Stylesheet, scope_id: &str) {
+    use css::{Combinator, CompoundSelector, Selector};
+    for rule in sheet.rules.iter_mut() {
+        let mut out: Vec<Selector> = Vec::new();
+        for sel in rule.selectors.iter() {
+            let mut sel = sel.clone();
+            let is_host = sel.parts.first().map(|p| {
+                p.pseudos.iter().any(|x| x == "host" || x.starts_with("host("))
+            }).unwrap_or(false);
+            if is_host {
+                let first = &mut sel.parts[0];
+                let mut host_classes: Vec<String> = Vec::new();
+                first.pseudos.retain(|p| {
+                    if p == "host" { return false; }
+                    if let Some(rest) = p.strip_prefix("host(").and_then(|x| x.strip_suffix(')')) {
+                        for part in rest.split('.') {
+                            let c = part.trim();
+                            if !c.is_empty() { host_classes.push(c.to_string()); }
+                        }
+                        return false;
+                    }
+                    true
+                });
+                first.attrs.push(("data-prism-shadow-host".into(), Some(scope_id.to_string())));
+                first.classes.extend(host_classes);
+                sel.specificity.1 += 1;
+            } else {
+                let scope = CompoundSelector {
+                    attrs: vec![("data-prism-shadow".into(), Some(scope_id.to_string()))],
+                    ..Default::default()
+                };
+                sel.parts.insert(0, scope);
+                sel.combinators.insert(0, Combinator::Descendant);
+                sel.specificity.1 += 1;
+            }
+            out.push(sel);
+        }
+        rule.selectors = out;
+    }
+}
+
 /// 下载/读取 `@font-face` 声明的字体并注册到字体栈。
 ///
-/// 只支持 TrueType/OpenType 轮廓（`.ttf` / `.otf` / `.ttc`）。WOFF/WOFF2 需要额外解压
-/// （Brotli + 字形表重排），不在本轮范围内，遇到会明确报出来。
+/// 支持 TrueType/OpenType（`.ttf` / `.otf` / `.ttc`）、WOFF1（自研 sfnt 重建）
+/// 与 WOFF2（Brotli 解压后重建），统一经 `fontweb::normalize_font` 规范化。
 fn load_font_faces(fonts: &mut font::Fonts, sheets: &[Stylesheet], o: &Opts) {
     let mut seen: Vec<String> = Vec::new();
     for sheet in sheets {
@@ -448,17 +546,12 @@ fn load_font_faces(fonts: &mut font::Fonts, sheets: &[Stylesheet], o: &Opts) {
                 continue;
             }
             fonts.loaded.push(marker);
-            let lower = src.to_ascii_lowercase();
-            if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
-                eprintln!("[font-face] 跳过不支持的格式（需要 ttf/otf/ttc）：{src}");
-                continue;
-            }
             let Some(asset) = resolve_asset(o.base_url.as_ref(), o.base_dir.as_deref(), &src) else {
                 eprintln!("[font-face] 无法解析地址：{src}");
                 continue;
             };
             match asset.fetch() {
-                Ok(bytes) => match font::Face::from_bytes(bytes) {
+                Ok(bytes) => match fontweb::normalize_font(bytes).ok().and_then(font::Face::from_bytes) {
                     Some(face) => {
                         let idx = fonts.add_custom_face(
                             face,
@@ -700,7 +793,22 @@ fn decode_image(bytes: &[u8]) -> Result<Bitmap, String> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return webp::decode(bytes);
     }
-    Err("无法识别的图片格式（支持 PNG / JPEG / GIF / WebP / SVG）".to_string())
+    // BMP / ICO / TIFF — 自研解码器
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return imgmore::decode_bmp(bytes);
+    }
+    if bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == 0 && (bytes[2] == 1 || bytes[2] == 2) && bytes[3] == 0 {
+        return imgmore::decode_ico(bytes);
+    }
+    if bytes.len() >= 4 && ((&bytes[0..4] == b"II*\0") || (&bytes[0..4] == b"MM\0*")) {
+        return imgmore::decode_tiff(bytes);
+    }
+    // macOS: let the system ImageIO handle additional formats (AVIF / HEIF / other)
+    #[cfg(target_os = "macos")]
+    if let Some(b) = imageio::decode(bytes) {
+        return Ok(b);
+    }
+    Err("无法识别的图片格式（支持 PNG / JPEG / GIF / WebP / SVG / BMP / ICO / TIFF）".to_string())
 }
 
 /// 渲染一次页面（样式 → 图片 → 布局 → 绘制），点击后可以再调用一次
@@ -1078,6 +1186,133 @@ pub(crate) struct Page {
     pub images: HashMap<NodeId, Rc<Bitmap>>,
     /// 页面里有没有动画图片（会话据此持续申请重绘）
     pub has_anim: bool,
+    /// 持久 JS 运行时（全局变量/事件监听/定时器跨事件、跨帧保留）
+    pub js: Option<js::JsState>,
+    /// P1：加载时的样式表快照（动态 <style> / Shadow DOM <style> 在其上增补）
+    pub(crate) base_sheets: Vec<Stylesheet>,
+    pub(crate) initial_style_ids: Vec<NodeId>,
+    pub(crate) style_sig: Vec<(NodeId, String, String)>,
+}
+
+impl Page {
+    /// P1：动态样式表刷新（JS 插入/修改/删除 <style>、Shadow DOM 内 <style>）
+    pub fn refresh_styles(&mut self) -> bool {
+        if self.base_sheets.is_empty() && self.sheets.is_empty() { return false; }
+        let mut sig: Vec<(NodeId, String, String)> = Vec::new();
+        for id in elements_with_tag(&self.doc, "style") {
+            if self.initial_style_ids.contains(&id) { continue; }
+            let text = self.doc.own_text(id);
+            let mut scope = String::new();
+            let mut cur = self.doc.parent(id);
+            while let Some(p) = cur {
+                if let Some(v) = self.doc.attr(p, "data-prism-shadow") {
+                    scope = v.to_string();
+                    break;
+                }
+                cur = self.doc.parent(p);
+            }
+            sig.push((id, scope, text));
+        }
+        if sig == self.style_sig { return false; }
+        self.style_sig = sig.clone();
+        let mut sheets = self.base_sheets.clone();
+        let mut order = sheets.iter().flat_map(|s| s.rules.iter().map(|r| r.order)).max().map(|m| m + 1).unwrap_or(0);
+        for (_id, scope, text) in &sig {
+            if text.trim().is_empty() { continue; }
+            let mut sheet = Stylesheet::parse(text);
+            if !scope.is_empty() {
+                scope_shadow_stylesheet(&mut sheet, scope);
+            }
+            for r in sheet.rules.iter_mut() {
+                r.order = order;
+                order += 1;
+            }
+            sheets.push(sheet);
+        }
+        self.sheets = sheets;
+        true
+    }
+
+    /// 在当前页面的持久 JS 运行时里派发一个 DOM 事件；返回是否被 preventDefault
+    pub fn js_dispatch(
+        &mut self,
+        node: usize,
+        event: &str,
+        path: &[usize],
+        extra: Vec<(&str, js::Value)>,
+    ) -> bool {
+        let Some(state) = self.js.take() else { return false };
+        let mut host = DocHost { doc: &mut self.doc, logs: Vec::new(), errors: Vec::new() };
+        let (prevented, next_state) = {
+            let mut it = js::Interp::with_state(&mut host, state);
+            let p = it.dispatch_with(node, event, path, extra);
+            it.drain_microtasks();
+            it.flush_mutations();
+            (p, it.take_state())
+        };
+        for l in host.logs.iter() {
+            eprintln!("[js] 日志: {l}");
+        }
+        for e in host.errors.iter() {
+            eprintln!("[js] 错误: {e}");
+        }
+        self.js = Some(next_state);
+        self.logs += host.logs.len();
+        self.errors += host.errors.len();
+        prevented
+    }
+
+    /// 推进页面 JS 事件循环：执行到期的定时器，返回执行数量
+    pub fn js_tick_timers(&mut self, now: Instant) -> usize {
+        if self.js.as_ref().map(|s| !s.has_timers()).unwrap_or(true) {
+            return 0;
+        }
+        let Some(state) = self.js.take() else { return 0 };
+        let mut host = DocHost { doc: &mut self.doc, logs: Vec::new(), errors: Vec::new() };
+        let (ran, next_state) = {
+            let mut it = js::Interp::with_state(&mut host, state);
+            let n = it.flush_due_timers(now, 256);
+            it.flush_mutations();
+            (n, it.take_state())
+        };
+        for l in host.logs.iter() {
+            eprintln!("[js] 日志: {l}");
+        }
+        for e in host.errors.iter() {
+            eprintln!("[js] 错误: {e}");
+        }
+        self.js = Some(next_state);
+        self.logs += host.logs.len();
+        self.errors += host.errors.len();
+        ran
+    }
+
+    pub fn js_next_timer_due(&self) -> Option<Instant> {
+        self.js.as_ref().and_then(|s| s.next_timer_due())
+    }
+
+    /// SPA 下 history.pushState/replaceState 改了地址后，会话层读取并同步地址栏
+    pub fn take_spa_url(&mut self) -> Option<String> {
+        self.js.as_mut().and_then(|s| s.take_spa_url())
+    }
+
+    /// 页面脚本执行完后派发 DOMContentLoaded / load 生命周期事件
+    pub fn js_fire_load_events(&mut self) {
+        if self.js.is_none() { return; }
+        let Some(state) = self.js.take() else { return };
+        let mut host = DocHost { doc: &mut self.doc, logs: Vec::new(), errors: Vec::new() };
+        let next_state = {
+            let mut it = js::Interp::with_state(&mut host, state);
+            it.fire_load_events();
+            it.flush_mutations();
+            it.take_state()
+        };
+        for l in host.logs.iter() { eprintln!("[js] 日志: {l}"); }
+        for e in host.errors.iter() { eprintln!("[js] 错误: {e}"); }
+        self.js = Some(next_state);
+        self.logs += host.logs.len();
+        self.errors += host.errors.len();
+    }
 }
 
 fn urlencode(s: &str) -> String {
@@ -1207,47 +1442,183 @@ pub(crate) fn form_submit(doc: &Doc, start: NodeId) -> Option<(String, String, S
     Some((action, method, body))
 }
 
+/// 找到表单里已选择文件的 `<input type=file>`（name + 本地绝对路径）
+pub(crate) fn form_input_files(doc: &Doc, start: NodeId) -> Vec<(String, String)> {
+    let mut cur = Some(start);
+    let mut form = None;
+    while let Some(id) = cur {
+        if doc.tag(id) == Some("form") { form = Some(id); break; }
+        cur = doc.nodes[id].parent;
+    }
+    let Some(form) = form else { return Vec::new() };
+    let mut out = Vec::new();
+    fn walk(doc: &Doc, id: NodeId, out: &mut Vec<(String, String)>) {
+        if doc.tag(id) == Some("input")
+            && doc.attr(id, "type").map(|t| t.eq_ignore_ascii_case("file")).unwrap_or(false)
+        {
+            if let (Some(name), Some(path)) = (doc.attr(id, "name"), doc.attr(id, "data-prism-file")) {
+                if !path.is_empty() { out.push((name.to_string(), path.to_string())); }
+            }
+        }
+        for &c in doc.children(id) { walk(doc, c, out); }
+    }
+    walk(doc, form, &mut out);
+    out
+}
+
+/// 渲染一个 <iframe> 的内部文档成位图：抓取/解析/样式/布局/绘制都走同一套引擎。
+/// 脚本先不执行（跨源 iframe 本来也拿不到父页面 DOM）；失败返回 None，页面留空框。
+fn load_iframe_bitmap(
+    src: Option<&str>,
+    srcdoc: Option<&str>,
+    parent_base: Option<&Url>,
+    parent_dir: Option<&Path>,
+    w: f32,
+    h: f32,
+    o: &Opts,
+) -> Option<Rc<Bitmap>> {
+    let (source, base_url, base_dir) = if let Some(doc_html) = srcdoc {
+        (
+            doc_html.to_string(),
+            parent_base.cloned(),
+            parent_dir.map(|p| p.to_path_buf()),
+        )
+    } else {
+        let raw = src?.trim();
+        if raw.is_empty() || raw == "about:blank" || raw.starts_with("javascript:") {
+            return None;
+        }
+        let target = if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.to_string()
+        } else if raw.starts_with("//") {
+            let scheme = parent_base.map(|u| u.scheme.as_str()).unwrap_or("https");
+            format!("{scheme}:{raw}")
+        } else if let Some(b) = parent_base {
+            b.resolve(raw)?.display()
+        } else if let Some(d) = parent_dir {
+            d.join(raw).to_string_lossy().to_string()
+        } else {
+            return None;
+        };
+        match load_source(&target) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[iframe] 加载失败 {raw}: {e}");
+                return None;
+            }
+        }
+    };
+    if std::env::var("PRISM_PROFILE").is_ok() {
+        eprintln!("[iframe] 渲染 {}x{} src={:?}", w, h, src.unwrap_or("srcdoc"));
+    }
+    let mut doc = html::parse(&source);
+    let (sheets, _) = main_stylesheets(&doc, base_url.as_ref(), base_dir.as_deref());
+    css::materialize_pseudo(&mut doc, &sheets, w);
+    let dpr = if o.scale > 0.1 { o.scale } else { 1.0 };
+    let images = if o.images {
+        load_images(&doc, base_url.as_ref(), base_dir.as_deref(), w, h, dpr)
+    } else {
+        HashMap::new()
+    };
+    let mut inner = o.clone();
+    inner.width = w;
+    inner.height = h;
+    inner.scroll = 0.0;
+    inner.scripts = false;
+    inner.gui = false;
+    inner.click = None;
+    inner.base_url = base_url;
+    inner.base_dir = base_dir;
+    inner.images = true; // 图片表已经按 o.images 加载好；空表时也只是占位
+    match render_page_loaded(&doc, &sheets, &inner, &images) {
+        Ok((r, _)) => Some(Rc::new(r.bmp)),
+        Err(e) => {
+            eprintln!("[iframe] 渲染失败: {e}");
+            None
+        }
+    }
+}
+
+/// 加载页面里的所有 <iframe>（最多 8 个，避免恶意页面无限嵌套拖死加载）
+fn load_iframes(
+    doc: &Doc,
+    base: Option<&Url>,
+    dir: Option<&Path>,
+    o: &Opts,
+) -> HashMap<NodeId, Rc<Bitmap>> {
+    let mut out = HashMap::new();
+    for id in elements_with_tag(doc, "iframe").into_iter().take(8) {
+        let aw = doc.attr(id, "width").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(300.0).clamp(1.0, 2000.0);
+        let ah = doc.attr(id, "height").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(150.0).clamp(1.0, 2000.0);
+        if let Some(bmp) = load_iframe_bitmap(
+            doc.attr(id, "src"),
+            doc.attr(id, "srcdoc"),
+            base,
+            dir,
+            aw,
+            ah,
+            o,
+        ) {
+            out.insert(id, bmp);
+        }
+    }
+    out
+}
+
 /// 从网址或本地文件加载一个页面：抓取 → 解析 → 样式表 → 跑脚本 → 收集监听
 pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
+    js::reset_dom_objects();
     let profile = std::env::var("PRISM_PROFILE").is_ok();
     let t0 = Instant::now();
     let (source, base_url, base_dir) = load_source(target)?;
+    js::set_page_url(&base_url.as_ref().map(|u| format!("{}://{}:{}{}{}", u.scheme, u.host, u.port, u.path, u.query)).unwrap_or_else(|| target.to_string()));
     if profile { eprintln!("[prof] 抓取 HTML {:?}", t0.elapsed()); }
     let mut doc = html::parse(&source);
     if profile { eprintln!("[prof] 解析 HTML {:?}", t0.elapsed()); }
     let (mut sheets, external_css) = main_stylesheets(&doc, base_url.as_ref(), base_dir.as_deref());
+    let initial_style_ids = elements_with_tag(&doc, "style");
+    let base_sheets = sheets.clone();
     if profile { eprintln!("[prof] 样式表 {:?}", t0.elapsed()); }
     css::materialize_pseudo(&mut doc, &sheets, o.width);
     if profile { eprintln!("[prof] 伪元素 {:?}", t0.elapsed()); }
     let mut listeners: Vec<js::Listener> = Vec::new();
     let mut logs = 0usize;
     let mut errors = 0usize;
+    let mut js_state: Option<js::JsState> = None;
     if o.scripts {
         let scripts = collect_scripts(&doc, base_url.as_ref(), base_dir.as_deref());
-        if !scripts.is_empty() {
-            let mut host = DocHost { doc: &mut doc, logs: Vec::new(), errors: Vec::new() };
-            {
-                let mut it = js::Interp::new(&mut host);
-                for src in &scripts {
-                    it.run_script(src);
-                }
-                listeners = it.listeners.clone();
-                errors = it.errors.len();
-                for e in &it.errors {
-                    eprintln!("[js] 错误: {e}");
-                }
+        let mut host = DocHost { doc: &mut doc, logs: Vec::new(), errors: Vec::new() };
+        {
+            let mut it = js::Interp::new(&mut host);
+            it.base_url = base_url.as_ref().map(|u| format!("{}://{}:{}{}{}", u.scheme, u.host, u.port, u.path, u.query));
+            for (src, url) in &scripts {
+                it.set_current_script(url.clone());
+                it.run_script(src);
             }
+            // 解析/脚本执行完毕 → 派发 DOMContentLoaded / load，再跑 0ms 定时器
+            it.fire_load_events();
+            it.flush_mutations();
+            it.flush_immediate_timers(64);
+            listeners = it.listeners.clone();
+            errors = it.errors.len();
+            for e in &it.errors {
+                eprintln!("[js] 错误: {e}");
+            }
+            let state = it.take_state();
             logs = host.logs.len();
-            eprintln!(
-                "[js] {} 段脚本 / {} 个事件监听 / {} 条日志{}",
-                scripts.len(),
-                listeners.len(),
-                logs,
-                if errors == 0 { String::new() } else { format!(" / {errors} 个错误") }
-            );
-            for l in host.logs.iter().take(20) {
-                eprintln!("[js] 日志: {l}");
+            if !scripts.is_empty() {
+                eprintln!(
+                    "[js] {} 段脚本 / {} 个事件监听 / {} 条日志{}",
+                    scripts.len(),
+                    listeners.len(),
+                    logs,
+                    if errors == 0 { String::new() } else { format!(" / {errors} 个错误") }
+                );
+                for l in host.logs.iter().take(20) {
+                    eprintln!("[js] 日志: {l}");
+                }
             }
+            js_state = Some(state);
         }
     }
     if profile { eprintln!("[prof] 脚本 {:?}", t0.elapsed()); }
@@ -1263,6 +1634,11 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
         HashMap::new()
     };
     if profile { eprintln!("[prof] 图片 {:?}", t0.elapsed()); }
+    let mut images = images;
+    for (id, bmp) in load_iframes(&doc, base_url.as_ref(), base_dir.as_deref(), o) {
+        images.insert(id, bmp);
+    }
+    if profile { eprintln!("[prof] iframe {:?}", t0.elapsed()); }
     let has_anim = crate::webp::has_anim();
     Ok(Page {
         doc,
@@ -1278,6 +1654,10 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
         errors,
         images,
         has_anim,
+        js: js_state,
+        base_sheets,
+        initial_style_ids,
+        style_sig: Vec::new(),
     })
 }
 
@@ -1295,14 +1675,26 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
         source: page_source,
         images,
         has_anim,
+        js: js_state,
         ..
     } = load_page(target, o)?;
     let o = Opts { base_url: base_url.clone(), base_dir: base_dir.clone(), ..(*o).clone() };
+    let base_sheets = sheets.clone();
+    let initial_style_ids = elements_with_tag(&doc, "style");
 
     if o.dump_dom {
         let mut s = String::new();
         doc.serialize(doc.root(), 0, &mut s);
         println!("{s}");
+    }
+    if std::env::var("PRISM_DEBUG_NODES").is_ok() {
+        eprintln!("[nodes] total={}", doc.nodes.len());
+        for i in 960usize..doc.nodes.len() {
+            let tag = doc.tag(i).unwrap_or("<text>");
+            let par = doc.nodes[i].parent;
+            let t: String = doc.text(i).unwrap_or("").chars().take(30).collect();
+            eprintln!("[node] {i} <{tag}> parent={par:?} text={t:?}");
+        }
     }
     if o.text {
         let body = doc.find_tag("body").unwrap_or_else(|| doc.root());
@@ -1325,6 +1717,10 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
             errors: 0,
             images,
             has_anim,
+            js: js_state,
+            base_sheets: base_sheets.clone(),
+            initial_style_ids: initial_style_ids.clone(),
+            style_sig: Vec::new(),
         };
         return session::selftest(page, target.to_string(), &o);
     }
@@ -1345,6 +1741,10 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
             errors: 0,
             images,
             has_anim,
+            js: js_state,
+            base_sheets: base_sheets.clone(),
+            initial_style_ids: initial_style_ids.clone(),
+            style_sig: Vec::new(),
         };
         #[cfg(target_os = "linux")]
         {
@@ -1354,7 +1754,11 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
         {
             return window_mac::run_window(page, target.to_string(), &o);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            return window_win::run_window(page, target.to_string(), &o);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = page;
             return Err("这个平台的窗口后端还没写".into());
@@ -1364,6 +1768,18 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
     let mut js_notes: Vec<String> = Vec::new();
     let mut js_errors: Vec<String> = Vec::new();
     let (mut rendered, images) = render_page_loaded(&doc, &sheets, &o, &images)?;
+    if let Ok(sel) = std::env::var("PRISM_RECT") {
+        fn find(b: &layout::LayoutBox, id: usize) -> Option<(f32, f32, f32, f32)> {
+            if b.node == Some(id) { let r = b.border_box(); return Some((r.x, r.y, r.w, r.h)); }
+            for f in &b.children {
+                let r = match f { layout::Flow::Box(c) => find(c, id), _ => None };
+                if r.is_some() { return r; }
+            }
+            None
+        }
+        let id = doc.find_tag("html").map(|_| (0..doc.nodes.len()).find(|&i| doc.attr(i, "id") == Some(sel.as_str()))).flatten();
+        if let Some(id) = id { eprintln!("[rect] #{} id={} -> {:?}", sel, id, find(&rendered.root, id)); }
+    }
     let mut clicked = None;
 
     // 交互：在指定点按下鼠标左键 → 逐层冒泡派发 click → 重新渲染
@@ -1383,6 +1799,7 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
                 let mut it = js::Interp::new(&mut host);
                 it.listeners = listeners.clone();
                 it.dispatch(target, "click", &path);
+                for e in &it.errors { eprintln!("[click-err] {e}"); }
                 js_errors.extend(it.errors.clone());
                 js_notes.extend(host.logs.clone());
             }
@@ -1410,6 +1827,18 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
         let mut s = String::new();
         layout::dump(root, &doc, 0, &mut s);
         println!("{s}");
+    }
+    if std::env::var("PRISM_DEBUG_SEL").is_ok() {
+        for i in 0..doc.nodes.len() {
+            let tag = doc.tag(i).unwrap_or("");
+            if tag == "button" || tag == "div" {
+                if let Some(id) = doc.attr(i, "id") {
+                    if id.starts_with("prism-tab-") || id.starts_with("prism-panel-") {
+                        eprintln!("[dbg] {} {} aria-selected={:?} class={:?} hidden={:?}", id, tag, doc.attr(i,"aria-selected"), doc.attr(i,"class").map(|s| &s[..s.len().min(40)]), doc.attr(i,"hidden"));
+                    }
+                }
+            }
+        }
     }
 
     if o.stats {
@@ -1553,9 +1982,44 @@ fn select_nodes(doc: &Doc, selector: &str, scope: Option<NodeId>) -> Vec<NodeId>
     cur
 }
 
+fn clone_dom_rec(doc: &mut Doc, node: NodeId, deep: bool) -> NodeId {
+    use dom::NodeKind;
+    let kind = doc.nodes[node].kind.clone();
+    let new_id = match kind {
+        NodeKind::Element(el) => doc.create(NodeKind::Element(dom::Element { name: el.name, attrs: el.attrs })),
+        NodeKind::Text(t) => doc.create(NodeKind::Text(t)),
+        NodeKind::Comment(t) => doc.create(NodeKind::Comment(t)),
+        NodeKind::Document => doc.create(NodeKind::Document),
+    };
+    if deep {
+        for c in doc.children(node).to_vec() {
+            let nc = clone_dom_rec(doc, c, true);
+            doc.append(new_id, nc);
+        }
+    }
+    new_id
+}
+
 impl<'a> js::JsHost for DocHost<'a> {
     fn select(&mut self, selector: &str) -> Vec<usize> {
         select_nodes(self.doc, selector, None)
+    }
+    fn select_in(&mut self, root: usize, selector: &str) -> Vec<usize> {
+        select_nodes(self.doc, selector, Some(root))
+    }
+    fn clone_dom(&mut self, node: usize, deep: bool) -> usize {
+        if node == usize::MAX || node >= self.doc.nodes.len() { return usize::MAX; }
+        clone_dom_rec(self.doc, node, deep)
+    }
+    fn all_nodes(&self) -> Vec<usize> {
+        descendants(self.doc, self.doc.root())
+    }
+    fn inner_html(&self, node: usize) -> String {
+        let mut out = String::new();
+        for c in self.doc.children(node).to_vec() {
+            self.doc.serialize(c, 0, &mut out);
+        }
+        out
     }
     fn get_attr(&self, node: usize, name: &str) -> Option<String> {
         self.doc.attr(node, name).map(|s| s.to_string())
@@ -1567,6 +2031,11 @@ impl<'a> js::JsHost for DocHost<'a> {
         self.doc.text_content(node)
     }
     fn set_text(&mut self, node: usize, text: &str) {
+        let nt = self.doc.node_type(node);
+        if nt == 3 || nt == 8 {
+            self.doc.set_node_value(node, text);
+            return;
+        }
         for c in self.doc.children(node).to_vec() {
             self.doc.detach(c);
         }
@@ -1626,6 +2095,100 @@ impl<'a> js::JsHost for DocHost<'a> {
     fn fail(&mut self, msg: &str) {
         self.errors.push(msg.to_string());
     }
+    fn create_element(&mut self, tag: &str) -> usize {
+        self.doc.create(dom::NodeKind::Element(dom::Element {
+            name: tag.to_ascii_lowercase(),
+            attrs: Vec::new(),
+        }))
+    }
+    fn create_text(&mut self, text: &str) -> usize {
+        self.doc.create(dom::NodeKind::Text(text.to_string()))
+    }
+    fn create_comment(&mut self, text: &str) -> usize {
+        self.doc.create(dom::NodeKind::Comment(text.to_string()))
+    }
+    fn create_fragment(&mut self) -> usize {
+        self.doc.create(dom::NodeKind::Element(dom::Element {
+            name: "#fragment".into(),
+            attrs: Vec::new(),
+        }))
+    }
+    fn parent_node(&self, node: usize) -> Option<usize> {
+        self.doc.parent(node)
+    }
+    fn child_nodes(&self, node: usize) -> Vec<usize> {
+        self.doc.children(node).to_vec()
+    }
+    fn append_child(&mut self, parent: usize, child: usize) -> usize {
+        if parent == usize::MAX || child == usize::MAX { return child; }
+        if self.doc.tag(child) == Some("#fragment") {
+            for c in self.doc.children(child).to_vec() {
+                self.doc.detach(c);
+                self.doc.append(parent, c);
+            }
+            return child;
+        }
+        self.doc.detach(child);
+        self.doc.append(parent, child);
+        child
+    }
+    fn insert_before(&mut self, parent: usize, child: usize, reference: Option<usize>) -> usize {
+        if parent == usize::MAX || child == usize::MAX { return child; }
+        if self.doc.tag(child) == Some("#fragment") {
+            for c in self.doc.children(child).to_vec() {
+                self.doc.detach(c);
+                self.doc.insert_before(parent, c, reference);
+            }
+            return child;
+        }
+        self.doc.insert_before(parent, child, reference);
+        child
+    }
+    fn remove_child(&mut self, parent: usize, child: usize) -> usize {
+        if parent == usize::MAX || child == usize::MAX { return child; }
+        if self.doc.parent(child) == Some(parent) {
+            self.doc.detach(child);
+        }
+        child
+    }
+    fn remove_node(&mut self, node: usize) {
+        if node != usize::MAX {
+            self.doc.detach(node);
+        }
+    }
+    fn next_sibling(&self, node: usize) -> Option<usize> {
+        self.doc.next_sibling(node)
+    }
+    fn prev_sibling(&self, node: usize) -> Option<usize> {
+        self.doc.prev_sibling(node)
+    }
+    fn node_type(&self, node: usize) -> u8 {
+        self.doc.node_type(node)
+    }
+    fn node_name(&self, node: usize) -> String {
+        self.doc.node_name(node)
+    }
+    fn node_value(&self, node: usize) -> String {
+        self.doc.node_value(node)
+    }
+    fn set_node_value(&mut self, node: usize, text: &str) {
+        self.doc.set_node_value(node, text);
+    }
+    fn remove_attr(&mut self, node: usize, name: &str) {
+        self.doc.remove_attr(node, name);
+    }
+    fn body_node(&self) -> usize {
+        self.doc.find_tag("body").unwrap_or(0)
+    }
+    fn head_node(&self) -> usize {
+        self.doc.find_tag("head").unwrap_or(0)
+    }
+    fn html_node(&self) -> usize {
+        self.doc.find_tag("html").unwrap_or(0)
+    }
+    fn document_node(&self) -> usize {
+        self.doc.root()
+    }
 }
 
 /// 把 src 文档中某个节点的子结构深拷贝到 dst 的 parent 下
@@ -1647,12 +2210,17 @@ fn copy_children(src: &Doc, from: NodeId, dst: &mut Doc, to: NodeId) {
 }
 
 /// 收集页面里的脚本：内联文本 + 外部 src
-fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<String> {
+fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<(String, Option<String>)> {
     // 先把外链脚本地址收集出来并发抓取，再按文档顺序与内联脚本拼回去
-    let mut items: Vec<Result<String, (String, Asset)>> = Vec::new();
+    // 每项带原始 src 属性（内联脚本为 None），供 document.currentScript 使用
+    let mut items: Vec<Result<(String, Option<String>, bool), (String, Asset)>> = Vec::new();
     let mut assets: Vec<Asset> = Vec::new();
     let mut asset_slots: Vec<usize> = Vec::new();
     for id in elements_with_tag(doc, "script") {
+        // <script nomodule> 是给不支持 ES module 的老浏览器兜底的，现代浏览器直接跳过
+        if doc.attr(id, "nomodule").is_some() {
+            continue;
+        }
         if let Some(t) = doc.attr(id, "type") {
             let t = t.trim().to_ascii_lowercase();
             if !t.is_empty() && !t.contains("javascript") && !t.contains("ecmascript") {
@@ -1670,25 +2238,32 @@ fn collect_scripts(doc: &Doc, base: Option<&Url>, dir: Option<&Path>) -> Vec<Str
         }
         let text = doc.own_text(id);
         if !text.trim().is_empty() {
-            items.push(Ok(text));
+            // Turbopack 的引导清单（{otherChunks, runtimeModuleIds}）由内联脚本直接 push，
+            // 它要等所有 async chunk 都注册完、Next 的 RSC 数据（self.__next_f）都推完才能跑；
+            // 浏览器里 async 脚本乱序执行、await 会挂起，这里等价地把清单脚本排到最后。
+            let deferred = text.contains("otherChunks") && text.contains("runtimeModuleIds");
+            items.push(Ok((text, None, deferred)));
         }
     }
     let fetched = fetch_all(&assets, 6);
     let mut out = Vec::new();
+    let mut deferred = Vec::new();
     let mut slot_iter = asset_slots.into_iter();
     for item in items {
         match item {
-            Ok(text) => out.push(text),
+            Ok((text, _, true)) => deferred.push((text, None)),
+            Ok((text, _, false)) => out.push((text, None)),
             Err((src, _)) => {
                 let slot = slot_iter.next().unwrap_or(usize::MAX);
                 match fetched.get(slot) {
-                    Some(Ok(b)) => out.push(String::from_utf8_lossy(b).to_string()),
+                    Some(Ok(b)) => out.push((String::from_utf8_lossy(b).to_string(), Some(src.clone()))),
                     Some(Err(e)) => eprintln!("[js] {src}: {e}"),
                     None => eprintln!("[js] {src}: 未抓取"),
                 }
             }
         }
     }
+    out.extend(deferred);
     out
 }
 
@@ -1847,6 +2422,7 @@ mod render_race_tests {
         let mut doc = html::parse(&html);
         let (sheets, external_css) = main_stylesheets(&doc, None, None);
         css::materialize_pseudo(&mut doc, &sheets, 1200.0);
+        let base_sheets = sheets.clone();
         Page {
             doc,
             sheets,
@@ -1861,6 +2437,10 @@ mod render_race_tests {
             errors: 0,
             images: HashMap::new(),
             has_anim: false,
+            js: None,
+            base_sheets,
+            initial_style_ids: Vec::new(),
+            style_sig: Vec::new(),
         }
     }
 
@@ -1971,5 +2551,273 @@ mod render_race_tests {
             assert_eq!(r.bmp.data.len(), base.bmp.data.len());
             assert_eq!(r.bmp.data, base.bmp.data, "第 {i} 轮多线程 hover 绘制与单线程不一致");
         }
+    }
+}
+
+#[cfg(test)]
+mod p1_tests {
+    use super::*;
+
+    fn tmp_page(name: &str, html: &str) -> (std::path::PathBuf, Opts) {
+        let dir = std::env::temp_dir().join(format!("prism_p1_{}_{}", std::process::id(), name));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(format!("{name}.html"));
+        std::fs::write(&p, html).unwrap();
+        let o = Opts {
+            width: 800.0, height: 600.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts: true, gui: false, scale: 1.0,
+        };
+        (p, o)
+    }
+
+    #[test]
+    fn spa_history_lifecycle_and_mutation_observer() {
+        let (path, o) = tmp_page("spa", r#"<!doctype html><html><body>
+<div id="app"></div>
+<script>
+  document.addEventListener('DOMContentLoaded', () => console.log('dcl:' + document.readyState));
+  window.addEventListener('load', () => console.log('load:' + document.readyState));
+  window.addEventListener('popstate', e => console.log('pop:' + location.pathname + ':' + (e.state && e.state.p)));
+  history.pushState({p: 1}, '', 'next/page');
+  console.log('push:' + location.pathname + ':' + history.length + ':' + (history.state && history.state.p));
+  const app = document.querySelector('#app');
+  const mo = new MutationObserver((recs) => {
+    console.log('mut:' + recs.length + ':' + recs[0].type + ':' + recs[0].addedNodes.length);
+  });
+  mo.observe(app, {childList: true, subtree: true});
+  const el = document.createElement('p');
+  el.textContent = 'added-text';
+  app.appendChild(el);
+  console.log('html:' + app.innerHTML);
+</script></body></html>"#);
+        let mut page = load_page(path.to_str().unwrap(), &o).expect("load spa page");
+        let state = page.js.take().expect("js state");
+        let logs = state.logs.clone();
+        let mut page2 = page;
+        page2.js = Some(state);
+        // 新地址已写入地址栏同步通道
+        assert!(logs.iter().any(|l| l.starts_with("push:") && l.ends_with("/next/page:2:1")), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "dcl:interactive"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "load:complete"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "mut:1:childList:1"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l.contains("added-text") && l.starts_with("html:")), "logs={logs:?}");
+        assert!(!logs.iter().any(|l| l.starts_with("ERR")), "logs={logs:?}");
+        // history.back 触发 popstate 并把 location 改回原页面
+        let state = page2.js.take().unwrap();
+        let mut host = DocHost { doc: &mut page2.doc, logs: Vec::new(), errors: Vec::new() };
+        let logs2 = {
+            let mut it = js::Interp::with_state(&mut host, state);
+            it.run_script("history.back(); console.log('back:' + location.pathname + ':' + (history.state && history.state.p));");
+            it.logs.clone()
+        };
+        assert!(logs2.iter().any(|l| l.starts_with("pop:") && l.ends_with("spa.html:null")), "logs2={logs2:?}");
+        assert!(logs2.iter().any(|l| l.starts_with("back:") && l.ends_with("spa.html:null")), "logs2={logs2:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn spa_take_url_and_custom_event_and_onclick() {
+        let (path, o) = tmp_page("spaurl", r#"<!doctype html><html><body>
+<button id="b">go</button>
+<script>
+  history.pushState({k: 9}, '', 'detail/42');
+  const btn = document.getElementById('b');
+  btn.onclick = (ev) => console.log('onclick:' + (ev && ev.type));
+  window.addEventListener('ping', (ev) => console.log('ping:' + ev.detail));
+  window.dispatchEvent(new CustomEvent('ping', {detail: 7}));
+</script></body></html>"#);
+        let mut page = load_page(path.to_str().unwrap(), &o).expect("load");
+        assert!(page.take_spa_url().unwrap().ends_with("detail/42"));
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        assert!(logs.iter().any(|l| l == "ping:7"), "logs={logs:?}");
+        let bid = page.doc.find_tag("button").unwrap();
+        let prevented = page.js_dispatch(bid, "click", &[bid], Vec::new());
+        assert!(!prevented);
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        assert!(logs.iter().any(|l| l == "onclick:click"), "logs={logs:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn file_input_files_getter_and_upload_metadata() {
+        let up = std::env::temp_dir().join(format!("prism_p1_upload_{}.txt", std::process::id()));
+        std::fs::write(&up, b"123456789").unwrap();
+        let html = format!(r#"<!doctype html><html><body><input id="f" type="file" name="doc">
+<script>
+  const el = document.getElementById('f');
+  el.setAttribute('data-prism-file', '{}');
+  console.log('files:' + el.files.length + ':' + el.files[0].name + ':' + el.files[0].size);
+</script></body></html>"#, up.to_string_lossy());
+        let (path, o) = tmp_page("upload", &html);
+        let page = load_page(path.to_str().unwrap(), &o).expect("load");
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        let name = up.file_name().unwrap().to_string_lossy().to_string();
+        assert!(logs.iter().any(|l| *l == format!("files:1:{name}:9")), "logs={logs:?}");
+        let _ = std::fs::remove_file(&up);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn web_components_shadow_dom_and_template() {
+        let (path, o) = tmp_page("wc", r#"<!doctype html><html><body>
+<div id="host"></div><x-card id="pre"></x-card>
+<template id="tpl"><b>tpltext</b></template>
+<script>
+  class XCard extends HTMLElement {
+    constructor() { super(); this.attachShadow({mode: 'open'}); }
+    connectedCallback() {
+      this.shadowRoot.innerHTML = '<i>shadow-ok</i>';
+      this.setAttribute('data-ready', '1');
+    }
+    hello() { return 'hi:' + this.getAttribute('data-ready'); }
+  }
+  customElements.define('x-card', XCard);
+  const card = document.createElement('x-card');
+  document.querySelector('#host').appendChild(card);
+  console.log('ce:' + card.hello());
+  console.log('root:' + (card.shadowRoot !== null) + ':' + card.shadowRoot.textContent);
+  const tpl = document.querySelector('#tpl');
+  const frag = tpl.content.cloneNode(true);
+  document.querySelector('#host').appendChild(frag);
+  console.log('txt:' + document.querySelector('#host').textContent);
+  console.log('tplhtml:' + (tpl.content.innerHTML.indexOf('<b>') >= 0));
+</script></body></html>"#);
+        let page = load_page(path.to_str().unwrap(), &o).expect("load wc page");
+        let state = page.js.as_ref().expect("js state");
+        let logs = state.logs.clone();
+        let errs = state.errors.clone();
+        assert!(errs.is_empty(), "errors={errs:?} logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "ce:hi:1"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "root:true:shadow-ok"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l.contains("tpltext")), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "tplhtml:true"), "logs={logs:?}");
+        let host_id = page.doc.find_tag("div").unwrap();
+        let txt = page.doc.text_content(host_id);
+        assert!(txt.contains("tpltext"), "dom text={txt:?}");
+        // data-ready 属性确实落在自定义元素上（含 define 前已存在的元素升级）
+        let card_id = page.doc.find_tag("x-card").unwrap();
+        assert_eq!(page.doc.attr(card_id, "data-ready"), Some("1"));
+        let pre = page.doc.nodes.iter().enumerate().find_map(|(i, _)| if page.doc.attr(i, "id") == Some("pre") { Some(i) } else { None }).unwrap();
+        assert_eq!(page.doc.attr(pre, "data-ready"), Some("1"), "已存在的 x-card 应在 define 时升级并触发 connectedCallback");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn shadow_root_query_is_scoped() {
+        let (path, o) = tmp_page("shadowscope", r#"<!doctype html><html><body>
+<div id="outer"><span class="q">outer</span></div>
+<script>
+  const host = document.querySelector('#outer');
+  const sr = host.attachShadow({mode: 'open'});
+  sr.innerHTML = '<span class="q">inner</span>';
+  const hit = sr.querySelector('.q');
+  console.log('scoped:' + hit.textContent);
+  console.log('outerfirst:' + document.querySelector('#outer').querySelector('.q').textContent);
+</script></body></html>"#);
+        let page = load_page(path.to_str().unwrap(), &o).expect("load shadow page");
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        assert!(logs.iter().any(|l| l == "scoped:inner"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "outerfirst:outer"), "logs={logs:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dynamic_style_refresh_and_shadow_style_scoping() {
+        let (path, o) = tmp_page("dynstyle", r#"<!doctype html><html><head></head><body>
+<div id="outer" class="t">o</div>
+<div id="host"></div>
+<script>
+  const st = document.createElement('style');
+  st.textContent = '.t{color:red}';
+  document.head.appendChild(st);
+  const host = document.querySelector('#host');
+  host.setAttribute('class', 'active');
+  const sr = host.attachShadow({mode: 'open'});
+  const s2 = document.createElement('style');
+  s2.textContent = ':host(.active){border:1px solid red} .q{color:blue}';
+  sr.appendChild(s2);
+  const inner = document.createElement('span');
+  inner.className = 'q';
+  inner.textContent = 'inside';
+  sr.appendChild(inner);
+</script></body></html>"#);
+        let mut page = load_page(path.to_str().unwrap(), &o).expect("load dynstyle page");
+        assert!(page.refresh_styles(), "动态 style 应触发刷新");
+        assert!(!page.refresh_styles(), "无变化时不应重复刷新");
+        let id_of = |doc: &Doc, id: &str| -> NodeId {
+            doc.nodes.iter().enumerate().find_map(|(i, _)| if doc.attr(i, "id") == Some(id) { Some(i) } else { None }).unwrap()
+        };
+        let outer = id_of(&page.doc, "outer");
+        let host = id_of(&page.doc, "host");
+        let inner = page.doc.nodes.iter().enumerate().find_map(|(i, _)| if page.doc.tag(i) == Some("span") && page.doc.attr(i, "class") == Some("q") { Some(i) } else { None }).unwrap();
+        let mut light_rule = false;
+        let mut scoped_rule = false;
+        let mut host_rule = false;
+        for sheet in &page.sheets {
+            for rule in &sheet.rules {
+                for sel in &rule.selectors {
+                    let has_scope_ancestor = sel.parts.iter().any(|part| part.attrs.iter().any(|(n, v)| n == "data-prism-shadow" && v.is_some()));
+                    let has_host_attr = sel.parts.first().map(|part| part.attrs.iter().any(|(n, _)| n == "data-prism-shadow-host")).unwrap_or(false);
+                    if has_host_attr {
+                        if sel.matches(&page.doc, host) && !sel.matches(&page.doc, inner) { host_rule = true; }
+                    } else if has_scope_ancestor {
+                        if sel.matches(&page.doc, inner) && !sel.matches(&page.doc, outer) { scoped_rule = true; }
+                    } else if sel.matches(&page.doc, outer) {
+                        light_rule = true;
+                    }
+                }
+            }
+        }
+        assert!(light_rule, "动态 <style> 的 .t 规则应匹配外部元素");
+        assert!(host_rule, ":host(.active) 应只匹配宿主");
+        assert!(scoped_rule, "shadow 内 .q 规则应只作用于 shadow 内部元素");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn multipart_post_uploads_file_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        for line in head.lines() {
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len { break; }
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            buf
+        });
+        let url = crate::url::Url::parse(&format!("http://{addr}/upload")).unwrap();
+        let ct = "multipart/form-data; boundary=----prismtest";
+        let body = b"------prismtest\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: application/octet-stream\r\n\r\nHELLO-FILE\r\n------prismtest--\r\n";
+        let resp = crate::net::post_multipart(&url, ct, body).expect("POST 应成功");
+        assert_eq!(resp.body, b"ok");
+        let req = handle.join().unwrap();
+        let text = String::from_utf8_lossy(&req);
+        assert!(text.starts_with("POST /upload HTTP/1.1"), "{}", &text[..text.len().min(200)]);
+        assert!(text.to_lowercase().contains("content-type: multipart/form-data; boundary=----prismtest"));
+        assert!(text.contains("HELLO-FILE"));
     }
 }

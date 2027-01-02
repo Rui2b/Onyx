@@ -1381,13 +1381,19 @@ pub fn rasterize(src: &str, want_w: Option<f32>) -> Result<Bitmap, String> {
         fonts: None,
         bbox: (0.0, 0.0, w as f32, h as f32),
     };
-    // 根元素的 fill 默认黑色
+    // 根元素的 fill 默认黑色；stroke / stroke-width / opacity 同样从 <svg> 继承给子元素
     let root_fill = match svg.attr("fill") {
         Some(v) => Paint::parse(v),
         None => Paint::Solid([0, 0, 0]),
     };
+    let root_stroke = match svg.attr("stroke") {
+        Some(v) => Paint::parse(v),
+        None => Paint::None,
+    };
+    let root_sw = svg.num("stroke-width").unwrap_or(1.0);
+    let root_op = svg.num("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
     for c in &svg.children {
-        walk(c, base, root_fill.clone(), Paint::None, 1.0, 1.0, 16.0, &mut ctx);
+        walk(c, base, root_fill.clone(), root_stroke.clone(), root_sw, root_op, 16.0, &mut ctx);
     }
     Ok(canvas.out)
 }

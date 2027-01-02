@@ -213,6 +213,8 @@ pub struct Func {
     pub class: Option<ClassVal>,
     /// async 函数：调用结果自动包成 Promise
     pub is_async: bool,
+    /// 函数对象上的扩展属性（displayName / default / __esModule 等）
+    pub props: std::cell::RefCell<HashMap<String, Value>>,
 }
 
 /// class 的运行时数据：实例共用的原型对象 + 类的静态成员
@@ -325,7 +327,67 @@ enum Tok {
     Punct(String),
     /// 正则字面量：模式 + 标志
     RegexLit(String, String),
+    /// 模板字符串原文（含 ${...}）
+    Template(String),
     Eof,
+}
+
+fn scan_tpl_body(chars: &[char], i: &mut usize, out: &mut String) {
+    let len = chars.len();
+    while *i < len {
+        let c = chars[*i];
+        if c == '\\' {
+            out.push(c);
+            *i += 1;
+            if *i < len {
+                out.push(chars[*i]);
+                *i += 1;
+            }
+            continue;
+        }
+        if c == '`' {
+            *i += 1;
+            return;
+        }
+        if c == '$' && *i + 1 < len && chars[*i + 1] == '{' {
+            out.push_str("${");
+            *i += 2;
+            let mut depth = 1i32;
+            while *i < len && depth > 0 {
+                let d = chars[*i];
+                if d == '\\' {
+                    out.push(d);
+                    *i += 1;
+                    if *i < len { out.push(chars[*i]); *i += 1; }
+                    continue;
+                }
+                if d == '`' {
+                    out.push('`');
+                    *i += 1;
+                    scan_tpl_body(chars, i, out);
+                    out.push('`');
+                    continue;
+                }
+                if d == '"' || d == '\'' {
+                    out.push(d);
+                    *i += 1;
+                    while *i < len && chars[*i] != d {
+                        if chars[*i] == '\\' { out.push(chars[*i]); *i += 1; }
+                        if *i < len { out.push(chars[*i]); *i += 1; }
+                    }
+                    if *i < len { out.push(chars[*i]); *i += 1; }
+                    continue;
+                }
+                if d == '{' { depth += 1; }
+                if d == '}' { depth -= 1; }
+                out.push(d);
+                *i += 1;
+            }
+            continue;
+        }
+        out.push(c);
+        *i += 1;
+    }
 }
 
 fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
@@ -359,6 +421,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 let mut pat = String::new();
                 i += 1;
                 let mut closed = false;
+                let mut in_class = false;
                 while i < chars.len() {
                     let ch = chars[i];
                     if ch == '\\' && i + 1 < chars.len() {
@@ -367,7 +430,12 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                         i += 2;
                         continue;
                     }
-                    if ch == '/' {
+                    if ch == '[' && !in_class {
+                        in_class = true;
+                    } else if ch == ']' && in_class {
+                        in_class = false;
+                    }
+                    if ch == '/' && !in_class {
                         closed = true;
                         i += 1;
                         break;
@@ -407,10 +475,35 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             i = (i + 2).min(chars.len());
             continue;
         }
+        if c == '0' && i + 1 < chars.len() && matches!(chars[i + 1], 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
+            let radix = match chars[i + 1] {
+                'x' | 'X' => 16,
+                'b' | 'B' => 2,
+                _ => 8,
+            };
+            i += 2;
+            let st = i;
+            let mut digits = String::new();
+            while i < chars.len() && (chars[i].is_digit(radix) || chars[i] == '_') {
+                if chars[i] != '_' { digits.push(chars[i]); }
+                i += 1;
+            }
+            let _ = st;
+            let val = i64::from_str_radix(&digits, radix).map_err(|_| format!("非法数字 0x{digits}"))?;
+            out.push(Tok::Num(val as f64));
+            continue;
+        }
         if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
             let st = i;
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+            while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
+            }
+            // 小数点只能出现一次；`1..toString()` 的情形下只吃掉第一个点
+            if i < chars.len() && chars[i] == '.' {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
             }
             if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
                 i += 1;
@@ -423,6 +516,13 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             }
             let s: String = chars[st..i].iter().collect();
             out.push(Tok::Num(s.parse().map_err(|_| format!("非法数字 {s}"))?));
+            continue;
+        }
+        if c == '`' {
+            i += 1;
+            let mut content = String::new();
+            scan_tpl_body(&chars, &mut i, &mut content);
+            out.push(Tok::Template(content));
             continue;
         }
         if c == '"' || c == '\'' {
@@ -462,16 +562,22 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         // 多字符运算符优先
+        let four: String = chars[i..(i + 4).min(chars.len())].iter().collect();
+        if four == ">>>=" {
+            out.push(Tok::Punct(four));
+            i += 4;
+            continue;
+        }
         let three: String = chars[i..(i + 3).min(chars.len())].iter().collect();
-        if three == "===" || three == "!==" {
+        if three == "===" || three == "!==" || three == "..." || three == ">>>" || three == "<<=" || three == ">>=" || three == "??=" {
             out.push(Tok::Punct(three));
             i += 3;
             continue;
         }
         let two: String = chars[i..(i + 2).min(chars.len())].iter().collect();
         if [
-            "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "=>",
-            "?.",
+            "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "+=", "-=", "*=", "/=", "%=", "=>",
+            "?.", "&=", "|=", "^=", "<<", ">>",
         ]
         .contains(&two.as_str())
         {
@@ -488,18 +594,34 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
 
 // ------------------------------------------------------------------ 语法
 
+fn with_prologue(mut prologue: Vec<Stmt>, mut body: Vec<Stmt>) -> Vec<Stmt> {
+    if prologue.is_empty() {
+        return body;
+    }
+    prologue.append(&mut body);
+    prologue
+}
+
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Var(Vec<(String, Option<Expr>)>),
-    FnDecl(String, Vec<String>, Vec<Stmt>),
+    Var(Vec<(String, Option<Expr>)>, bool),
+    /// 解构声明：`let {a, b:c} = init` / `let [x, y] = init`（首项是临时变量名）
+    Pat(String, Vec<(String, Expr)>, Expr),
+    /// 同一作用域里顺序执行的多个声明（混合普通声明与解构声明）
+    Multi(Vec<Stmt>),
+    /// switch (disc) { case x: ... default: ... }
+    Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
+    /// do { ... } while (cond)
+    DoWhile(Box<Stmt>, Expr),
+    FnDecl(String, Vec<String>, Vec<Stmt>, bool),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
-    For(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
+    For(bool, Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
     /// `for (const a of x)` / `for (const k in o)`；`vars` 支持 `[k, v]` 两元解构
     ForIn(Vec<String>, Expr, Box<Stmt>, bool),
     Block(Vec<Stmt>),
     Return(Option<Expr>),
-    Break,
+    Break(Option<String>),
     Continue,
     Expr(Expr),
     Empty,
@@ -509,16 +631,19 @@ pub enum Stmt {
     Try(Box<Stmt>, Option<(String, Vec<Stmt>)>, Option<Box<Stmt>>),
     /// throw expr
     Throw(Expr),
+    /// label: stmt
+    Labeled(String, Box<Stmt>),
 }
 
 #[derive(Debug, Clone)]
 pub struct ClassDecl {
     pub name: String,
-    pub parent: Option<String>,
+    pub parent: Option<Expr>,
     pub ctor_params: Vec<String>,
     pub ctor_body: Vec<Stmt>,
     pub methods: Vec<(String, Vec<String>, Vec<Stmt>)>,
     pub statics: Vec<(String, Vec<String>, Vec<Stmt>)>,
+    pub static_blocks: Vec<Vec<Stmt>>,
 }
 
 #[derive(Debug, Clone)]
@@ -532,15 +657,21 @@ pub enum Expr {
     Ident(String),
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
+    /// 带计算键的对象字面量：{[expr]: value}
+    ObjectDyn(Vec<(Expr, Expr)>),
+    /// 展开参数/数组元素：...expr
+    Spread(Box<Expr>),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Logical(String, Box<Expr>, Box<Expr>),
     Assign(String, Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Member(Box<Expr>, Box<Expr>),
+    OptMember(Box<Expr>, Box<Expr>),
+    OptCall(Box<Expr>, Vec<Expr>),
     Postfix(String, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
-    FnExpr(Option<String>, Vec<String>, Vec<Stmt>),
+    FnExpr(Option<String>, Vec<String>, Vec<Stmt>, bool),
     /// new Callee(args)
     New(Box<Expr>, Vec<Expr>),
     /// await expr
@@ -622,6 +753,75 @@ impl Parser {
         Ok(out)
     }
 
+    fn binding_pat(&mut self, base: Expr, out: &mut Vec<(String, Expr)>) -> Result<(), String> {
+        if self.eat_punct("{") {
+            while !self.at_punct("}") {
+                if self.eat_punct("...") {
+                    let local = self.ident()?;
+                    out.push((local, base.clone()));
+                } else {
+                    let key = match self.peek().clone() {
+                        Tok::Str(s) => { self.pos += 1; s }
+                        Tok::Num(n) => { self.pos += 1; if n.fract() == 0.0 { format!("{}", n as i64) } else { n.to_string() } }
+                        _ => self.ident()?,
+                    };
+                    let mut val = Expr::Member(Box::new(base.clone()), Box::new(Expr::Str(key.clone())));
+                    if self.eat_punct(":") {
+                        self.binding_pat(val.clone(), out)?;
+                    } else {
+                        if self.eat_punct("=") {
+                            let def = self.assign_expr()?;
+                            val = Expr::Ternary(
+                                Box::new(Expr::Binary("===".into(), Box::new(val.clone()), Box::new(Expr::Ident("undefined".into())))),
+                                Box::new(def), Box::new(val),
+                            );
+                        }
+                        out.push((key, val));
+                    }
+                }
+                if !self.eat_punct(",") { break; }
+            }
+            self.expect_punct("}")?;
+        } else if self.eat_punct("[") {
+            let mut ei = 0usize;
+            while !self.at_punct("]") {
+                if self.eat_punct(",") { ei += 1; continue; }
+                let mut val = Expr::Member(Box::new(base.clone()), Box::new(Expr::Num(ei as f64)));
+                if self.eat_punct("...") {
+                    let local = self.ident()?;
+                    out.push((local, base.clone()));
+                } else if self.at_punct("{") || self.at_punct("[") {
+                    self.binding_pat(val.clone(), out)?;
+                } else {
+                    let local = self.ident()?;
+                    if self.eat_punct("=") {
+                        let def = self.assign_expr()?;
+                        val = Expr::Ternary(
+                            Box::new(Expr::Binary("===".into(), Box::new(val.clone()), Box::new(Expr::Ident("undefined".into())))),
+                            Box::new(def), Box::new(val),
+                        );
+                    }
+                    out.push((local, val));
+                }
+                ei += 1;
+                if !self.eat_punct(",") { break; }
+            }
+            self.expect_punct("]")?;
+        } else {
+            let local = self.ident()?;
+            let mut val = base;
+            if self.eat_punct("=") {
+                let def = self.assign_expr()?;
+                val = Expr::Ternary(
+                    Box::new(Expr::Binary("===".into(), Box::new(val.clone()), Box::new(Expr::Ident("undefined".into())))),
+                    Box::new(def), Box::new(val),
+                );
+            }
+            out.push((local, val));
+        }
+        Ok(())
+    }
+
     fn stmt(&mut self) -> Result<Stmt, String> {
         if self.eat_punct(";") {
             return Ok(Stmt::Empty);
@@ -629,33 +829,60 @@ impl Parser {
         if self.at_punct("{") {
             return Ok(Stmt::Block(self.block()?));
         }
+        // 带标签的语句：label: stmt（保留标签，供 break label 使用）
+        if matches!(self.peek(), Tok::Ident(_) | Tok::Kw(_))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":")
+        {
+            let label = match self.peek().clone() { Tok::Ident(n) => n, Tok::Kw(k) => k.to_string(), _ => String::new() };
+            self.pos += 2;
+            let inner = self.stmt()?;
+            return Ok(Stmt::Labeled(label, Box::new(inner)));
+        }
+        let decl_is_var = self.at_kw("var");
         if self.eat_kw("var") || self.eat_kw("let") || self.eat_kw("const") {
-            let mut list = Vec::new();
+            let mut decls: Vec<Stmt> = Vec::new();
             loop {
-                let name = self.ident()?;
-                let init = if self.eat_punct("=") {
-                    Some(self.expr()?)
+                if self.at_punct("{") || self.at_punct("[") {
+                    let tmp = format!("__pat{}", self.pos);
+                    let mut assigns = Vec::new();
+                    self.binding_pat(Expr::Ident(tmp.clone()), &mut assigns)?;
+                    self.expect_punct("=")?;
+                    let init = self.assign_expr()?;
+                    decls.push(Stmt::Pat(tmp, assigns, init));
                 } else {
-                    None
-                };
-                list.push((name, init));
+                    let name = self.ident()?;
+                    let init = if self.eat_punct("=") {
+                        Some(self.assign_expr()?)
+                    } else {
+                        None
+                    };
+                    decls.push(Stmt::Var(vec![(name, init)], decl_is_var));
+                }
                 if !self.eat_punct(",") {
                     break;
                 }
             }
             self.eat_punct(";");
-            return Ok(Stmt::Var(list));
+            if decls.len() == 1 {
+                return Ok(decls.pop().unwrap());
+            }
+            return Ok(Stmt::Multi(decls));
         }
         if self.eat_kw("function") {
             let name = self.ident()?;
-            let params = self.params()?;
-            let body = self.block()?;
-            return Ok(Stmt::FnDecl(name, params, body));
+            let (params, prologue) = self.params_ext()?;
+            let body = with_prologue(prologue, self.block()?);
+            return Ok(Stmt::FnDecl(name, params, body, false));
         }
         if self.eat_kw("class") {
             let name = self.ident()?;
             let parent = if self.eat_kw("extends") {
-                Some(self.ident()?)
+                let mut pe = Expr::Ident(self.ident()?);
+                while self.eat_punct(".") {
+                    let seg = self.ident()?;
+                    pe = Expr::Member(Box::new(pe), Box::new(Expr::Str(seg)));
+                }
+                Some(pe)
             } else {
                 None
             };
@@ -664,17 +891,33 @@ impl Parser {
             let mut ctor_body: Vec<Stmt> = Vec::new();
             let mut methods: Vec<(String, Vec<String>, Vec<Stmt>)> = Vec::new();
             let mut statics: Vec<(String, Vec<String>, Vec<Stmt>)> = Vec::new();
+            let mut static_blocks: Vec<Vec<Stmt>> = Vec::new();
             while !self.at_punct("}") {
                 if matches!(self.peek(), Tok::Eof) {
                     return Err("语法错误：class 体未闭合".into());
                 }
-                let is_static = self.eat_kw("static");
-                // getter / setter 前缀只会出现在方法名前，直接吞掉
-                let _ = self.eat_kw("get");
-                let _ = self.eat_kw("set");
+                // static 只有在后面不是 ( 或 = 时才是修饰符（方法名也可以叫 static）
+                let is_static = self.at_kw("static")
+                    && !matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "(" || p == "=" || p == ";");
+                if is_static {
+                    self.pos += 1;
+                    if self.at_punct("{") {
+                        static_blocks.push(self.block()?);
+                        continue;
+                    }
+                }
+                // get/set 仅在后面跟方法名时作为访问器前缀；get() 本身也是合法方法名
+                let accessor_prefix = (self.at_kw("get") || self.at_kw("set") || self.at_kw("async")) && match self.toks.get(self.pos + 1) {
+                    None => false,
+                    Some(Tok::Punct(p)) => !matches!(p.as_str(), "(" | "=" | ";" | "}"),
+                    Some(_) => true,
+                };
+                if accessor_prefix {
+                    self.pos += 1;
+                }
                 let mname = self.ident()?;
-                let params = self.params()?;
-                let body = self.block()?;
+                let (params, prologue) = self.params_ext()?;
+                let body = with_prologue(prologue, self.block()?);
                 if mname == "constructor" && !is_static {
                     ctor_params = params;
                     ctor_body = body;
@@ -692,7 +935,51 @@ impl Parser {
                 ctor_body,
                 methods,
                 statics,
+                static_blocks,
             }));
+        }
+        if self.eat_kw("do") {
+            let body = self.stmt()?;
+            if !self.eat_kw("while") {
+                return Err(format!("语法错误：do 语句缺少 while，实际 {:?}", self.peek()));
+            }
+            self.expect_punct("(")?;
+            let cond = self.expr()?;
+            self.expect_punct(")")?;
+            self.eat_punct(";");
+            return Ok(Stmt::DoWhile(Box::new(body), cond));
+        }
+        if self.eat_kw("switch") {
+            self.expect_punct("(")?;
+            let disc = self.expr()?;
+            self.expect_punct(")")?;
+            self.expect_punct("{")?;
+            let mut cases: Vec<(Option<Expr>, Vec<Stmt>)> = Vec::new();
+            while !self.at_punct("}") {
+                if matches!(self.peek(), Tok::Eof) {
+                    return Err("语法错误：switch 未闭合".into());
+                }
+                let test = if self.eat_kw("case") {
+                    let e = self.expr()?;
+                    self.expect_punct(":")?;
+                    Some(e)
+                } else if self.eat_kw("default") {
+                    self.expect_punct(":")?;
+                    None
+                } else {
+                    return Err(format!("语法错误：switch 中出现意外记号 {:?}", self.peek()));
+                };
+                let mut body = Vec::new();
+                while !self.at_punct("}") && !self.at_kw("case") && !self.at_kw("default") {
+                    if matches!(self.peek(), Tok::Eof) {
+                        return Err("语法错误：switch 未闭合".into());
+                    }
+                    body.push(self.stmt()?);
+                }
+                cases.push((test, body));
+            }
+            self.expect_punct("}")?;
+            return Ok(Stmt::Switch(disc, cases));
         }
         if self.eat_kw("try") {
             let body = Box::new(Stmt::Block(self.block()?));
@@ -723,9 +1010,9 @@ impl Parser {
             // 因此这里只吞掉标记，函数行为按普通函数执行
             if self.eat_kw("function") {
                 let name = self.ident()?;
-                let params = self.params()?;
-                let body = self.block()?;
-                return Ok(Stmt::FnDecl(name, params, body));
+                let (params, prologue) = self.params_ext()?;
+                let body = with_prologue(prologue, self.block()?);
+                return Ok(Stmt::FnDecl(name, params, body, true));
             }
         }
         if self.eat_kw("if") {
@@ -748,6 +1035,7 @@ impl Parser {
             return Ok(Stmt::While(cond, body));
         }
         if self.eat_kw("for") {
+            let _ = self.eat_kw("await");
             self.expect_punct("(")?;
             // 先试 for ( [let|const|var] ident|[a,b] of|in expr )
             {
@@ -759,21 +1047,35 @@ impl Parser {
                 let mut ok = false;
                 if self.at_punct("[") {
                     self.pos += 1;
-                    if let Tok::Ident(a) = self.peek().clone() {
-                        self.pos += 1;
-                        vars.push(a);
+                    let mut parsed = true;
+                    loop {
+                        if self.at_punct("]") { break; }
                         if self.eat_punct(",") {
-                            if let Tok::Ident(b) = self.peek().clone() {
+                            vars.push(String::new());
+                            continue;
+                        }
+                        match self.peek().clone() {
+                            Tok::Ident(a) => {
                                 self.pos += 1;
-                                vars.push(b);
+                                vars.push(a);
                                 ok = true;
                             }
+                            Tok::Punct(ref p) if p == "..." => {
+                                self.pos += 1;
+                                if let Tok::Ident(a) = self.peek().clone() { self.pos += 1; vars.push(a); ok = true; }
+                            }
+                            _ => { parsed = false; break; }
                         }
-                        if ok {
-                            self.expect_punct("]")?;
+                        if self.eat_punct(",") {
+                            if self.at_punct("]") { break; }
+                            continue;
                         }
+                        break;
                     }
-                    if !ok {
+                    if parsed && self.eat_punct("]") && ok {
+                        // ok
+                    } else {
+                        ok = false;
                         self.pos = save;
                     }
                 } else if let Tok::Ident(a) = self.peek().clone() {
@@ -798,6 +1100,7 @@ impl Parser {
                 }
                 self.pos = save;
             }
+            let is_var_init = self.at_kw("var");
             let init = if self.at_punct(";") {
                 self.pos += 1;
                 None
@@ -817,7 +1120,7 @@ impl Parser {
             };
             self.expect_punct(")")?;
             let body = Box::new(self.stmt()?);
-            return Ok(Stmt::For(init, cond, step, body));
+            return Ok(Stmt::For(is_var_init, init, cond, step, body));
         }
         if self.eat_kw("return") {
             if self.at_punct(";") || self.at_punct("}") {
@@ -829,10 +1132,17 @@ impl Parser {
             return Ok(Stmt::Return(Some(e)));
         }
         if self.eat_kw("break") {
+            let mut label = None;
+            if !self.at_punct(";") && !self.at_punct("}") {
+                label = Some(self.ident()?);
+            }
             self.eat_punct(";");
-            return Ok(Stmt::Break);
+            return Ok(Stmt::Break(label));
         }
         if self.eat_kw("continue") {
+            if !self.at_punct(";") && !self.at_punct("}") {
+                let _ = self.ident()?;
+            }
             self.eat_punct(";");
             return Ok(Stmt::Continue);
         }
@@ -854,8 +1164,118 @@ impl Parser {
         Ok(ps)
     }
 
+    /// 参数列表（支持 `{a, b: c}` 对象解构与 `[a, b]` 数组解构）：
+    /// 解构参数改写成临时参数 + 函数体开头的赋值语句，求值器无需感知模式。
+    fn params_ext(&mut self) -> Result<(Vec<String>, Vec<Stmt>), String> {
+        self.expect_punct("(")?;
+        let mut names: Vec<String> = Vec::new();
+        let mut prologue: Vec<Stmt> = Vec::new();
+        let mut idx = 0usize;
+        while !self.at_punct(")") {
+            let mut tmp = String::new();
+            let mut temps: Vec<(String, Expr)> = Vec::new();
+            match self.peek().clone() {
+                Tok::Punct(p) if p == "{" => {
+                    self.pos += 1;
+                    tmp = format!("__p{idx}");
+                    while !self.at_punct("}") {
+                        if self.eat_punct("...") {
+                            let _ = self.ident()?;
+                        } else {
+                            let key = match self.peek().clone() {
+                                Tok::Str(s) => { self.pos += 1; s }
+                                _ => self.ident()?,
+                            };
+                            let local = if self.eat_punct(":") {
+                                self.ident()?
+                            } else {
+                                key.clone()
+                            };
+                            let mut val = Expr::Member(
+                                Box::new(Expr::Ident(tmp.clone())),
+                                Box::new(Expr::Str(key)),
+                            );
+                            if self.eat_punct("=") {
+                                let def = self.assign_expr()?;
+                                val = Expr::Ternary(
+                                    Box::new(Expr::Binary(
+                                        "===".into(),
+                                        Box::new(val.clone()),
+                                        Box::new(Expr::Ident("undefined".into())),
+                                    )),
+                                    Box::new(def),
+                                    Box::new(val),
+                                );
+                            }
+                            temps.push((local, val));
+                        }
+                        if !self.eat_punct(",") { break; }
+                    }
+                    self.expect_punct("}")?;
+                }
+                Tok::Punct(p) if p == "[" => {
+                    self.pos += 1;
+                    tmp = format!("__p{idx}");
+                    let mut ei = 0usize;
+                    while !self.at_punct("]") {
+                        if self.eat_punct(",") { ei += 1; continue; }
+                        let local = self.ident()?;
+                        temps.push((local, Expr::Member(
+                            Box::new(Expr::Ident(tmp.clone())),
+                            Box::new(Expr::Num(ei as f64)),
+                        )));
+                        ei += 1;
+                        if !self.eat_punct(",") { break; }
+                    }
+                    self.expect_punct("]")?;
+                }
+                Tok::Punct(p) if p == "..." => {
+                    self.pos += 1;
+                    let name = self.ident()?;
+                    names.push(format!("...{}", name));
+                    idx += 1;
+                    if !self.eat_punct(",") { break; }
+                    continue;
+                }
+                _ => {
+                    let name = self.ident()?;
+                    // 默认参数：`x = expr` 只有 undefined 时生效
+                    if self.eat_punct("=") {
+                        let def = self.assign_expr()?;
+                        prologue.push(Stmt::If(
+                            Expr::Binary("===".into(), Box::new(Expr::Ident(name.clone())), Box::new(Expr::Ident("undefined".into()))),
+                            Box::new(Stmt::Expr(Expr::Assign("=".into(), Box::new(Expr::Ident(name.clone())), Box::new(def)))),
+                            None,
+                        ));
+                    }
+                    names.push(name);
+                    idx += 1;
+                    if !self.eat_punct(",") { break; }
+                    continue;
+                }
+            }
+            names.push(tmp.clone());
+            for (local, val) in temps {
+                prologue.push(Stmt::Expr(Expr::Assign(
+                    "=".into(),
+                    Box::new(Expr::Ident(local)),
+                    Box::new(val),
+                )));
+            }
+            idx += 1;
+            if !self.eat_punct(",") { break; }
+        }
+        self.expect_punct(")")?;
+        Ok((names, prologue))
+    }
+
     fn expr(&mut self) -> Result<Expr, String> {
-        self.assign_expr()
+        let mut e = self.assign_expr()?;
+        while self.eat_punct(",") {
+            let r = self.assign_expr()?;
+            e = Expr::Binary(",".into(), Box::new(e), Box::new(r));
+        }
+        Ok(e)
     }
 
     fn arrow_body(&mut self) -> Result<Vec<Stmt>, String> {
@@ -868,37 +1288,33 @@ impl Parser {
     }
 
     /// `x => ...` 与 `(a, b) => ...`；不是箭头就回退
-    fn try_arrow(&mut self) -> Option<Expr> {
+    fn try_arrow(&mut self) -> Result<Option<Expr>, String> {
         let save = self.pos;
         if let Tok::Ident(name) = self.peek().clone() {
             if matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "=>") {
                 self.pos += 2;
-                if let Ok(body) = self.arrow_body() {
-                    return Some(Expr::FnExpr(None, vec![name], body));
-                }
-                self.pos = save;
-                return None;
+                let body = self.arrow_body()?;
+                return Ok(Some(Expr::FnExpr(None, vec![name], body, false)));
             }
         }
         if self.at_punct("(") {
-            if let Ok(ps) = self.params() {
+            if let Ok((ps, prologue)) = self.params_ext() {
                 if self.eat_punct("=>") {
-                    if let Ok(body) = self.arrow_body() {
-                        return Some(Expr::FnExpr(None, ps, body));
-                    }
+                    let body = with_prologue(prologue, self.arrow_body()?);
+                    return Ok(Some(Expr::FnExpr(None, ps, body, false)));
                 }
             }
             self.pos = save;
         }
-        None
+        Ok(None)
     }
 
     fn assign_expr(&mut self) -> Result<Expr, String> {
-        if let Some(e) = self.try_arrow() {
+        if let Some(e) = self.try_arrow()? {
             return Ok(e);
         }
         let left = self.ternary()?;
-        for op in ["=", "+=", "-=", "*=", "/=", "%="] {
+        for op in ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "??="] {
             if self.at_punct(op) {
                 self.pos += 1;
                 let right = self.assign_expr()?;
@@ -923,11 +1339,16 @@ impl Parser {
     fn prec(op: &str) -> Option<u8> {
         Some(match op {
             "||" => 1,
+            "??" => 1,
             "&&" => 2,
-            "==" | "!=" | "===" | "!==" | "instanceof" | "in" => 3,
-            "<" | ">" | "<=" | ">=" => 4,
-            "+" | "-" => 5,
-            "*" | "/" | "%" => 6,
+            "|" => 3,
+            "^" => 4,
+            "&" => 5,
+            "==" | "!=" | "===" | "!==" | "instanceof" | "in" => 6,
+            "<" | ">" | "<=" | ">=" => 7,
+            "<<" | ">>" | ">>>" => 8,
+            "+" | "-" => 9,
+            "*" | "/" | "%" => 10,
             _ => return None,
         })
     }
@@ -947,7 +1368,7 @@ impl Parser {
             }
             self.pos += 1;
             let right = self.binary(p + 1)?;
-            left = if op == "&&" || op == "||" {
+            left = if op == "&&" || op == "||" || op == "??" {
                 Expr::Logical(op, Box::new(left), Box::new(right))
             } else {
                 Expr::Binary(op, Box::new(left), Box::new(right))
@@ -960,7 +1381,11 @@ impl Parser {
         self.expect_punct("(")?;
         let mut args = Vec::new();
         while !self.at_punct(")") {
-            args.push(self.assign_expr()?);
+            if self.eat_punct("...") {
+                args.push(Expr::Spread(Box::new(self.assign_expr()?)));
+            } else {
+                args.push(self.assign_expr()?);
+            }
             if !self.eat_punct(",") {
                 break;
             }
@@ -981,11 +1406,38 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            return Ok(Expr::New(Box::new(callee), args));
+            let mut e = Expr::New(Box::new(callee), args);
+            loop {
+                if self.eat_punct(".") {
+                    let name = self.ident()?;
+                    e = Expr::Member(Box::new(e), Box::new(Expr::Str(name)));
+                } else if self.eat_punct("[") {
+                    let idx = self.expr()?;
+                    self.expect_punct("]")?;
+                    e = Expr::Member(Box::new(e), Box::new(idx));
+                } else if self.at_punct("(") {
+                    let args = self.call_args()?;
+                    e = Expr::Call(Box::new(e), args);
+                } else {
+                    break;
+                }
+            }
+            return Ok(e);
         }
         if self.eat_kw("await") {
             let inner = self.unary()?;
             return Ok(Expr::Await(Box::new(inner)));
+        }
+        if self.eat_punct("++") {
+            let inner = self.unary()?;
+            return Ok(Expr::Assign("+=".into(), Box::new(inner), Box::new(Expr::Num(1.0))));
+        }
+        if self.eat_punct("--") {
+            let inner = self.unary()?;
+            return Ok(Expr::Assign("-=".into(), Box::new(inner), Box::new(Expr::Num(1.0))));
+        }
+        if self.eat_punct("~") {
+            return Ok(Expr::Unary("~".into(), Box::new(self.unary()?)));
         }
         if self.eat_punct("!") {
             return Ok(Expr::Unary("!".into(), Box::new(self.unary()?)));
@@ -998,6 +1450,12 @@ impl Parser {
         }
         if self.eat_kw("typeof") {
             return Ok(Expr::Unary("typeof".into(), Box::new(self.unary()?)));
+        }
+        if self.eat_kw("void") {
+            return Ok(Expr::Unary("void".into(), Box::new(self.unary()?)));
+        }
+        if self.eat_kw("delete") {
+            return Ok(Expr::Unary("delete".into(), Box::new(self.unary()?)));
         }
         self.postfix()
     }
@@ -1022,19 +1480,24 @@ impl Parser {
             if self.eat_punct(".") {
                 let name = self.ident()?;
                 e = Expr::Member(Box::new(e), Box::new(Expr::Str(name)));
+            } else if self.eat_punct("?.") {
+                if self.at_punct("(") {
+                    let args = self.call_args()?;
+                    e = Expr::OptCall(Box::new(e), args);
+                } else if self.eat_punct("[") {
+                    let idx = self.expr()?;
+                    self.expect_punct("]")?;
+                    e = Expr::OptMember(Box::new(e), Box::new(idx));
+                } else {
+                    let name = self.ident()?;
+                    e = Expr::OptMember(Box::new(e), Box::new(Expr::Str(name)));
+                }
             } else if self.eat_punct("[") {
                 let idx = self.expr()?;
                 self.expect_punct("]")?;
                 e = Expr::Member(Box::new(e), Box::new(idx));
-            } else if self.eat_punct("(") {
-                let mut args = Vec::new();
-                while !self.at_punct(")") {
-                    args.push(self.assign_expr()?);
-                    if !self.eat_punct(",") {
-                        break;
-                    }
-                }
-                self.expect_punct(")")?;
+            } else if self.at_punct("(") {
+                let args = self.call_args()?;
                 e = Expr::Call(Box::new(e), args);
             } else if self.at_punct("++") || self.at_punct("--") {
                 let op = if self.at_punct("++") { "++" } else { "--" };
@@ -1047,11 +1510,112 @@ impl Parser {
         Ok(e)
     }
 
+    fn template_expr(&mut self, raw: &str) -> Result<Expr, String> {
+        let chars: Vec<char> = raw.chars().collect();
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut lit = String::new();
+        let unescape = |s: &str| -> String {
+            let mut o = String::new();
+            let mut it = s.chars();
+            while let Some(c) = it.next() {
+                if c == '\\' {
+                    match it.next() {
+                        Some('n') => o.push('\n'),
+                        Some('t') => o.push('\t'),
+                        Some('r') => o.push('\r'),
+                        Some(x) => o.push(x),
+                        None => {}
+                    }
+                } else {
+                    o.push(c);
+                }
+            }
+            o
+        };
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+                if !lit.is_empty() {
+                    parts.push(Expr::Str(unescape(&lit)));
+                    lit.clear();
+                }
+                i += 2;
+                let mut depth = 1i32;
+                let start = i;
+                let mut quote: Option<char> = None;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if let Some(q) = quote {
+                        if c == '\\' { i += 2; continue; }
+                        if c == q { quote = None; }
+                    } else if c == '"' || c == '\'' || c == '`' {
+                        quote = Some(c);
+                    } else if c == '{' {
+                        depth += 1;
+                    } else if c == '}' {
+                        depth -= 1;
+                        if depth == 0 { break; }
+                    }
+                    i += 1;
+                }
+                let inner: String = chars[start..i].iter().collect();
+                if i < chars.len() { i += 1; }
+                let toks = tokenize(&inner)?;
+                let mut p = Parser { toks, pos: 0 };
+                let e = p.expr()?;
+                parts.push(e);
+            } else {
+                lit.push(chars[i]);
+                i += 1;
+            }
+        }
+        if !lit.is_empty() || parts.is_empty() {
+            parts.push(Expr::Str(unescape(&lit)));
+        }
+        let mut iter = parts.into_iter();
+        let mut acc = iter.next().unwrap_or(Expr::Str(String::new()));
+        for e in iter {
+            acc = Expr::Binary("+".into(), Box::new(acc), Box::new(e));
+        }
+        Ok(acc)
+    }
+
     fn primary(&mut self) -> Result<Expr, String> {
         match self.peek().clone() {
             Tok::Num(n) => {
                 self.pos += 1;
                 Ok(Expr::Num(n))
+            }
+            Tok::Template(raw) => {
+                self.pos += 1;
+                self.template_expr(&raw)
+            }
+            Tok::Kw("async") => {
+                self.pos += 1;
+                if self.eat_kw("function") {
+                    let name = match self.peek().clone() {
+                        Tok::Ident(s) => { self.pos += 1; Some(s) }
+                        _ => None,
+                    };
+                    let (ps, prologue) = self.params_ext()?;
+                    let body = with_prologue(prologue, self.block()?);
+                    Ok(Expr::FnExpr(name, ps, body, true))
+                } else if self.at_punct("(") {
+                    let (ps, prologue) = self.params_ext()?;
+                    self.expect_punct("=>")?;
+                    let body = with_prologue(prologue, self.arrow_body()?);
+                    Ok(Expr::FnExpr(None, ps, body, true))
+                } else if let Tok::Ident(name) = self.peek().clone() {
+                    if matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "=>") {
+                        self.pos += 2;
+                        let body = self.arrow_body()?;
+                        Ok(Expr::FnExpr(None, vec![name], body, true))
+                    } else {
+                        Ok(Expr::Ident("async".into()))
+                    }
+                } else {
+                    Ok(Expr::Ident("async".into()))
+                }
             }
             Tok::Str(s) => {
                 self.pos += 1;
@@ -1094,9 +1658,9 @@ impl Parser {
                     }
                     _ => None,
                 };
-                let ps = self.params()?;
-                let body = self.block()?;
-                Ok(Expr::FnExpr(name, ps, body))
+                let (ps, prologue) = self.params_ext()?;
+                let body = with_prologue(prologue, self.block()?);
+                Ok(Expr::FnExpr(name, ps, body, false))
             }
             Tok::Punct(p) if p == "(" => {
                 self.pos += 1;
@@ -1108,7 +1672,11 @@ impl Parser {
                 self.pos += 1;
                 let mut items = Vec::new();
                 while !self.at_punct("]") {
-                    items.push(self.assign_expr()?);
+                    if self.eat_punct("...") {
+                        items.push(Expr::Spread(Box::new(self.assign_expr()?)));
+                    } else {
+                        items.push(self.assign_expr()?);
+                    }
                     if !self.eat_punct(",") {
                         break;
                     }
@@ -1118,28 +1686,79 @@ impl Parser {
             }
             Tok::Punct(p) if p == "{" => {
                 self.pos += 1;
-                let mut props = Vec::new();
+                let mut entries: Vec<(Option<String>, Option<Expr>, Expr)> = Vec::new();
+                let mut computed = false;
                 while !self.at_punct("}") {
-                    let key = match self.peek().clone() {
-                        Tok::Str(s) => {
+                    if self.eat_punct("...") {
+                        let v = self.assign_expr()?;
+                        entries.push((Some(format!("__spread__{}", entries.len())), None, v));
+                        if !self.eat_punct(",") { break; }
+                        continue;
+                    }
+                    if self.eat_punct("[") {
+                        computed = true;
+                        let key = self.expr()?;
+                        self.expect_punct("]")?;
+                        let v = if self.eat_punct(":") {
+                            self.assign_expr()?
+                        } else {
+                            return Err(format!("语法错误：计算键后缺少冒号，实际 {:?}", self.peek()));
+                        };
+                        entries.push((None, Some(key), v));
+                        if !self.eat_punct(",") { break; }
+                        continue;
+                    }
+                    let mut key = match self.peek().clone() {
+                        Tok::Str(s) => { self.pos += 1; s }
+                        Tok::Num(n) => {
                             self.pos += 1;
-                            s
+                            if n.fract() == 0.0 { format!("{}", n as i64) } else { n.to_string() }
                         }
                         _ => self.ident()?,
                     };
-                    self.expect_punct(":")?;
-                    let v = self.assign_expr()?;
-                    props.push((key, v));
+                    // async 方法简写：async foo() {}
+                    let mut method_async = false;
+                    if key == "async" && !matches!(self.peek(), Tok::Punct(p) if matches!(p.as_str(), ":" | "," | "}" | "(")) {
+                        method_async = true;
+                        key = self.ident()?;
+                    }
+                    let v = if self.eat_punct(":") {
+                        self.assign_expr()?
+                    } else if self.at_punct("(") {
+                        // 对象方法简写：{ start(a) { ... } }
+                        let (ps, prologue) = self.params_ext()?;
+                        let body = with_prologue(prologue, self.block()?);
+                        Expr::FnExpr(Some(key.clone()), ps, body, method_async)
+                    } else {
+                        Expr::Ident(key.clone())
+                    };
+                    entries.push((Some(key), None, v));
                     if !self.eat_punct(",") {
                         break;
                     }
                 }
                 self.expect_punct("}")?;
-                Ok(Expr::Object(props))
+                if !computed {
+                    let props = entries.into_iter().map(|(k, _, v)| (k.unwrap_or_default(), v)).collect();
+                    Ok(Expr::Object(props))
+                } else {
+                    let props = entries.into_iter().map(|(k, ke, v)| {
+                        let key = match k {
+                            Some(s) => Expr::Str(s),
+                            None => ke.unwrap_or(Expr::Str(String::new())),
+                        };
+                        (key, v)
+                    }).collect();
+                    Ok(Expr::ObjectDyn(props))
+                }
             }
             Tok::Ident(s) => {
                 self.pos += 1;
                 Ok(Expr::Ident(s))
+            }
+            Tok::Kw(k) => {
+                self.pos += 1;
+                Ok(Expr::Ident(k.to_string()))
             }
             other => Err(format!("语法错误：意外的记号 {other:?}")),
         }
@@ -1154,11 +1773,16 @@ pub struct Env(Rc<RefCell<EnvData>>);
 pub struct EnvData {
     vars: HashMap<String, Value>,
     parent: Option<Env>,
+    /// 是否为函数/全局作用域（var 声明归属这里，而不是块级子作用域）
+    func_scope: bool,
 }
 
 impl Env {
     fn new(parent: Option<Env>) -> Env {
-        Env(Rc::new(RefCell::new(EnvData { vars: HashMap::new(), parent })))
+        Env(Rc::new(RefCell::new(EnvData { vars: HashMap::new(), parent, func_scope: false })))
+    }
+    fn new_func(parent: Option<Env>) -> Env {
+        Env(Rc::new(RefCell::new(EnvData { vars: HashMap::new(), parent, func_scope: true })))
     }
     fn get(&self, name: &str) -> Option<Value> {
         let e = self.0.borrow();
@@ -1186,6 +1810,35 @@ impl Env {
     fn declare(&self, name: &str, v: Value) {
         self.0.borrow_mut().vars.insert(name.to_string(), v);
     }
+    fn declare_if_absent(&self, name: &str, v: Value) {
+        let mut e = self.0.borrow_mut();
+        if !e.vars.contains_key(name) {
+            e.vars.insert(name.to_string(), v);
+        }
+    }
+    /// var 声明写进最近的函数/全局作用域（块作用域里也能跨出 if/try/for 读到）
+    fn declare_var(&self, name: &str, v: Value) {
+        let mut cur = Some(self.clone());
+        while let Some(e) = cur {
+            if e.0.borrow().func_scope {
+                e.declare(name, v);
+                return;
+            }
+            cur = e.0.borrow().parent.clone();
+        }
+        self.declare(name, v);
+    }
+    fn declare_var_if_absent(&self, name: &str, v: Value) {
+        let mut cur = Some(self.clone());
+        while let Some(e) = cur {
+            if e.0.borrow().func_scope {
+                e.declare_if_absent(name, v);
+                return;
+            }
+            cur = e.0.borrow().parent.clone();
+        }
+        self.declare_if_absent(name, v);
+    }
 }
 
 // --------------------------------------------------------------- 宿主接口
@@ -1203,6 +1856,34 @@ pub trait JsHost {
     fn tag(&self, node: usize) -> String;
     fn log(&mut self, msg: &str);
     fn fail(&mut self, msg: &str);
+
+    // ---- DOM 变更能力（React 等框架 hydration 需要）；测试用宿主可沿用默认空实现 ----
+    fn create_element(&mut self, _tag: &str) -> usize { usize::MAX }
+    fn create_text(&mut self, _text: &str) -> usize { usize::MAX }
+    fn create_comment(&mut self, _text: &str) -> usize { usize::MAX }
+    fn create_fragment(&mut self) -> usize { usize::MAX }
+    fn parent_node(&self, _node: usize) -> Option<usize> { None }
+    fn child_nodes(&self, _node: usize) -> Vec<usize> { Vec::new() }
+    fn append_child(&mut self, _parent: usize, child: usize) -> usize { child }
+    fn insert_before(&mut self, _parent: usize, child: usize, _reference: Option<usize>) -> usize { child }
+    fn remove_child(&mut self, _parent: usize, child: usize) -> usize { child }
+    fn remove_node(&mut self, _node: usize) {}
+    fn next_sibling(&self, _node: usize) -> Option<usize> { None }
+    fn prev_sibling(&self, _node: usize) -> Option<usize> { None }
+    fn node_type(&self, _node: usize) -> u8 { 0 }
+    fn node_name(&self, _node: usize) -> String { String::new() }
+    fn node_value(&self, _node: usize) -> String { String::new() }
+    fn set_node_value(&mut self, _node: usize, _text: &str) {}
+    fn remove_attr(&mut self, _node: usize, _name: &str) {}
+    fn body_node(&self) -> usize { 0 }
+    fn head_node(&self) -> usize { 0 }
+    fn html_node(&self) -> usize { 0 }
+    fn document_node(&self) -> usize { 0 }
+    // P1：作用域查询 / 克隆 / 全量节点 / innerHTML 序列化
+    fn select_in(&mut self, _root: usize, selector: &str) -> Vec<usize> { self.select(selector) }
+    fn clone_dom(&mut self, _node: usize, _deep: bool) -> usize { usize::MAX }
+    fn all_nodes(&self) -> Vec<usize> { Vec::new() }
+    fn inner_html(&self, node: usize) -> String { self.get_text(node) }
 }
 
 // --------------------------------------------------------------- 解释器
@@ -1218,15 +1899,20 @@ pub struct Listener {
 
 enum Flow {
     Normal,
-    Break,
+    Break(Option<String>),
     Continue,
     Return(Value),
 }
 
 thread_local! {
+    static PAGE_URL: RefCell<Option<String>> = RefCell::new(None);
     /// 脚本刚画完的 canvas 位图，供 `layout.rs` 当成图片贴进页面
     static CANVASES: RefCell<std::collections::HashMap<usize, (usize, usize, Vec<u8>)>> =
         RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn set_page_url(url: &str) {
+    PAGE_URL.with(|p| *p.borrow_mut() = Some(url.to_string()));
 }
 
 pub fn canvas_snapshot(node: usize) -> Option<(usize, usize, Vec<u8>)> {
@@ -1298,8 +1984,30 @@ fn save_storage(map: &std::collections::HashMap<String, String>) {
     let _ = std::fs::write(storage_path(), s);
 }
 
-pub struct Interp<'h> {
-    pub host: &'h mut dyn JsHost,
+thread_local! {
+    /// 跨 Interp 实例共享的 DOM 包装与 document 对象：交互时新建 Interp 仍保持节点身份和 expando 属性
+    static SHARED_ELEMENTS: RefCell<HashMap<usize, Value>> = RefCell::new(HashMap::new());
+    static SHARED_DOCUMENT: RefCell<Option<Value>> = RefCell::new(None);
+}
+
+/// 新页面加载时清空共享 DOM 包装，避免上一页的节点身份/属性串页
+pub fn reset_dom_objects() {
+    SHARED_ELEMENTS.with(|m| m.borrow_mut().clear());
+    SHARED_DOCUMENT.with(|d| *d.borrow_mut() = None);
+}
+
+#[derive(Clone)]
+pub struct TimerEntry {
+    pub id: u64,
+    pub callback: Value,
+    pub args: Vec<Value>,
+    pub due: std::time::Instant,
+    pub interval: Option<std::time::Duration>,
+}
+
+/// 跨多次脚本执行/事件派发/定时器回调持久保存的 JS 运行时状态。
+/// 每个页面一份：全局变量、事件监听、定时器、canvas 上下文都留在这里。
+pub struct JsState {
     pub listeners: Vec<Listener>,
     globals: Env,
     this_val: Option<Value>,
@@ -1310,8 +2018,11 @@ pub struct Interp<'h> {
     pub errors: Vec<String>,
     /// `localStorage` 的内存镜像（构造时从 `~/.prism-storage.json` 读，写入时落盘）
     storage: std::collections::HashMap<String, String>,
-    /// `requestAnimationFrame` 排的回调（脚本跑完后 flush 一次）
+    /// `requestAnimationFrame` 排的回调
     raf: Vec<Value>,
+    /// setTimeout / setInterval 定时器表
+    timers: Vec<TimerEntry>,
+    next_timer_id: u64,
     /// 本页的 canvas 上下文（节点 id → 位图）
     canvases: std::collections::HashMap<usize, Rc<RefCell<crate::canvas::Canvas>>>,
     /// 懒加载的字体集（canvas 的 fillText 用）
@@ -1322,15 +2033,50 @@ pub struct Interp<'h> {
     micro: Vec<(Value, Value, Value)>,
     /// Symbol 的唯一编号源
     sym_seq: u64,
+    /// 当前正在执行的脚本 src（document.currentScript 用）
+    current_script: Option<String>,
+    /// Symbol.for 的注册表
+    sym_registry: HashMap<String, Value>,
+    /// window/self/globalThis 对应的对象；它的属性读写代理到全局作用域
+    window_obj: Rc<RefCell<Obj>>,
+    last_switch: String,
+    recent_switches: Vec<String>,
+    call_stack: Vec<String>,
+    start_time: std::time::Instant,
+    // ---- P1：SPA / Web Components / MutationObserver ----
+    ready_state: String,
+    history_entries: Vec<(String, Value)>,
+    history_idx: usize,
+    history_inited: bool,
+    pub spa_url: Option<String>,
+    observers: Vec<MutationObsState>,
+    obs_seq: u64,
+    custom_elements: HashMap<String, Value>,
+    custom_instances: HashMap<usize, Value>,
+    shadows: HashMap<usize, (usize, bool)>,
 }
 
-impl<'h> Interp<'h> {
-    pub fn new(host: &'h mut dyn JsHost) -> Self {
-        let globals = Env::new(None);
-        let mut it = Interp {
-            host,
+#[derive(Clone)]
+struct MutationObsState {
+    id: u64,
+    target: usize,
+    callback: Value,
+    obj: Value,
+    child_list: bool,
+    subtree: bool,
+    attributes: bool,
+    character_data: bool,
+    pending: Vec<Value>,
+}
+
+impl JsState {
+    pub fn take_spa_url(&mut self) -> Option<String> { self.spa_url.take() }
+    pub fn has_timers(&self) -> bool { !self.timers.is_empty() }
+    pub fn next_timer_due(&self) -> Option<std::time::Instant> { self.timers.iter().map(|t| t.due).min() }
+    fn empty() -> Self {
+        JsState {
             listeners: Vec::new(),
-            globals: globals.clone(),
+            globals: Env::new_func(None),
             this_val: None,
             ops: 0,
             base_url: None,
@@ -1338,19 +2084,79 @@ impl<'h> Interp<'h> {
             errors: Vec::new(),
             storage: load_storage(),
             raf: Vec::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
             canvases: std::collections::HashMap::new(),
             fonts: None,
             ctx_stack: std::collections::HashMap::new(),
             micro: Vec::new(),
             sym_seq: 0,
-        };
+            current_script: None,
+            sym_registry: HashMap::new(),
+            window_obj: Rc::new(RefCell::new(Obj { props: HashMap::new(), kind: ObjKind::Plain })),
+            last_switch: String::new(),
+            recent_switches: Vec::new(),
+            call_stack: Vec::new(),
+            start_time: std::time::Instant::now(),
+            ready_state: "loading".into(),
+            history_entries: Vec::new(),
+            history_idx: 0,
+            history_inited: false,
+            spa_url: None,
+            observers: Vec::new(),
+            obs_seq: 1,
+            custom_elements: HashMap::new(),
+            custom_instances: HashMap::new(),
+            shadows: HashMap::new(),
+        }
+    }
+}
+
+pub struct Interp<'h> {
+    pub host: &'h mut dyn JsHost,
+    pub state: JsState,
+}
+
+impl<'h> std::ops::Deref for Interp<'h> {
+    type Target = JsState;
+    fn deref(&self) -> &JsState { &self.state }
+}
+impl<'h> std::ops::DerefMut for Interp<'h> {
+    fn deref_mut(&mut self) -> &mut JsState { &mut self.state }
+}
+
+impl<'h> Interp<'h> {
+    /// 给某个页面创建新的 JS 运行时（安装内建对象）
+    pub fn new(host: &'h mut dyn JsHost) -> Self {
+        let mut it = Interp { host, state: JsState::empty() };
         it.install_builtins();
         it
     }
 
+    /// 用已有页面运行时继续执行脚本/事件（不重新安装内建对象、不清全局变量）
+    pub fn with_state(host: &'h mut dyn JsHost, state: JsState) -> Self {
+        Interp { host, state }
+    }
+
+    pub fn take_state(self) -> JsState { self.state }
+
     fn install_builtins(&mut self) {
-        let doc = self.make_obj(ObjKind::Document);
+        let cached = SHARED_DOCUMENT.with(|d| d.borrow().clone());
+        let doc = match cached {
+            Some(d) => d,
+            None => {
+                let d = self.make_obj(ObjKind::Document);
+                SHARED_DOCUMENT.with(|c| *c.borrow_mut() = Some(d.clone()));
+                d
+            }
+        };
         self.globals.declare("document", doc);
+        // 浏览器全局别名：window / self / globalThis 指向同一个对象，读写代理到全局作用域
+        let win = self.make_obj(ObjKind::Plain);
+        if let Value::Obj(rc) = &win { self.window_obj = rc.clone(); }
+        self.globals.declare("window", win.clone());
+        self.globals.declare("self", win.clone());
+        self.globals.declare("globalThis", win);
         let math = self.make_obj(ObjKind::Math);
         self.globals.declare("Math", math);
         // localStorage：内存镜像 + 落盘（key 顺序无关，值是字符串）
@@ -1372,8 +2178,251 @@ impl<'h> Interp<'h> {
         let raf_fn = self.native("requestAnimationFrame", 1);
         self.globals.declare("requestAnimationFrame", raf_fn);
         let log_fn = self.native("console.log", 1);
-        let console = self.make_obj_with(ObjKind::Plain, vec![("log", log_fn)]);
+        let console = self.make_obj_with(
+            ObjKind::Plain,
+            vec![
+                ("log", log_fn.clone()),
+                ("error", log_fn.clone()),
+                ("warn", log_fn.clone()),
+                ("info", log_fn.clone()),
+                ("debug", log_fn.clone()),
+                ("trace", log_fn),
+            ],
+        );
         self.globals.declare("console", console);
+        // 调度与浏览器基础对象：Next/React 启动依赖这些
+        let set_timeout = self.native("setTimeout", 2);
+        let clear_timeout = self.native("clearTimeout", 1);
+        let queue_micro = self.native("queueMicrotask", 1);
+        let set_interval = self.native("setInterval", 2);
+        let clear_interval = self.native("clearInterval", 1);
+        self.globals.declare("setTimeout", set_timeout.clone());
+        self.globals.declare("clearTimeout", clear_timeout);
+        self.globals.declare("setInterval", set_interval);
+        self.globals.declare("clearInterval", clear_interval);
+        self.globals.declare("queueMicrotask", queue_micro.clone());
+        let json_parse_fn = self.native("JSON.parse", 1);
+        let json_stringify_fn = self.native("JSON.stringify", 2);
+        let json_obj = self.make_obj_with(
+            ObjKind::Plain,
+            vec![("parse", json_parse_fn), ("stringify", json_stringify_fn)],
+        );
+        self.globals.declare("JSON", json_obj);
+        let perf_now = self.native("performance.now", 0);
+        let perf = self.make_obj_with(ObjKind::Plain, vec![("now", perf_now)]);
+        self.globals.declare("performance", perf);
+        let nav = self.make_obj_with(
+            ObjKind::Plain,
+            vec![
+                ("userAgent", Value::str("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Prism/1.0")),
+                ("language", Value::str("en-US")),
+                ("platform", Value::str("MacIntel")),
+                ("onLine", Value::Bool(true)),
+            ],
+        );
+        self.globals.declare("navigator", nav);
+        // P1：Web Components / MutationObserver / Event 等构造器
+        let ev_ctor = self.native("Event.ctor", 2);
+        for name in ["Event", "CustomEvent"] {
+            self.globals.declare(name, ev_ctor.clone());
+        }
+        let dom_noop = self.native("dom.noopctor", 1);
+        for name in ["Node", "Element", "DocumentFragment", "Document", "Window"] {
+            self.globals.declare(name, dom_noop.clone());
+        }
+        let html_el_ctor = self.native("HTMLElement.ctor", 1);
+        self.globals.declare("HTMLElement", html_el_ctor);
+        let mo_ctor = self.native("MutationObserver.ctor", 1);
+        self.globals.declare("MutationObserver", mo_ctor);
+        let ce_define = self.native("customElements.define", 2);
+        let ce_get = self.native("customElements.get", 1);
+        let ce_when = self.native("customElements.whenDefined", 1);
+        let ce = self.make_obj_with(ObjKind::Plain, vec![
+            ("define", ce_define),
+            ("get", ce_get),
+            ("whenDefined", ce_when),
+        ]);
+        self.globals.declare("customElements", ce);
+        // location / history：单页应用路由初始化会读写
+        let page_url = PAGE_URL.with(|p| p.borrow().clone()).unwrap_or_else(|| "http://localhost/".to_string());
+        let (lproto, lhost, lport, lpath, lsearch, lhash) = Self::url_parse(&page_url, None);
+        let lorigin = if lproto.is_empty() || lhost.is_empty() { "null".to_string() } else {
+            let hostport = if lport.is_empty() { lhost.clone() } else { format!("{lhost}:{lport}") };
+            format!("{lproto}//{hostport}")
+        };
+        let lhostport = if lport.is_empty() { lhost.clone() } else { format!("{lhost}:{lport}") };
+        let lhref = format!("{lorigin}{lpath}{lsearch}{lhash}");
+        let l_to_str = self.native("location.toString", 0);
+        let l_noop1 = self.native("noop", 1);
+        let l_noop0 = self.native("noop", 0);
+        let location = self.make_obj_with(ObjKind::Plain, vec![
+            ("href", Value::str(lhref.clone())),
+            ("protocol", Value::str(lproto)),
+            ("host", Value::str(lhostport)),
+            ("hostname", Value::str(lhost)),
+            ("port", Value::str(lport)),
+            ("pathname", Value::str(lpath)),
+            ("search", Value::str(lsearch)),
+            ("hash", Value::str(lhash)),
+            ("origin", Value::str(lorigin)),
+            ("assign", l_noop1.clone()),
+            ("replace", l_noop1.clone()),
+            ("reload", l_noop0.clone()),
+            ("toString", l_to_str),
+        ]);
+        // 让 location.toString 能回到 href
+        if let Value::Obj(loc_rc) = &location {
+            let _ = loc_rc;
+        }
+        self.globals.declare("location", location.clone());
+        if let Some(Value::Obj(w)) = self.globals.get("window") {
+            w.borrow_mut().props.insert("location".into(), location);
+        }
+        let h_repl = self.native("history.replaceState", 3);
+        let h_push = self.native("history.pushState", 3);
+        let h_back = self.native("history.back", 0);
+        let h_forward = self.native("history.forward", 0);
+        let h_go = self.native("history.go", 1);
+        let history = self.make_obj_with(ObjKind::Plain, vec![
+            ("state", Value::Null),
+            ("length", Value::Num(1.0)),
+            ("scrollRestoration", Value::str("auto")),
+            ("replaceState", h_repl),
+            ("pushState", h_push),
+            ("back", h_back),
+            ("forward", h_forward),
+            ("go", h_go),
+        ]);
+        self.globals.declare("history", history.clone());
+        if let Some(Value::Obj(w)) = self.globals.get("window") {
+            w.borrow_mut().props.insert("history".into(), history);
+        }
+        let w_add = self.native("window.addEventListener", 2);
+        let w_remove = self.native("window.removeEventListener", 2);
+        let w_dispatch = self.native("window.dispatchEvent", 1);
+        self.globals.declare("addEventListener", w_add);
+        self.globals.declare("removeEventListener", w_remove);
+        self.globals.declare("dispatchEvent", w_dispatch);
+        // TextEncoder / TextDecoder
+        let te_encode = self.native("textEncoder.encode", 1);
+        let te_proto = Rc::new(RefCell::new(Obj {
+            props: vec![("encode".to_string(), te_encode)].into_iter().collect(),
+            kind: ObjKind::Plain,
+        }));
+        let te = Value::Func(Rc::new(Func {
+            name: "TextEncoder".into(),
+            params: vec![],
+            body: None,
+            env: self.globals.clone(),
+            native: Some("textEncoder.ctor"),
+            class: Some(ClassVal { proto: te_proto, statics: HashMap::new(), parent: None }),
+            is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
+        }));
+        self.globals.declare("TextEncoder", te);
+        let td_decode = self.native("textDecoder.decode", 2);
+        let td_proto = Rc::new(RefCell::new(Obj {
+            props: vec![("decode".to_string(), td_decode)].into_iter().collect(),
+            kind: ObjKind::Plain,
+        }));
+        let td = Value::Func(Rc::new(Func {
+            name: "TextDecoder".into(),
+            params: vec![],
+            body: None,
+            env: self.globals.clone(),
+            native: Some("textDecoder.ctor"),
+            class: Some(ClassVal { proto: td_proto, statics: HashMap::new(), parent: None }),
+            is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
+        }));
+        self.globals.declare("TextDecoder", td);
+        // 类型化数组（目前 React Flight 主要用 Uint8Array / Uint32Array）
+        for cname in ["Uint8Array", "Uint8ClampedArray", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array"] {
+            let width = if cname.contains("16") { 2 } else if cname.contains("32") || cname.contains("Float32") { 4 } else if cname.contains("64") { 8 } else { 1 };
+            let n_set = self.native("typed.set", 2);
+            let n_sub = self.native("typed.subarray", 2);
+            let n_slice = self.native("typed.slice", 2);
+            let n_join = self.native("typed.join", 1);
+            let n_foreach = self.native("typed.forEach", 1);
+            let n_indexof = self.native("typed.indexOf", 1);
+            let n_includes = self.native("typed.includes", 1);
+            let n_from = self.native("Array.from", 1);
+            let n_of = self.native("Array.of", 0);
+            let proto = Rc::new(RefCell::new(Obj {
+                props: vec![
+                    ("set".to_string(), n_set),
+                    ("subarray".to_string(), n_sub),
+                    ("slice".to_string(), n_slice),
+                    ("join".to_string(), n_join.clone()),
+                    ("toString".to_string(), n_join),
+                    ("forEach".to_string(), n_foreach),
+                    ("indexOf".to_string(), n_indexof),
+                    ("includes".to_string(), n_includes),
+                ].into_iter().collect(),
+                kind: ObjKind::Plain,
+            }));
+            let mut st = HashMap::new();
+            st.insert("BYTES_PER_ELEMENT".to_string(), Value::Num(width as f64));
+            st.insert("from".to_string(), n_from);
+            st.insert("of".to_string(), n_of);
+            let ctor = Value::Func(Rc::new(Func {
+                name: cname.into(),
+                params: vec!["a0".into()],
+                body: None,
+                env: self.globals.clone(),
+                native: Some("typed.ctor"),
+                class: Some(ClassVal { proto, statics: st, parent: None }),
+                is_async: false,
+                props: std::cell::RefCell::new(HashMap::new()),
+            }));
+            self.globals.declare(cname, ctor);
+        }
+        let ab_slice = self.native("arrayBuffer.slice", 0);
+        let ab_isview = self.native("arrayBuffer.isView", 1);
+        let ab_proto = Rc::new(RefCell::new(Obj {
+            props: vec![("slice".to_string(), ab_slice)].into_iter().collect(),
+            kind: ObjKind::Plain,
+        }));
+        let ab_ctor = Value::Func(Rc::new(Func {
+            name: "ArrayBuffer".into(),
+            params: vec!["a0".into()],
+            body: None,
+            env: self.globals.clone(),
+            native: Some("arrayBuffer.ctor"),
+            class: Some(ClassVal {
+                proto: ab_proto,
+                statics: vec![("isView".to_string(), ab_isview)].into_iter().collect(),
+                parent: None,
+            }),
+            is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
+        }));
+        self.globals.declare("ArrayBuffer", ab_ctor);
+        // ReadableStream（React Flight 的流式数据源）
+        let rs_reader = self.native("readableStream.getReader", 0);
+        let rs_cancel = self.native("readableStream.cancel", 0);
+        let rs_proto = Rc::new(RefCell::new(Obj {
+            props: vec![
+                ("getReader".to_string(), rs_reader),
+                ("cancel".to_string(), rs_cancel),
+            ].into_iter().collect(),
+            kind: ObjKind::Plain,
+        }));
+        let rs_ctor = Value::Func(Rc::new(Func {
+            name: "ReadableStream".into(),
+            params: vec!["a0".into()],
+            body: None,
+            env: self.globals.clone(),
+            native: Some("readableStream.ctor"),
+            class: Some(ClassVal {
+                proto: rs_proto,
+                statics: HashMap::new(),
+                parent: None,
+            }),
+            is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
+        }));
+        self.globals.declare("ReadableStream", rs_ctor);
         let g = self.globals.clone();
         for (name, n) in [
             ("alert", "alert"),
@@ -1394,25 +2443,123 @@ impl<'h> Interp<'h> {
             }, 1);
             g.declare(name, f);
         }
-        // Promise.resolve / Promise.all
+        // Promise：既可 new Promise(executor)，也带 resolve/all/reject 静态方法
         let resolve = self.native("promise.resolve", 1);
         let all = self.native("promise.all", 1);
         let rej = self.native("promise.reject", 1);
-        let promise = self.make_obj_with(
-            ObjKind::Plain,
-            vec![("resolve", resolve), ("all", all), ("reject", rej)],
-        );
+        let race = self.native("promise.race", 1);
+        let mut pstatics = HashMap::new();
+        pstatics.insert("resolve".to_string(), resolve);
+        pstatics.insert("all".to_string(), all);
+        pstatics.insert("reject".to_string(), rej);
+        pstatics.insert("race".to_string(), race);
+        let promise = Value::Func(Rc::new(Func {
+            name: "Promise".into(),
+            params: vec!["a0".into()],
+            body: None,
+            env: self.globals.clone(),
+            native: Some("Promise.ctor"),
+            class: Some(ClassVal {
+                proto: Rc::new(RefCell::new(Obj { props: HashMap::new(), kind: ObjKind::Plain })),
+                statics: pstatics,
+                parent: None,
+            }),
+            is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
+        }));
         self.globals.declare("Promise", promise);
+        let settle_fn = self.native("__settlePromise", 3);
+        self.globals.declare("__settlePromise", settle_fn);
+        // Error 家族
+        let err_ctor = self.native("Error.ctor", 1);
+        for name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError"] {
+            self.globals.declare(name, err_ctor.clone());
+        }
+        // Object 全局
+        let mut op = HashMap::new();
+        for (k, n) in [
+            ("keys", "object.keys"),
+            ("values", "object.values"),
+            ("entries", "object.entries"),
+            ("assign", "object.assign"),
+            ("create", "object.create"),
+            ("defineProperty", "object.defineProperty"),
+            ("defineProperties", "object.defineProperties"),
+            ("getOwnPropertyDescriptor", "object.getOwnPropertyDescriptor"),
+            ("getOwnPropertyNames", "object.getOwnPropertyNames"),
+            ("getOwnPropertySymbols", "object.getOwnPropertySymbols"),
+            ("getPrototypeOf", "object.getPrototypeOf"),
+            ("setPrototypeOf", "object.setPrototypeOf"),
+            ("freeze", "object.freeze"),
+            ("seal", "object.seal"),
+            ("isFrozen", "object.isFrozen"),
+            ("isSealed", "object.isSealed"),
+            ("is", "object.is"),
+            ("hasOwn", "object.hasOwn"),
+            ("fromEntries", "object.fromEntries"),
+        ] {
+            op.insert(k.to_string(), self.native(n, 1));
+        }
+        let hp = self.native("object.hasOwnProperty", 1);
+        let ts = self.native("object.toString", 0);
+        let ipo = self.native("object.isPrototypeOf", 1);
+        let pie = self.native("object.propertyIsEnumerable", 1);
+        let proto = self.make_obj_with(
+            ObjKind::Plain,
+            vec![
+                ("hasOwnProperty", hp),
+                ("toString", ts),
+                ("isPrototypeOf", ipo),
+                ("propertyIsEnumerable", pie),
+            ],
+        );
+        op.insert("prototype".to_string(), proto);
+        let object_obj = Value::Obj(Rc::new(RefCell::new(Obj { props: op, kind: ObjKind::Plain })));
+        self.globals.declare("Object", object_obj);
+        // Date：只需要 now / parse 等静态方法
+        let date_now = self.native("Date.now", 0);
+        let date_parse = self.native("Date.parse", 1);
+        let date_obj = self.make_obj_with(ObjKind::Plain, vec![("now", date_now), ("parse", date_parse)]);
+        self.globals.declare("Date", date_obj);
         let fetch = self.native("fetch", 1);
         self.globals.declare("fetch", fetch);
+        // Array 全局：isArray / from / of
+        let is_array = self.native("Array.isArray", 1);
+        let arr_from = self.native("Array.from", 1);
+        let arr_of = self.native("Array.of", 0);
+        let array_obj = self.make_obj_with(
+            ObjKind::Plain,
+            vec![("isArray", is_array), ("from", arr_from), ("of", arr_of)],
+        );
+        self.globals.declare("Array", array_obj);
+        // Function 构造器：支持 Function("return this")() 这类取全局对象的写法
+        let fn_ctor = self.native("Function.ctor", 1);
+        self.globals.declare("Function", fn_ctor);
+        for n in ["decodeURIComponent", "decodeURI", "encodeURIComponent", "encodeURI", "atob", "btoa"] {
+            let f = self.native(match n {
+                "decodeURIComponent" => "decodeURIComponent",
+                "decodeURI" => "decodeURI",
+                "encodeURIComponent" => "encodeURIComponent",
+                "encodeURI" => "encodeURI",
+                "atob" => "atob",
+                _ => "btoa",
+            }, 1);
+            self.globals.declare(n, f);
+        }
         // Map / Set / Symbol
         let map_ctor = self.native("Map.ctor", 1);
         self.globals.declare("Map", map_ctor);
+        let weakmap_ctor = self.native("WeakMap.ctor", 1);
+        self.globals.declare("WeakMap", weakmap_ctor);
+        let weakset_ctor = self.native("WeakSet.ctor", 1);
+        self.globals.declare("WeakSet", weakset_ctor);
         let set_ctor = self.native("Set.ctor", 1);
         self.globals.declare("Set", set_ctor);
         // Proxy(target, handler)：支持 get / set 陷阱
         let proxy_ctor = self.native("Proxy.ctor", 2);
         self.globals.declare("Proxy", proxy_ctor);
+        let regexp_ctor = self.native("RegExp.ctor", 2);
+        self.globals.declare("RegExp", regexp_ctor);
         let sym_ctor = self.native("Symbol.ctor", 1);
         if let Value::Func(f) = &sym_ctor {
             let mut statics = HashMap::new();
@@ -1428,6 +2575,22 @@ impl<'h> Interp<'h> {
                 kind: ObjKind::Symbol("Symbol.toStringTag".into(), self.sym_seq),
             })));
             statics.insert("toStringTag".to_string(), to_str);
+            statics.insert("for".to_string(), self.native("Symbol.for", 1));
+            statics.insert("keyFor".to_string(), self.native("Symbol.keyFor", 1));
+            statics.insert("hasInstance".to_string(), {
+                self.sym_seq += 1;
+                Value::Obj(Rc::new(RefCell::new(Obj {
+                    props: HashMap::new(),
+                    kind: ObjKind::Symbol("Symbol.hasInstance".into(), self.sym_seq),
+                })))
+            });
+            statics.insert("asyncIterator".to_string(), {
+                self.sym_seq += 1;
+                Value::Obj(Rc::new(RefCell::new(Obj {
+                    props: HashMap::new(),
+                    kind: ObjKind::Symbol("Symbol.asyncIterator".into(), self.sym_seq),
+                })))
+            });
             // Func 的 class 字段用来挂静态成员
             let f = Value::Func(Rc::new(Func {
                 name: f.name.clone(),
@@ -1441,18 +2604,23 @@ impl<'h> Interp<'h> {
                     parent: None,
                 }),
                 is_async: false,
+                props: std::cell::RefCell::new(HashMap::new()),
             }));
             self.globals.declare("Symbol", f);
         } else {
             self.globals.declare("Symbol", sym_ctor);
         }
+        let url_ctor = self.native("URL.ctor", 2);
+        self.globals.declare("URL", url_ctor);
+        let usp_ctor = self.native("URLSearchParams.ctor", 1);
+        self.globals.declare("URLSearchParams", usp_ctor);
     }
 
     /// 排空微任务队列（`.then` 回调）。`src` 若是 Promise 就取它此刻的值，
     /// 这样链式 `.then(f).then(g)` 里 g 能拿到 f 的结果。
     pub fn drain_microtasks(&mut self) {
         let mut rounds = 0;
-        while !self.micro.is_empty() && rounds < 256 {
+        while !self.micro.is_empty() && rounds < 4096 {
             rounds += 1;
             let batch = std::mem::take(&mut self.micro);
             for (target, src, cb) in batch {
@@ -1476,17 +2644,113 @@ impl<'h> Interp<'h> {
 
     /// 把值包成已完成的 Promise
     fn make_promise(&mut self, v: Value) -> Value {
-        let then = self.native("promise.then", 1);
+        let then = self.native("promise.then", 2);
         let catch = self.native("promise.catch", 1);
+        let fin = self.native("promise.finally", 1);
         self.make_obj_with(
             ObjKind::Plain,
             vec![
                 ("__promise", Value::Bool(true)),
                 ("__value", v),
+                ("__settled", Value::Bool(true)),
                 ("then", then),
                 ("catch", catch),
+                ("finally", fin),
             ],
         )
+    }
+
+    fn make_deferred_promise(&mut self) -> Value {
+        let then = self.native("promise.then", 2);
+        let catch = self.native("promise.catch", 1);
+        let fin = self.native("promise.finally", 1);
+        self.make_obj_with(
+            ObjKind::Plain,
+            vec![
+                ("__promise", Value::Bool(true)),
+                ("__value", Value::Undef),
+                ("__settled", Value::Bool(false)),
+                ("then", then),
+                ("catch", catch),
+                ("finally", fin),
+            ],
+        )
+    }
+
+    fn make_settler(&mut self, p: Value, reject: bool) -> Value {
+        let env = Env::new(Some(self.globals.clone()));
+        env.declare("__p", p);
+        let body = vec![Stmt::Expr(Expr::Call(
+            Box::new(Expr::Ident("__settlePromise".into())),
+            vec![
+                Expr::Ident("__p".into()),
+                Expr::Ident("v".into()),
+                Expr::Bool(reject),
+            ],
+        ))];
+        Value::Func(Rc::new(Func {
+            name: if reject { "reject" } else { "resolve" }.into(),
+            params: vec!["v".into()],
+            body: Some(body),
+            env,
+            native: None,
+            class: None,
+            is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
+        }))
+    }
+
+    fn set_ctor_proto(&mut self, obj: &Value, ctor_name: &str) {
+        if let Some(Value::Func(f)) = self.globals.get(ctor_name) {
+            if let Some(cv) = &f.class {
+                if let Value::Obj(o) = obj {
+                    o.borrow_mut().props.insert("__proto__".into(), Value::Obj(cv.proto.clone()));
+                }
+            }
+        }
+    }
+
+    fn make_typed(&mut self, vals: Vec<f64>, _width: usize, tag: &str) -> Value {
+        let mut h = HashMap::new();
+        for (i, v) in vals.iter().enumerate() {
+            h.insert(i.to_string(), Value::Num(*v));
+        }
+        h.insert("length".into(), Value::Num(vals.len() as f64));
+        h.insert("__typed".into(), Value::str(tag));
+        Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain })))
+    }
+
+    fn make_array(items: &[Value]) -> Value {
+        let mut h = HashMap::new();
+        for (i, v) in items.iter().enumerate() {
+            h.insert(i.to_string(), v.clone());
+        }
+        h.insert("length".into(), Value::Num(items.len() as f64));
+        Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr })))
+    }
+
+    fn this_array_items(&self) -> Vec<Value> {
+        if let Some(Value::Obj(rc)) = &self.this_val {
+            let b = rc.borrow();
+            if matches!(b.kind, ObjKind::Arr) {
+                let len = b.props.get("length").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                return (0..len).map(|i| b.props.get(&i.to_string()).cloned().unwrap_or(Value::Undef)).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    fn set_this_array(&mut self, items: Vec<Value>) {
+        if let Some(Value::Obj(rc)) = &self.this_val {
+            let mut b = rc.borrow_mut();
+            if matches!(b.kind, ObjKind::Arr) {
+                b.props.clear();
+                for (i, v) in items.iter().enumerate() {
+                    b.props.insert(i.to_string(), v.clone());
+                }
+                b.props.insert("length".into(), Value::Num(items.len() as f64));
+            }
+        }
     }
 
     fn make_obj(&mut self, kind: ObjKind) -> Value {
@@ -1633,12 +2897,18 @@ impl<'h> Interp<'h> {
             native: Some(name),
             class: None,
             is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
         }))
     }
 
     // ------------------------------------------------------------ 运行
 
+    pub fn set_current_script(&mut self, url: Option<String>) {
+        self.current_script = url;
+    }
+
     pub fn run_script(&mut self, src: &str) {
+        self.ensure_history();
         canvas_reset();
         let toks = match tokenize(src) {
             Ok(t) => t,
@@ -1652,6 +2922,13 @@ impl<'h> Interp<'h> {
         let prog = match p.program() {
             Ok(p) => p,
             Err(e) => {
+                if std::env::var("PRISM_JS_TRACE").is_ok() {
+                    let snip: String = src.chars().take(100).collect::<String>().replace('\n', " ");
+                    let lo = p.pos.saturating_sub(12);
+                    let hi = (p.pos + 6).min(p.toks.len());
+                    let around: Vec<String> = p.toks[lo..hi].iter().map(|t| format!("{t:?}")).collect();
+                    eprintln!("[js:trace] {e} @{} | {} | {snip}", p.pos, around.join(" "));
+                }
                 self.errors.push(e.clone());
                 self.host.fail(&e);
                 return;
@@ -1660,9 +2937,14 @@ impl<'h> Interp<'h> {
         let env = self.globals.clone();
         // 函数声明先整体提升，这样脚本里先调用后定义也能跑
         self.hoist(&prog, &env);
+        self.hoist_vars(&prog, &env);
         match self.exec_block(&prog, &env) {
             Ok(_) => {}
             Err(e) => {
+                if std::env::var("PRISM_JS_TRACE").is_ok() {
+                    let snip: String = src.chars().take(260).collect::<String>().replace('\n', " ");
+                    eprintln!("[js:run] {e} | len={} | {snip}", src.chars().count());
+                }
                 self.errors.push(e.clone());
                 self.host.fail(&e);
             }
@@ -1673,11 +2955,75 @@ impl<'h> Interp<'h> {
         for f in std::mem::take(&mut self.raf).into_iter().take(8) {
             let _ = self.call_value(f, Vec::new());
         }
-        // 把画好的 canvas 交给布局层（节点 id 不变，渲染时当图片贴）
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.publish_canvases();
+    }
+
+    /// 把画好的 canvas 交给布局层（节点 id 不变，渲染时当图片贴）
+    pub fn publish_canvases(&self) {
         for (node, rc) in &self.canvases {
             let c = rc.borrow();
             canvas_publish(*node, c.w, c.h, c.data.clone());
         }
+    }
+
+    /// 下一个还没到期的定时器时刻（会话层据此安排重绘/叫醒）
+    pub fn next_timer_due(&self) -> Option<std::time::Instant> {
+        self.timers.iter().map(|t| t.due).min()
+    }
+
+    pub fn has_timers(&self) -> bool {
+        !self.timers.is_empty()
+    }
+
+    /// 真正的事件循环：只执行到期的定时器（按到期时间/注册顺序），
+    /// setInterval 执行后按周期重新排期；返回执行的回调数。
+    pub fn flush_due_timers(&mut self, now: std::time::Instant, max_callbacks: usize) -> usize {
+        let mut ran = 0usize;
+        for _ in 0..max_callbacks {
+            // 找到最早已到期的定时器
+            let mut best: Option<(usize, std::time::Instant, u64)> = None;
+            for (i, t) in self.state.timers.iter().enumerate() {
+                if t.due <= now {
+                    let key = (t.due, t.id);
+                    if best.map(|(_, d, id)| key < (d, id)).unwrap_or(true) {
+                        best = Some((i, key.0, key.1));
+                    }
+                }
+            }
+            let Some((idx, _, _)) = best else { break };
+            let entry = self.state.timers.remove(idx);
+            if let Some(iv) = entry.interval {
+                // 下一拍从当前时刻/原本到期时刻起算，避免落后时死循环补拍
+                let next_due = if entry.due + iv > now { entry.due + iv } else { now + iv };
+                self.state.timers.push(TimerEntry {
+                    id: entry.id,
+                    callback: entry.callback.clone(),
+                    args: entry.args.clone(),
+                    due: next_due,
+                    interval: Some(iv),
+                });
+            }
+            if std::env::var("PRISM_JS_TRACE").is_ok() {
+                if let Value::Func(fun) = &entry.callback { eprintln!("[timer] run {} id={}", fun.name, entry.id); }
+            }
+            if let Err(e) = self.call_value(entry.callback, entry.args) {
+                self.state.errors.push(e.clone());
+                self.host.fail(&e);
+            }
+            // 每个宏任务后清空微任务队列
+            self.drain_microtasks();
+            self.flush_mutations();
+            self.publish_canvases();
+            ran += 1;
+        }
+        ran
+    }
+
+    /// 无窗口/首帧快照用：把当前已到期的定时器跑掉（0ms 的 setTimeout 等）
+    pub fn flush_immediate_timers(&mut self, max_callbacks: usize) -> usize {
+        self.flush_due_timers(std::time::Instant::now(), max_callbacks)
     }
 
     /// 文件后端：`~/.prism-storage.json`（不是真正的 Web Storage 隔离域，够用）
@@ -1687,15 +3033,20 @@ impl<'h> Interp<'h> {
 
     fn hoist(&mut self, prog: &[Stmt], env: &Env) {
         for s in prog {
-            if let Stmt::FnDecl(name, params, body) = s {
+            if let Stmt::FnDecl(name, params, body, is_async) = s {
                 let f = Rc::new(Func {
                     name: name.clone(),
                     params: params.clone(),
                     body: Some(body.clone()),
                     env: env.clone(),
                     native: None,
-                    class: None,
-                    is_async: false,
+                    class: Some(ClassVal {
+                        proto: Rc::new(RefCell::new(Obj { props: HashMap::new(), kind: ObjKind::Plain })),
+                        statics: HashMap::new(),
+                        parent: None,
+                    }),
+                    is_async: *is_async,
+                    props: std::cell::RefCell::new(HashMap::new()),
                 });
                 env.declare(name, Value::Func(f));
             }
@@ -1703,6 +3054,37 @@ impl<'h> Interp<'h> {
                 self.hoist(inner, env);
             }
         }
+    }
+
+    fn hoist_var_stmt(&mut self, s: &Stmt, env: &Env) {
+        match s {
+            Stmt::Var(list, true) => {
+                for (name, _) in list { env.declare_var_if_absent(name, Value::Undef); }
+            }
+            Stmt::Multi(list) => { for x in list { self.hoist_var_stmt(x, env); } }
+            Stmt::Block(list) => { for x in list { self.hoist_var_stmt(x, env); } }
+            Stmt::Labeled(_, inner) => { self.hoist_var_stmt(inner, env); }
+            Stmt::If(_, a, b) => { self.hoist_var_stmt(a, env); if let Some(b) = b { self.hoist_var_stmt(b, env); } }
+            Stmt::While(_, b) | Stmt::DoWhile(b, _) => self.hoist_var_stmt(b, env),
+            Stmt::For(_, init, _, _, body) => {
+                if let Some(i) = init { self.hoist_var_stmt(i, env); }
+                self.hoist_var_stmt(body, env);
+            }
+            Stmt::ForIn(_, _, body, _) => self.hoist_var_stmt(body, env),
+            Stmt::Try(t, h, f) => {
+                self.hoist_var_stmt(t, env);
+                if let Some((_, hs)) = h { for x in hs { self.hoist_var_stmt(x, env); } }
+                if let Some(fs) = f { self.hoist_var_stmt(fs, env); }
+            }
+            Stmt::Switch(_, cases) => {
+                for (_, body) in cases { for x in body { self.hoist_var_stmt(x, env); } }
+            }
+            _ => {}
+        }
+    }
+
+    fn hoist_vars(&mut self, prog: &[Stmt], env: &Env) {
+        for s in prog { self.hoist_var_stmt(s, env); }
     }
 
     fn exec_block(&mut self, stmts: &[Stmt], env: &Env) -> Result<Flow, String> {
@@ -1721,21 +3103,84 @@ impl<'h> Interp<'h> {
             return Err("脚本执行步数超限（疑似死循环）".into());
         }
         match s {
-            Stmt::Var(list) => {
+            Stmt::Var(list, is_var) => {
                 for (name, init) in list {
                     let v = match init {
                         Some(e) => self.eval(e, env)?,
                         None => Value::Undef,
                     };
+                    if *is_var { env.declare_var(name, v); } else { env.declare(name, v); }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Pat(tmp, assigns, init) => {
+                let val = self.eval(init, env)?;
+                env.declare(tmp, val);
+                for (name, e) in assigns {
+                    let v = self.eval(e, env)?;
                     env.declare(name, v);
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Multi(decls) => self.exec_block(decls, env),
+            Stmt::Switch(disc, cases) => {
+                let dv = self.eval(disc, env)?;
+                let mut start: Option<usize> = None;
+                let mut default_idx: Option<usize> = None;
+                for (i, (test, _)) in cases.iter().enumerate() {
+                    match test {
+                        Some(te) => {
+                            let tv = self.eval(te, env)?;
+                            if self.binop("===", dv.clone(), tv).truthy() {
+                                start = Some(i);
+                                break;
+                            }
+                        }
+                        None => default_idx = Some(i),
+                    }
+                }
+                if start.is_none() && std::env::var("PRISM_JS_TRACE").is_ok() && cases.len() > 15 {
+                    let ty = |v: &Value| match v { Value::Num(_) => "num", Value::Str(_) => "str", Value::Bool(_) => "bool", Value::Undef => "undef", Value::Null => "null", _ => "obj" };
+                    eprintln!("[switch] len={} disc={} disp={}", cases.len(), ty(&dv), dv.to_display());
+                    for (i,(t,_)) in cases.iter().enumerate().take(12) {
+                        if let Some(e) = t { let v = self.eval(e, env); if let Ok(v) = v { eprintln!("  case[{i}] => {} {} {}", format!("{:?}", e).chars().take(30).collect::<String>(), ty(&v), v.to_display()); } }
+                    }
+                }
+                let interesting = matches!(dv, Value::Num(n) if n == 8.0) || cases.iter().enumerate().any(|(i,(t,_))| matches!((i,t), (8, Some(Expr::Num(n))) if *n==8.0) || matches!(t, Some(Expr::Num(n)) if *n==12.0 && cases.get(0).is_some()));
+                let start = start.or(default_idx);
+                self.last_switch = format!("len={} disc={} disp={} start={:?} interesting={}", cases.len(), match &dv { Value::Num(_)=>"num", Value::Str(_)=>"str", _=>"other" }, dv.to_display(), start, interesting);
+                let __ls = self.last_switch.clone(); self.recent_switches.push(__ls); if self.recent_switches.len() > 6 { self.recent_switches.remove(0); }
+                let trace_sw = interesting && std::env::var("PRISM_JS_TRACE").is_ok();
+                if trace_sw {
+                    eprintln!("[sw8] len={} disc={} disp={} start={:?}", cases.len(), match &dv { Value::Num(_)=>"num", Value::Str(_)=>"str", _=>"other" }, dv.to_display(), start);
+                }
+                if let Some(si) = start {
+                    for (ci, (_, body)) in cases.iter().enumerate().skip(si) {
+                        if trace_sw && start.map(|x| x>=10 && x<=13).unwrap_or(false) {
+                            eprintln!("  exec caseidx={ci} bodylen={} first={:?}", body.len(), body.first().map(|s| format!("{:?}", s).chars().take(60).collect::<String>()));
+                        }
+                        let cb_res = self.exec_block(body, env);
+                        if trace_sw && matches!(dv, Value::Num(n) if n == 8.0) {
+                            match &cb_res { Ok(Flow::Return(v)) => eprintln!("  case{ci} -> Return {}", v.to_display().chars().take(20).collect::<String>()), Ok(Flow::Normal) => eprintln!("  case{ci} -> Normal"), Ok(Flow::Break(_)) => eprintln!("  case{ci} -> Break"), Ok(Flow::Continue) => eprintln!("  case{ci} -> Continue"), Err(e) => eprintln!("  case{ci} -> Err {}", e.chars().take(80).collect::<String>()) }
+                        }
+                        match cb_res? {
+                            Flow::Normal => {}
+                            Flow::Break(None) => return Ok(Flow::Normal),
+                            other => return Ok(other),
+                        }
+                    }
+                    if trace_sw { eprintln!("[sw8] loop finished without return"); }
                 }
                 Ok(Flow::Normal)
             }
             Stmt::FnDecl(..) => Ok(Flow::Normal), // 已提升
             Stmt::Class(decl) => {
-                let parent = match decl.parent.as_ref().and_then(|p| env.get(p)) {
-                    Some(v @ Value::Func(_)) => Some(v),
-                    _ => None,
+                let parent = match decl.parent.as_ref() {
+                    Some(pe) => match self.eval(pe, env)? {
+                        v @ Value::Func(_) => Some(v),
+                        _ => None,
+                    },
+                    None => None,
                 };
                 let menv = Env::new(Some(env.clone()));
                 if let Some(p) = &parent {
@@ -1751,6 +3196,7 @@ impl<'h> Interp<'h> {
                         native: None,
                         class: None,
                         is_async: false,
+                        props: std::cell::RefCell::new(HashMap::new()),
                     });
                     proto_props.insert(name.clone(), Value::Func(f));
                 }
@@ -1776,6 +3222,7 @@ impl<'h> Interp<'h> {
                         native: None,
                         class: None,
                         is_async: false,
+                        props: std::cell::RefCell::new(HashMap::new()),
                     });
                     statics.insert(name.clone(), Value::Func(f));
                 }
@@ -1795,8 +3242,22 @@ impl<'h> Interp<'h> {
                         parent,
                     }),
                     is_async: false,
+                    props: std::cell::RefCell::new(HashMap::new()),
                 }));
-                env.declare(&decl.name, ctor);
+                env.declare(&decl.name, ctor.clone());
+                if !decl.static_blocks.is_empty() {
+                    let saved = self.this_val.take();
+                    self.this_val = Some(ctor.clone());
+                    let mut err: Option<String> = None;
+                    for blk in &decl.static_blocks {
+                        match self.exec_block(blk, &menv) {
+                            Ok(_) => {}
+                            Err(e) => { err = Some(e); break; }
+                        }
+                    }
+                    self.this_val = saved;
+                    if let Some(e) = err { return Err(e); }
+                }
                 Ok(Flow::Normal)
             }
             Stmt::Try(body, handler, fin) => {
@@ -1826,7 +3287,25 @@ impl<'h> Interp<'h> {
                     }
                 }
             }
-            Stmt::Throw(e) => Err(self.eval(e, env)?.to_js_string()),
+            Stmt::Throw(e) => {
+                let v = self.eval(e, env)?;
+                if std::env::var("PRISM_JS_TRACE").is_ok() {
+                    let d = if let Value::Obj(o) = &v { o.borrow().props.get("message").map(|m| m.to_js_string()).unwrap_or_default() } else { v.to_js_string() };
+                    if d.contains("React error #156") { eprintln!("[throw156] recent={:?} msg={}", self.recent_switches, d.chars().take(30).collect::<String>()); }
+                }
+                let msg = if let Value::Obj(rc) = &v {
+                    let b = rc.borrow();
+                    if let Some(m) = b.props.get("message") {
+                        let name = b.props.get("name").map(|x| x.to_js_string()).unwrap_or_else(|| "Error".into());
+                        format!("{}: {}", name, m.to_js_string())
+                    } else {
+                        v.to_js_string()
+                    }
+                } else {
+                    v.to_js_string()
+                };
+                Err(msg)
+            }
             Stmt::If(c, t, e) => {
                 if self.eval(c, env)?.truthy() {
                     self.exec(t, env)
@@ -1842,15 +3321,18 @@ impl<'h> Interp<'h> {
                         break;
                     }
                     match self.exec(body, env)? {
-                        Flow::Break => break,
+                        Flow::Break(None) => break,
+                        Flow::Break(l) => return Ok(Flow::Break(l)),
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         _ => {}
                     }
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::For(init, cond, step, body) => {
-                let inner = Env::new(Some(env.clone()));
+            Stmt::For(is_var_init, init, cond, step, body) => {
+                // for (var ...) 的变量属于外层函数作用域，直接在外层作用域执行初始化；
+                // for (let/const ...) 的变量只在循环内可见，新建子作用域。
+                let inner = if *is_var_init { env.clone() } else { Env::new(Some(env.clone())) };
                 if let Some(i) = init {
                     self.exec(i, &inner)?;
                 }
@@ -1861,7 +3343,8 @@ impl<'h> Interp<'h> {
                         }
                     }
                     match self.exec(body, &inner)? {
-                        Flow::Break => break,
+                        Flow::Break(None) => break,
+                        Flow::Break(l) => return Ok(Flow::Break(l)),
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         _ => {}
                     }
@@ -1877,14 +3360,24 @@ impl<'h> Interp<'h> {
                 for item in items {
                     let inner = Env::new(Some(env.clone()));
                     if vars.len() == 1 {
-                        inner.declare(&vars[0], item);
-                    } else {
+                        if !vars[0].is_empty() {
+                            inner.declare(&vars[0], item);
+                        }
+                    } else if vars.len() == 2 && !vars.iter().any(|s| s.is_empty()) {
                         let (a, b) = split_pair(&item);
                         inner.declare(&vars[0], a);
                         inner.declare(&vars[1], b);
+                    } else {
+                        let parts = iterate(&item);
+                        for (i, v) in vars.iter().enumerate() {
+                            if !v.is_empty() {
+                                inner.declare(v, parts.get(i).cloned().unwrap_or(Value::Undef));
+                            }
+                        }
                     }
                     match self.exec(body, &inner)? {
-                        Flow::Break => break,
+                        Flow::Break(None) => break,
+                        Flow::Break(l) => return Ok(Flow::Break(l)),
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         _ => {}
                     }
@@ -1903,8 +3396,30 @@ impl<'h> Interp<'h> {
                 };
                 Ok(Flow::Return(v))
             }
-            Stmt::Break => Ok(Flow::Break),
+            Stmt::DoWhile(body, cond) => {
+                loop {
+                    match self.exec(body, env)? {
+                        Flow::Break(None) => break,
+                        Flow::Break(l) => return Ok(Flow::Break(l)),
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                    if !self.eval(cond, env)?.truthy() {
+                        break;
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Break(l) => Ok(Flow::Break(l.clone())),
             Stmt::Continue => Ok(Flow::Continue),
+            Stmt::Labeled(label, inner) => {
+                match self.exec(inner, env)? {
+                    Flow::Break(Some(l)) if l == *label => Ok(Flow::Normal),
+                    Flow::Break(Some(l)) => Ok(Flow::Break(Some(l))),
+                    Flow::Break(None) => Ok(Flow::Break(None)),
+                    other => Ok(other),
+                }
+            }
             Stmt::Expr(e) => {
                 self.eval(e, env)?;
                 Ok(Flow::Normal)
@@ -1931,36 +3446,118 @@ impl<'h> Interp<'h> {
             }),
             Expr::Array(items) => {
                 let mut h = HashMap::new();
-                for (i, it) in items.iter().enumerate() {
-                    let v = self.eval(it, env)?;
-                    h.insert(i.to_string(), v);
+                let mut idx = 0usize;
+                for it in items.iter() {
+                    if let Expr::Spread(inner) = it {
+                        let v = self.eval(inner, env)?;
+                        for x in iterate(&v) {
+                            h.insert(idx.to_string(), x);
+                            idx += 1;
+                        }
+                    } else {
+                        let v = self.eval(it, env)?;
+                        h.insert(idx.to_string(), v);
+                        idx += 1;
+                    }
                 }
-                h.insert("length".into(), Value::Num(items.len() as f64));
+                h.insert("length".into(), Value::Num(idx as f64));
                 Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr })))
+            }
+            Expr::Spread(inner) => self.eval(inner, env)?,
+            Expr::ObjectDyn(props) => {
+                let mut h = HashMap::new();
+                for (k, v) in props {
+                    let kv = self.eval(k, env)?.to_js_string();
+                    let val = self.eval(v, env)?;
+                    if kv.starts_with("__spread__") {
+                        if let Value::Obj(rc) = &val {
+                            for (sk, sv) in &rc.borrow().props {
+                                h.insert(sk.clone(), sv.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    h.insert(kv, val);
+                }
+                h.insert("length".into(), Value::Num(0.0));
+                let h = { let mut m = h; m.remove("length"); m };
+                Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain })))
             }
             Expr::Object(props) => {
                 let mut h = HashMap::new();
                 for (k, v) in props {
                     let val = self.eval(v, env)?;
+                    if k.starts_with("__spread__") {
+                        if let Value::Obj(rc) = &val {
+                            for (sk, sv) in &rc.borrow().props {
+                                h.insert(sk.clone(), sv.clone());
+                            }
+                        }
+                        continue;
+                    }
                     h.insert(k.clone(), val);
                 }
                 Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain })))
             }
-            Expr::FnExpr(name, params, body) => Value::Func(Rc::new(Func {
+            Expr::FnExpr(name, params, body, is_async) => Value::Func(Rc::new(Func {
                 name: name.clone().unwrap_or_else(|| "anonymous".into()),
                 params: params.clone(),
                 body: Some(body.clone()),
                 env: env.clone(),
                 native: None,
-                class: None,
-                is_async: false,
+                class: Some(ClassVal {
+                    proto: Rc::new(RefCell::new(Obj { props: HashMap::new(), kind: ObjKind::Plain })),
+                    statics: HashMap::new(),
+                    parent: None,
+                }),
+                is_async: *is_async,
+                props: std::cell::RefCell::new(HashMap::new()),
             })),
             Expr::Unary(op, inner) => {
+                if op == "delete" {
+                    if let Expr::Member(o, k) = &**inner {
+                        let ov = self.eval(o, env)?;
+                        let kv = self.eval(k, env)?;
+                        let key = kv.to_js_string();
+                        if let Value::Obj(rc) = &ov {
+                            let kind = rc.borrow().kind.clone();
+                            match kind {
+                                ObjKind::Plain => { rc.borrow_mut().props.remove(&key); }
+                                ObjKind::Arr => {
+                                    if key == "length" { return Ok(Value::Bool(false)); }
+                                    let mut ob = rc.borrow_mut();
+                                    ob.props.remove(&key);
+                                    if let Ok(idx) = key.parse::<usize>() {
+                                        let len = ob.props.get("length").map(|v| v.to_num() as usize).unwrap_or(0);
+                                        if idx < len {
+                                            for i in idx..len.saturating_sub(1) {
+                                                let nxt = ob.props.get(&(i + 1).to_string()).cloned().unwrap_or(Value::Undef);
+                                                if matches!(nxt, Value::Undef) { ob.props.remove(&i.to_string()); } else { ob.props.insert(i.to_string(), nxt); }
+                                            }
+                                            ob.props.remove(&(len - 1).to_string());
+                                            ob.props.insert("length".into(), Value::Num((len - 1) as f64));
+                                        }
+                                    }
+                                }
+                                ObjKind::Proxy(target, _) => { if let Value::Obj(trc) = target { trc.borrow_mut().props.remove(&key); } }
+                                _ => { rc.borrow_mut().props.remove(&key); }
+                            }
+                        }
+                        return Ok(Value::Bool(true));
+                    }
+                    if let Expr::Ident(_) = &**inner {
+                        return Ok(Value::Bool(true));
+                    }
+                    let _ = self.eval(inner, env)?;
+                    return Ok(Value::Bool(true));
+                }
                 let v = self.eval(inner, env)?;
                 match op.as_str() {
                     "!" => Value::Bool(!v.truthy()),
+                    "~" => Value::Num((!(v.to_num() as i64)) as f64),
                     "-" => Value::Num(-v.to_num()),
                     "+" => Value::Num(v.to_num()),
+                    "void" => Value::Undef,
                     "typeof" => Value::str(match &v {
                         Value::Undef => "undefined",
                         Value::Bool(_) => "boolean",
@@ -1980,6 +3577,12 @@ impl<'h> Interp<'h> {
                     } else {
                         self.eval(b, env)?
                     }
+                } else if op == "??" {
+                    if matches!(av, Value::Null | Value::Undef) {
+                        self.eval(b, env)?
+                    } else {
+                        av
+                    }
                 } else if av.truthy() {
                     av
                 } else {
@@ -1992,9 +3595,30 @@ impl<'h> Interp<'h> {
                 self.binop(op, av, bv)
             }
             Expr::Assign(op, target, value) => {
+                // JS 要求先求左值引用（包括对象与键的副作用），再求右值。
+                if let Expr::Member(oe, ke) = &**target {
+                    let ov = self.eval(oe, env)?;
+                    let key = self.eval(ke, env)?.to_js_string();
+                    let newv = if op == "=" {
+                        self.eval(value, env)?
+                    } else if op == "??=" {
+                        let cur = self.get_prop(&ov, &key);
+                        if matches!(cur, Value::Null | Value::Undef) { self.eval(value, env)? } else { cur }
+                    } else {
+                        let cur = self.get_prop(&ov, &key);
+                        let v = self.eval(value, env)?;
+                        let sym = &op[..op.len() - 1];
+                        self.binop(sym, cur, v)
+                    };
+                    self.set_prop(&ov, &key, newv.clone());
+                    return Ok(newv);
+                }
                 let v = self.eval(value, env)?;
                 let newv = if op == "=" {
                     v
+                } else if op == "??=" {
+                    let cur = self.eval(target, env)?;
+                    if matches!(cur, Value::Null | Value::Undef) { v } else { cur }
                 } else {
                     let cur = self.eval(target, env)?;
                     let sym = &op[..op.len() - 1];
@@ -2014,6 +3638,36 @@ impl<'h> Interp<'h> {
                 let k = self.eval(key, env)?;
                 self.get_prop(&o, &k.to_js_string())
             }
+            Expr::OptMember(obj, key) => {
+                let o = self.eval(obj, env)?;
+                if matches!(o, Value::Null | Value::Undef) {
+                    Value::Undef
+                } else {
+                    let k = self.eval(key, env)?;
+                    self.get_prop(&o, &k.to_js_string())
+                }
+            }
+            Expr::OptCall(callee, args) => {
+                let f = match &**callee {
+                    Expr::Member(o, k) | Expr::OptMember(o, k) => {
+                        let ov = self.eval(o, env)?;
+                        if matches!(ov, Value::Null | Value::Undef) {
+                            return Ok(Value::Undef);
+                        }
+                        let kv = self.eval(k, env)?;
+                        self.get_prop(&ov, &kv.to_js_string())
+                    }
+                    _ => self.eval(callee, env)?,
+                };
+                if matches!(f, Value::Null | Value::Undef) {
+                    return Ok(Value::Undef);
+                }
+                let av = self.eval_args(args, env)?;
+                let saved = self.this_val.take();
+                let r = self.call_value(f, av)?;
+                self.this_val = saved;
+                r
+            }
             Expr::Call(callee, args) => {
                 // this 绑定：obj.method(...) 时 this 指向 obj
                 let (func, this) = match &**callee {
@@ -2029,29 +3683,96 @@ impl<'h> Interp<'h> {
                     }
                     _ => (self.eval(callee, env)?, None),
                 };
-                let mut av = Vec::with_capacity(args.len());
-                for a in args {
-                    av.push(self.eval(a, env)?);
+                let av = self.eval_args(args, env)?;
+                if std::env::var("PRISM_TRACE_REQ").is_ok() {
+                    let cs = format!("{:?}", callee);
+                    if cs.contains("Str(\"r\")") || cs.contains("Str(\"L\")") || cs.contains("Str(\"l\")") {
+                        let vals: Vec<String> = av.iter().map(|v| v.to_js_string().chars().take(90).collect()).collect();
+                        eprintln!("[js:reqcall] {} args={:?}", &cs[..cs.len().min(160)], vals);
+                    }
                 }
                 let saved = self.this_val.take();
                 self.this_val = this;
-                let r = self.call_value(func, av)?;
+                let cname = format!("{:?}", callee);
+                self.call_stack.push(cname.chars().take(40).collect());
+                let r = self.call_value(func, av);
+                self.call_stack.pop();
                 self.this_val = saved;
-                r
+                r?
             }
             Expr::New(callee, args) => {
                 let f = self.eval(callee, env)?;
-                let mut av = Vec::with_capacity(args.len());
-                for a in args {
-                    av.push(self.eval(a, env)?);
-                }
-                self.construct(f, av)?
+                let av = self.eval_args(args, env)?;
+                self.construct(f, av).map_err(|e| format!("new {:?}: {}", callee, e))?
             }
             Expr::Await(inner) => {
                 let v = self.eval(inner, env)?;
-                // await 会让出控制权：先把已排队的微任务跑完，再取 Promise 的值
+                // 先把已排队的微任务跑完
                 if matches!(&v, Value::Obj(o) if matches!(o.borrow().kind, ObjKind::Plain)) {
                     self.drain_microtasks();
+                }
+                // thenable（例如 React Flight 的 chunk 对象）：按 Promise 规范调用它的 then(resolve, reject)
+                let then = self.get_prop(&v, "then");
+                if let Value::Func(_) = then {
+                    let p = self.make_deferred_promise();
+                    let resolve = self.make_settler(p.clone(), false);
+                    let reject = self.make_settler(p.clone(), true);
+                    if std::env::var("PRISM_JS_TRACE").is_ok() {
+                        let desc = if let Value::Obj(o) = &v {
+                            let b = o.borrow();
+                            let mut ks: Vec<String> = b.props.keys().filter(|k| !k.starts_with("__")).cloned().collect();
+                            ks.sort();
+                            let vt = match b.props.get("value") { Some(Value::Str(x)) => format!("str(len={}) {}", x.chars().count(), x.chars().take(50).collect::<String>()), Some(Value::Num(n))=>format!("num({n})"), Some(Value::Null)=>"null".into(), Some(Value::Obj(_))=>"obj".into(), Some(Value::Undef)|None=>"undef".into(), Some(Value::Bool(v))=>format!("bool({v})"), Some(Value::Func(_))=>"func".into() };
+                            format!("keys={:?} status={:?} value={}", ks, b.props.get("status"), vt)
+                        } else { "nonobj".into() };
+                        eprintln!("[js:await:pre] {} v={}", desc, v.to_display().chars().take(120).collect::<String>());
+                    }
+                    let saved = self.this_val.take();
+                    self.this_val = Some(v.clone());
+                    let r = self.call_value(then, vec![resolve, reject]);
+                    self.this_val = saved;
+                    if std::env::var("PRISM_JS_TRACE").is_ok() {
+                        if let Value::Obj(o) = &v {
+                            let b = o.borrow();
+                            eprintln!("[js:await:post-then] status={:?} value_type={:?} reason_type={:?} err={:?}",
+                                b.props.get("status"),
+                                b.props.get("value").map(|x| match x { Value::Undef=>"undef", Value::Null=>"null", Value::Bool(_)=>"bool", Value::Num(_)=>"num", Value::Str(_)=>"str", Value::Obj(_)=>"obj", Value::Func(_)=>"func" }),
+                                b.props.get("reason").map(|x| match x { Value::Undef=>"undef", Value::Null=>"null", Value::Bool(_)=>"bool", Value::Num(_)=>"num", Value::Str(_)=>"str", Value::Obj(_)=>"obj", Value::Func(_)=>"func" }),
+                                r.as_ref().err());
+                            if let Some(Value::Obj(oo)) = b.props.get("value") {
+                                let bb=oo.borrow(); let mut ks:Vec<String>=bb.props.keys().filter(|k| !k.starts_with("__")).cloned().collect(); ks.sort();
+                                eprintln!("[js:await:post-then] value keys={:?} len={:?}", ks, bb.props.get("length"));
+                            }
+                        }
+                    }
+                    if let Err(e) = r {
+                        if let Value::Obj(o) = &p {
+                            let mut b = o.borrow_mut();
+                            b.props.insert("__settled".into(), Value::Bool(true));
+                            b.props.insert("__value".into(), Value::str(e));
+                            b.props.insert("__rejected".into(), Value::Bool(true));
+                        }
+                    }
+                    // 让微任务把流式数据解析完（React 的 chunk 解析是在 then 的回调里推进的）
+                    let before = self.micro.len();
+                    for _ in 0..64 {
+                        let settled = matches!(&p, Value::Obj(o) if matches!(o.borrow().props.get("__settled"), Some(Value::Bool(true))));
+                        if settled { break; }
+                        if self.micro.is_empty() { break; }
+                        self.drain_microtasks();
+                    }
+                    if std::env::var("PRISM_JS_TRACE").is_ok() {
+                        let settled = matches!(&p, Value::Obj(o) if matches!(o.borrow().props.get("__settled"), Some(Value::Bool(true))));
+                        let out = unwrap_promise(&p);
+                        let extra = if let Value::Obj(o) = &out {
+                            let b = o.borrow();
+                            let mut ks: Vec<String> = b.props.keys().filter(|k| !k.starts_with("__")).cloned().collect();
+                            ks.sort();
+                            format!(" keys={:?} len={:?}", ks, b.props.get("length"))
+                        } else { String::new() };
+                        eprintln!("[js:await] thenable micro_before={} settled={} out={} {}", before, settled, out.to_display().chars().take(160).collect::<String>(), extra);
+                    }
+                    return Ok(unwrap_promise(&p));
                 }
                 unwrap_promise(&v)
             }
@@ -2077,7 +3798,8 @@ impl<'h> Interp<'h> {
     fn binop(&mut self, op: &str, a: Value, b: Value) -> Value {
         if op == "in" {
             let hit = match (&a, &b) {
-                (Value::Str(k), Value::Obj(rc)) => rc.borrow().props.contains_key(&**k),
+                (Value::Str(k), Value::Obj(rc)) => Self::props_has_key(&rc.borrow().props, &**k),
+                (Value::Str(k), Value::Func(f)) => Self::props_has_key(&f.props.borrow(), &**k),
                 _ => false,
             };
             return Value::Bool(hit);
@@ -2113,6 +3835,7 @@ impl<'h> Interp<'h> {
             return Value::Bool(hit);
         }
         match op {
+            "," => b,
             "+" => {
                 if matches!(a, Value::Str(_)) || matches!(b, Value::Str(_)) {
                     Value::str(format!("{}{}", a.to_js_string(), b.to_js_string()))
@@ -2120,6 +3843,12 @@ impl<'h> Interp<'h> {
                     Value::Num(a.to_num() + b.to_num())
                 }
             }
+            "&" => Value::Num(((a.to_num() as i64) & (b.to_num() as i64)) as f64),
+            "|" => Value::Num(((a.to_num() as i64) | (b.to_num() as i64)) as f64),
+            "^" => Value::Num(((a.to_num() as i64) ^ (b.to_num() as i64)) as f64),
+            "<<" => Value::Num(((a.to_num() as i64) << ((b.to_num() as i64) & 63)) as f64),
+            ">>" => Value::Num(((a.to_num() as i64) >> ((b.to_num() as i64) & 63)) as f64),
+            ">>>" => Value::Num((((a.to_num() as i64 as u64) >> ((b.to_num() as i64) & 63)) as i64) as f64),
             "-" => Value::Num(a.to_num() - b.to_num()),
             "*" => Value::Num(a.to_num() * b.to_num()),
             "/" => Value::Num(a.to_num() / b.to_num()),
@@ -2180,28 +3909,236 @@ impl<'h> Interp<'h> {
     fn get_prop(&mut self, o: &Value, key: &str) -> Value {
         match o {
             Value::Obj(rc) => {
+                if Rc::ptr_eq(rc, &self.window_obj) {
+                    if let Some(v) = self.globals.get(key) { return v; }
+                    return rc.borrow().props.get(key).cloned().unwrap_or(Value::Undef);
+                }
                 let kind = rc.borrow().kind.clone();
+                // 类型化数组 / ArrayBuffer 的共享属性
+                if let ObjKind::Plain = &kind {
+                    let marker = rc.borrow().props.get("__typed").cloned();
+                    if let Some(Value::Str(t)) = marker {
+                        let width: usize = match &**t {
+                            "i8" | "u8" | "u8c" => 1,
+                            "i16" | "u16" => 2,
+                            "i32" | "u32" | "f32" => 4,
+                            _ => 8,
+                        };
+                        let len = rc.borrow().props.get("length").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                        match key {
+                            "byteLength" | "length" => return Value::Num(len as f64),
+                            "byteOffset" => return Value::Num(0.0),
+                            "BYTES_PER_ELEMENT" => return Value::Num(width as f64),
+                            "buffer" => {
+                                let mut h = HashMap::new();
+                                for i in 0..len {
+                                    let v = rc.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Num(0.0));
+                                    h.insert(i.to_string(), v);
+                                }
+                                h.insert("byteLength".into(), Value::Num((len * width) as f64));
+                                h.insert("length".into(), Value::Num((len * width) as f64));
+                                h.insert("__arrayBuffer".into(), Value::Bool(true));
+                                return Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain })));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if rc.borrow().props.get("__arrayBuffer").is_some() {
+                        if key == "byteLength" || key == "length" {
+                            let n = rc.borrow().props.get("byteLength").cloned().unwrap_or(Value::Num(0.0));
+                            return n;
+                        }
+                    }
+                }
                 match kind {
                     ObjKind::Element(id) => match key {
                         "getContext" if self.host.tag(id) == "canvas" => self.native("canvas.getContext", 1),
                         "style" => self.make_obj(ObjKind::Style(id)),
                         "classList" => self.make_obj(ObjKind::Classes(id)),
+                        "nodeType" => Value::Num(self.host.node_type(id) as f64),
+                        "nodeName" => Value::str(self.host.node_name(id)),
+                        "tagName" => {
+                            let n = self.host.node_name(id);
+                            if n.starts_with('#') { Value::Undef } else { Value::str(n) }
+                        }
+                        "localName" => Value::str(self.host.tag(id).to_lowercase()),
+                        "nodeValue" | "data" => {
+                            if self.host.node_type(id) == 1 { Value::Null }
+                            else { Value::str(self.host.node_value(id)) }
+                        }
+                        "value" if matches!(self.host.tag(id).as_str(), "input" | "textarea" | "select") => {
+                            if let Some(v) = self.host.get_attr(id, "value") { Value::str(v) }
+                            else if self.host.tag(id) == "textarea" { Value::str(self.host.get_text(id)) }
+                            else { Value::str("") }
+                        }
+                        "checked" if self.host.tag(id) == "input" => {
+                            Value::Bool(self.host.get_attr(id, "checked").is_some())
+                        }
+                        "files" if self.host.tag(id) == "input" => {
+                            // FileList：0 或 1 个用户选择的文件（路径由会话层的文件选择器写入）
+                            let mut h = HashMap::new();
+                            if let Some(path) = self.host.get_attr(id, "data-prism-file") {
+                                let p = std::path::Path::new(&path);
+                                let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                                let meta = std::fs::metadata(p).ok();
+                                let size = meta.as_ref().map(|m| m.len() as f64).unwrap_or(0.0);
+                                let mut fh = HashMap::new();
+                                fh.insert("name".into(), Value::str(name));
+                                fh.insert("size".into(), Value::Num(size));
+                                fh.insert("type".into(), Value::str("application/octet-stream"));
+                                fh.insert("__path".into(), Value::str(path));
+                                let fobj = Value::Obj(Rc::new(RefCell::new(Obj { props: fh, kind: ObjKind::Plain })));
+                                h.insert("0".into(), fobj);
+                                h.insert("length".into(), Value::Num(1.0));
+                            } else {
+                                h.insert("length".into(), Value::Num(0.0));
+                            }
+                            Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr })))
+                        }
                         "textContent" | "innerText" => Value::str(self.host.get_text(id)),
-                        "innerHTML" => Value::str(self.host.get_text(id)),
-                        "tagName" => Value::str(self.host.tag(id).to_uppercase()),
+                        "innerHTML" => Value::str(self.host.inner_html(id)),
+                        "outerHTML" => {
+                            let mut out = String::new();
+                            let mut tmp = String::new();
+                            let _ = &mut tmp;
+                            out.push_str(&self.host.inner_html(id));
+                            Value::str(out)
+                        }
+                        "content" if self.host.tag(id) == "template" => {
+                            let frag = self.host.create_fragment();
+                            for c in self.host.child_nodes(id) {
+                                let nc = self.host.clone_dom(c, true);
+                                if nc != usize::MAX { self.host.append_child(frag, nc); }
+                            }
+                            self.element(frag)
+                        }
+                        "shadowRoot" => {
+                            match self.shadows.get(&id).cloned() {
+                                Some((cid, true)) => self.element(cid),
+                                _ => Value::Null,
+                            }
+                        }
+                        "attachShadow" => self.native("element.attachShadow", 1),
+                        "cloneNode" => self.native("element.cloneNode", 1),
+                        "matches" => self.native("element.matches", 1),
+                        "closest" => self.native("element.closest", 1),
+                        "replaceWith" => self.native("element.replaceWith", 1),
+                        "prepend" => self.native("element.prepend", 1),
+                        "before" => self.native("element.before", 1),
+                        "after" => self.native("element.after", 1),
+                        "getRootNode" => self.native("element.getRootNode", 0),
+                        "hasChildNodes" => Value::Bool(!self.host.child_nodes(id).is_empty()),
+                        "className" => Value::str(self.host.get_attr(id, "class").unwrap_or_default()),
                         "id" => Value::str(self.host.get_attr(id, "id").unwrap_or_default()),
+                        "firstChild" => {
+                            let c = self.host.child_nodes(id).first().copied();
+                            c.map(|c| self.element(c)).unwrap_or(Value::Null)
+                        }
+                        "lastChild" => {
+                            let c = self.host.child_nodes(id).last().copied();
+                            c.map(|c| self.element(c)).unwrap_or(Value::Null)
+                        }
+                        "firstElementChild" => {
+                            let c = self.host.child_nodes(id).into_iter().find(|c| self.host.node_type(*c) == 1);
+                            c.map(|c| self.element(c)).unwrap_or(Value::Null)
+                        }
+                        "nextSibling" => {
+                            let c = self.host.next_sibling(id);
+                            c.map(|c| self.element(c)).unwrap_or(Value::Null)
+                        }
+                        "previousSibling" => {
+                            let c = self.host.prev_sibling(id);
+                            c.map(|c| self.element(c)).unwrap_or(Value::Null)
+                        }
+                        "parentNode" | "parentElement" => {
+                            let p = self.host.parent_node(id);
+                            match p {
+                                Some(pid) if pid != 0 => self.element(pid),
+                                _ => Value::Null,
+                            }
+                        }
+                        "childNodes" | "children" => {
+                            let all = self.host.child_nodes(id);
+                            let only_elem = key == "children";
+                            let mut h = HashMap::new();
+                            let mut n = 0usize;
+                            for c in all {
+                                if only_elem && self.host.node_type(c) != 1 { continue; }
+                                h.insert(n.to_string(), self.element(c));
+                                n += 1;
+                            }
+                            h.insert("length".into(), Value::Num(n as f64));
+                            Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr })))
+                        }
+                        "ownerDocument" => self.globals.get("document").unwrap_or(Value::Undef),
+                        "isConnected" => Value::Bool(true),
                         "dataset" => self.make_obj(ObjKind::Plain),
                         "addEventListener" => self.native("element.addEventListener", 2),
+                        "removeEventListener" => self.native("element.removeEventListener", 2),
                         "getAttribute" => self.native("element.getAttribute", 1),
+                        "getAttributeNS" => self.native("element.getAttribute", 2),
                         "setAttribute" => self.native("element.setAttribute", 2),
-                        "appendChild" | "append" => self.native("element.append", 1),
+                        "setAttributeNS" => self.native("element.setAttributeNS", 3),
+                        "removeAttribute" => self.native("element.removeAttribute", 1),
+                        "hasAttribute" => self.native("element.hasAttribute", 1),
+                        "appendChild" => self.native("element.appendChild", 1),
+                        "insertBefore" => self.native("element.insertBefore", 2),
+                        "removeChild" => self.native("element.removeChild", 1),
+                        "replaceChild" => self.native("element.replaceChild", 2),
+                        "append" => self.native("element.append", 1),
                         "remove" => self.native("element.remove", 0),
-                        "querySelector" => self.native("document.querySelector", 1),
-                        "querySelectorAll" => self.native("document.querySelectorAll", 1),
-                        "children" | "firstChild" => Value::Undef,
+                        "contains" => self.native("element.contains", 1),
+                        "getBoundingClientRect" => self.native("element.rect", 0),
+                        "focus" | "blur" | "click" | "scrollIntoView" => self.native("element.noop", 0),
+                        "querySelector" => self.native("element.querySelector", 1),
+                        "querySelectorAll" => self.native("element.querySelectorAll", 1),
+                        "getElementsByTagName" => self.native("document.getElementsByTagName", 1),
+                        "getElementsByClassName" => self.native("document.getElementsByClassName", 1),
                         _ => {
+                            // 1) 自有属性
                             let p = rc.borrow().props.get(key).cloned();
-                            p.unwrap_or(Value::Undef)
+                            if let Some(p) = p { return p; }
+                            // 2) 自定义元素类方法 / getter：沿 __proto__ 链找
+                            let mut cur = rc.clone();
+                            for _ in 0..32 {
+                                let (val, getter, next) = {
+                                    let b = cur.borrow();
+                                    (
+                                        b.props.get(key).cloned(),
+                                        b.props.get(&format!("__get__{}", key)).cloned(),
+                                        b.props.get("__proto__").cloned(),
+                                    )
+                                };
+                                if let Some(v) = val { return v; }
+                                if let Some(Value::Func(_)) = &getter {
+                                    let saved = self.this_val.take();
+                                    self.this_val = Some(o.clone());
+                                    let r = self.call_value(getter.unwrap(), Vec::new());
+                                    self.this_val = saved;
+                                    return r.unwrap_or(Value::Undef);
+                                }
+                                match next {
+                                    Some(Value::Obj(n)) => cur = n,
+                                    _ => break,
+                                }
+                            }
+                            // 3) DOM 属性镜像
+                            if self.host.node_type(id) == 1 {
+                                let attr_name = match key {
+                                    "crossOrigin" => "crossorigin",
+                                    "itemProp" => "itemprop",
+                                    "tabIndex" => "tabindex",
+                                    "htmlFor" => "for",
+                                    "className" => "class",
+                                    _ => key,
+                                };
+                                if let Some(v) = self.host.get_attr(id, attr_name) { return Value::str(v); }
+                                let lower = key.to_ascii_lowercase();
+                                if lower != key {
+                                    if let Some(v) = self.host.get_attr(id, &lower) { return Value::str(v); }
+                                }
+                            }
+                            Value::Undef
                         }
                     },
                     ObjKind::Style(id) => match key {
@@ -2229,23 +4166,85 @@ impl<'h> Interp<'h> {
                             "sqrt" => "Math.sqrt",
                             "pow" => "Math.pow",
                             "random" => "Math.random",
+                            "log" => "Math.log",
+                            "log2" => "Math.log2",
+                            "log10" => "Math.log10",
+                            "exp" => "Math.exp",
+                            "clz32" => "Math.clz32",
+                            "imul" => "Math.imul",
+                            "sign" => "Math.sign",
+                            "trunc" => "Math.trunc",
+                            "sin" => "Math.sin",
+                            "cos" => "Math.cos",
+                            "tan" => "Math.tan",
+                            "atan2" => "Math.atan2",
+                            "hypot" => "Math.hypot",
+                            "PI" => return Value::Num(std::f64::consts::PI),
+                            "E" => return Value::Num(std::f64::consts::E),
+                            "LN2" => return Value::Num(std::f64::consts::LN_2),
+                            "LN10" => return Value::Num(std::f64::consts::LN_10),
+                            "SQRT2" => return Value::Num(std::f64::consts::SQRT_2),
                             _ => return Value::Undef,
                         };
                         self.native(id, 1)
                     }
                     ObjKind::Document => match key {
+                        "nodeType" => Value::Num(9.0),
+                        "nodeName" => Value::str("#document"),
+                        "ownerDocument" => Value::Null,
+                        "currentScript" => {
+                            if let Some(url) = self.current_script.clone() {
+                                let ga = self.native("currentScript.getAttribute", 1);
+                                return self.make_obj_with(ObjKind::Plain, vec![
+                                    ("src", Value::str(url)),
+                                    ("getAttribute", ga),
+                                ]);
+                            }
+                            return Value::Null;
+                        }
+                        "cookie" => {
+                            let url = PAGE_URL.with(|p| p.borrow().clone()).unwrap_or_default();
+                            Value::str(crate::net::document_cookie_get(&url))
+                        }
                         "querySelector" => self.native("document.querySelector", 1),
                         "querySelectorAll" => self.native("document.querySelectorAll", 1),
                         "getElementById" => self.native("document.getElementById", 1),
-                        "getElementsByTagName" | "getElementsByClassName" => {
-                            self.native("document.querySelectorAll", 1)
-                        }
+                        "getElementsByTagName" => self.native("document.getElementsByTagName", 1),
+                        "getElementsByClassName" => self.native("document.getElementsByClassName", 1),
                         "addEventListener" => self.native("document.addEventListener", 2),
-                        "body" => Value::Obj(Rc::new(RefCell::new(Obj {
-                            props: HashMap::new(),
-                            kind: ObjKind::Element(usize::MAX),
-                        }))),
-                        _ => Value::Undef,
+                        "readyState" => Value::str(self.ready_state.clone()),
+                        "visibilityState" => Value::str("visible"),
+                        "body" => { let id = self.host.body_node(); self.element(id) }
+                        "head" => { let id = self.host.head_node(); self.element(id) }
+                        "documentElement" => { let id = self.host.html_node(); self.element(id) }
+                        "activeElement" => { let id = self.host.body_node(); self.element(id) }
+                        "defaultView" | "parentWindow" => self.globals.get("window").unwrap_or(Value::Undef),
+                        "contains" => self.native("element.contains", 1),
+                        "createElement" => self.native("document.createElement", 1),
+                        "createElementNS" => self.native("document.createElementNS", 2),
+                        "createTextNode" => self.native("document.createTextNode", 1),
+                        "createComment" => self.native("document.createComment", 1),
+                        "createDocumentFragment" => self.native("document.createDocumentFragment", 0),
+                        "importNode" => self.native("document.importNode", 2),
+                        "createEvent" => self.native("Event.ctor", 1),
+                        "childNodes" | "children" => {
+                            let all = self.host.child_nodes(0);
+                            let mut h = HashMap::new();
+                            for (i, c) in all.iter().enumerate() { h.insert(i.to_string(), self.element(*c)); }
+                            h.insert("length".into(), Value::Num(all.len() as f64));
+                            Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr })))
+                        }
+                        "firstChild" => {
+                            let c = self.host.child_nodes(0).first().copied();
+                            c.map(|c| self.element(c)).unwrap_or(Value::Null)
+                        }
+                        _ => {
+                            let p = rc.borrow().props.get(key).cloned();
+                            if std::env::var("PRISM_JS_TRACE").is_ok() && key.starts_with("__react") {
+                                eprintln!("[doc:get] key={} hit={}", &key[..key.len().min(24)], p.is_some());
+                            }
+                            p.unwrap_or(Value::Undef)
+                        }
                     },
                     ObjKind::Arr => {
                         if key == "length" {
@@ -2255,8 +4254,41 @@ impl<'h> Interp<'h> {
                         if key == "push" {
                             return self.native("array.push", 1);
                         }
-                        if key == "join" {
-                            return self.native("array.join", 1);
+                        let meth = match key {
+                            "join" => Some(("array.join", 1)),
+                            "map" => Some(("array.map", 1)),
+                            "filter" => Some(("array.filter", 1)),
+                            "forEach" => Some(("array.forEach", 1)),
+                            "reduce" => Some(("array.reduce", 2)),
+                            "reduceRight" => Some(("array.reduceRight", 2)),
+                            "some" => Some(("array.some", 1)),
+                            "every" => Some(("array.every", 1)),
+                            "find" => Some(("array.find", 1)),
+                            "findIndex" => Some(("array.findIndex", 1)),
+                            "findLast" => Some(("array.findLast", 1)),
+                            "includes" => Some(("array.includes", 1)),
+                            "indexOf" => Some(("array.indexOf", 1)),
+                            "lastIndexOf" => Some(("array.lastIndexOf", 1)),
+                            "slice" => Some(("array.slice", 2)),
+                            "splice" => Some(("array.splice", 2)),
+                            "concat" => Some(("array.concat", 1)),
+                            "reverse" => Some(("array.reverse", 0)),
+                            "sort" => Some(("array.sort", 1)),
+                            "shift" => Some(("array.shift", 0)),
+                            "unshift" => Some(("array.unshift", 1)),
+                            "pop" => Some(("array.pop", 0)),
+                            "flat" => Some(("array.flat", 1)),
+                            "flatMap" => Some(("array.flatMap", 1)),
+                            "fill" => Some(("array.fill", 1)),
+                            "at" => Some(("array.at", 1)),
+                            "keys" => Some(("array.keys", 0)),
+                            "values" => Some(("array.values", 0)),
+                            "entries" => Some(("array.entries", 0)),
+                            "toString" => Some(("array.toString", 0)),
+                            _ => None,
+                        };
+                        if let Some((n, arity)) = meth {
+                            return self.native(n, arity);
                         }
                         if let Ok(i) = key.parse::<usize>() {
                             let v = rc.borrow().props.get(&i.to_string()).cloned();
@@ -2333,19 +4365,36 @@ impl<'h> Interp<'h> {
                         // 顺着 __proto__ 链找属性（class 实例的方法都挂在原型上）
                         let mut cur = rc.clone();
                         for _ in 0..32 {
-                            let (val, next) = {
+                            let (val, getter, next) = {
                                 let b = cur.borrow();
                                 (
                                     b.props.get(key).cloned(),
+                                    b.props.get(&format!("__get__{}", key)).cloned(),
                                     b.props.get("__proto__").cloned(),
                                 )
                             };
                             if let Some(v) = val {
                                 return v;
                             }
+                            if let Some(Value::Func(_)) = &getter {
+                                let saved = self.this_val.take();
+                                self.this_val = Some(Value::Obj(cur.clone()));
+                                let r = self.call_value(getter.unwrap(), Vec::new());
+                                self.this_val = saved;
+                                return r.unwrap_or(Value::Undef);
+                            }
                             match next {
                                 Some(Value::Obj(n)) => cur = n,
-                                _ => return Value::Undef,
+                                _ => {
+                                    return match key {
+                                        "hasOwnProperty" => self.native("object.hasOwnProperty", 1),
+                                        "toString" => self.native("object.toString", 0),
+                                        "valueOf" => self.native("object.valueOf", 0),
+                                        "isPrototypeOf" => self.native("object.isPrototypeOf", 1),
+                                        "propertyIsEnumerable" => self.native("object.propertyIsEnumerable", 1),
+                                        _ => Value::Undef,
+                                    };
+                                }
                             }
                         }
                         Value::Undef
@@ -2353,6 +4402,23 @@ impl<'h> Interp<'h> {
                 }
             }
             Value::Func(fun) => match key {
+                _ if fun.props.borrow().contains_key(key) => {
+                    fun.props.borrow().get(key).cloned().unwrap_or(Value::Undef)
+                }
+                _ if fun.props.borrow().contains_key(&format!("__get__{key}")) => {
+                    let getter = fun.props.borrow().get(&format!("__get__{key}")).cloned();
+                    if let Some(Value::Func(_)) = getter {
+                        let saved = self.this_val.take();
+                        self.this_val = Some(o.clone());
+                        let r = self.call_value(getter.unwrap(), Vec::new());
+                        self.this_val = saved;
+                        return r.unwrap_or(Value::Undef);
+                    }
+                    Value::Undef
+                }
+                "prototype" if fun.native == Some("Function.ctor") => {
+                    return self.native("Function.proto", 0);
+                }
                 _ if fun
                     .class
                     .as_ref()
@@ -2372,6 +4438,7 @@ impl<'h> Interp<'h> {
                 "name" => Value::str(fun.name.clone()),
                 "call" => self.native("func.call", 1),
                 "apply" => self.native("func.apply", 2),
+                "bind" => self.native("func.bind", 1),
                 _ => {
                     if let Some(c) = &fun.class {
                         if let Some(v) = c.statics.get(key) {
@@ -2381,8 +4448,32 @@ impl<'h> Interp<'h> {
                     Value::Undef
                 }
             },
+            Value::Num(n) => match key {
+                "toString" => self.native("num.toString", 1),
+                "toFixed" => self.native("num.toFixed", 1),
+                "toPrecision" => self.native("num.toPrecision", 1),
+                "valueOf" => self.native("num.valueOf", 0),
+                "toLocaleString" => self.native("num.toString", 1),
+                _ => Value::Undef,
+            },
             Value::Str(s) => match key {
                 "length" => Value::Num(s.chars().count() as f64),
+                k if k.parse::<usize>().is_ok() => {
+                    let i = k.parse::<usize>().unwrap_or(0);
+                    return Value::str(s.chars().nth(i).map(|c| c.to_string()).unwrap_or_default());
+                }
+                "charAt" => self.native("string.charAt", 1),
+                "charCodeAt" => self.native("string.charCodeAt", 1),
+                "substring" => self.native("string.substring", 2),
+                "substr" => self.native("string.substr", 2),
+                "charCode" => self.native("string.charCodeAt", 1),
+                "lastIndexOf" => self.native("string.lastIndexOf", 1),
+                "concat" => self.native("string.concat", 1),
+                "trimStart" | "trimLeft" => self.native("string.trimStart", 0),
+                "trimEnd" | "trimRight" => self.native("string.trimEnd", 0),
+                "padEnd" => self.native("string.padEnd", 2),
+                "localeCompare" => self.native("string.localeCompare", 1),
+                "normalize" => self.native("string.trim", 0),
                 "toUpperCase" => self.native("string.toUpperCase", 0),
                 "toLowerCase" => self.native("string.toLowerCase", 0),
                 "trim" => self.native("string.trim", 0),
@@ -2410,7 +4501,16 @@ impl<'h> Interp<'h> {
     }
 
     fn set_prop(&mut self, o: &Value, key: &str, v: Value) {
+        if let Value::Func(fun) = o {
+            fun.props.borrow_mut().insert(key.to_string(), v);
+            return;
+        }
         if let Value::Obj(rc) = o {
+            if Rc::ptr_eq(rc, &self.window_obj) {
+                if matches!(key, "window" | "self" | "globalThis") { return; }
+                if self.globals.get(key).is_some() { self.globals.set(key, v); } else { self.globals.declare(key, v); }
+                return;
+            }
             let kind = rc.borrow().kind.clone();
             match kind {
                 ObjKind::Proxy(ref target, ref handler) => {
@@ -2438,19 +4538,68 @@ impl<'h> Interp<'h> {
                     self.set_prop(target, key, v);
                     return;
                 }
-                ObjKind::Element(id) => match key {
-                    "textContent" | "innerText" => self.host.set_text(id, &v.to_js_string()),
-                    "innerHTML" => self.host.set_html(id, &v.to_js_string()),
-                    "id" => self.host.set_attr(id, "id", &v.to_js_string()),
-                    "className" => self.host.set_attr(id, "class", &v.to_js_string()),
-                    _ => {
-                        rc.borrow_mut().props.insert(key.to_string(), v);
+                ObjKind::Element(id) => {
+                    match key {
+                        "nodeValue" | "data" => {
+                            self.host.set_node_value(id, &v.to_js_string());
+                            self.queue_mutation("characterData", id, Vec::new(), Vec::new(), None);
+                        }
+                        "textContent" | "innerText" => {
+                            let old_kids = self.host.child_nodes(id);
+                            self.host.set_text(id, &v.to_js_string());
+                            let new_kids = self.host.child_nodes(id);
+                            self.queue_mutation("childList", id, new_kids, old_kids, None);
+                        }
+                        "innerHTML" => {
+                            let old_kids = self.host.child_nodes(id);
+                            self.host.set_html(id, &v.to_js_string());
+                            let new_kids = self.host.child_nodes(id);
+                            self.queue_mutation("childList", id, new_kids, old_kids, None);
+                        }
+                        "id" => {
+                            self.host.set_attr(id, "id", &v.to_js_string());
+                            self.queue_mutation("attributes", id, Vec::new(), Vec::new(), Some("id"));
+                        }
+                        "className" => {
+                            self.host.set_attr(id, "class", &v.to_js_string());
+                            self.queue_mutation("attributes", id, Vec::new(), Vec::new(), Some("class"));
+                        }
+                        "style" => {
+                            self.host.set_attr(id, "style", &v.to_js_string());
+                            self.queue_mutation("attributes", id, Vec::new(), Vec::new(), Some("style"));
+                        }
+                        _ => {
+                            if std::env::var("PRISM_JS_TRACE").is_ok() && key.starts_with("__react") && self.ops % 1 == 0 {
+                                eprintln!("[expando:set] node={id} key={}", &key[..key.len().min(22)]);
+                            }
+                            if self.host.node_type(id) == 1 {
+                                // 常见属性镜像到 DOM，便于 getAttribute / 排版 / 序列化读到
+                                match key {
+                                    "href" | "src" | "title" | "value" | "name" | "type" | "rel" | "target" | "placeholder" | "disabled" | "checked" | "selected" | "hidden" | "tabIndex" => {
+                                        let sv = match &v { Value::Bool(b) => b.to_string(), _ => v.to_js_string() };
+                                        self.host.set_attr(id, key, &sv);
+                                        self.queue_mutation("attributes", id, Vec::new(), Vec::new(), Some(key));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            rc.borrow_mut().props.insert(key.to_string(), v);
+                        }
                     }
                 },
+                ObjKind::Document => {
+                    if key == "cookie" {
+                        let url = PAGE_URL.with(|p| p.borrow().clone()).unwrap_or_default();
+                        crate::net::document_cookie_set(&url, &v.to_js_string());
+                    } else {
+                        rc.borrow_mut().props.insert(key.to_string(), v);
+                    }
+                }
                 ObjKind::Style(id) => {
                     let prop = camel_to_kebab(key);
                     let val = v.to_js_string();
                     self.host.style_set(id, &prop, &val);
+                    self.queue_mutation("attributes", id, Vec::new(), Vec::new(), Some("style"));
                 }
                 ObjKind::Arr => {
                     if key == "length" {
@@ -2478,7 +4627,18 @@ impl<'h> Interp<'h> {
                     rc.borrow_mut().props.insert(key.to_string(), v);
                 }
                 _ => {
-                    rc.borrow_mut().props.insert(key.to_string(), v);
+                    if std::env::var("PRISM_JS_TRACE").is_ok() && matches!(kind, ObjKind::Document) && key.starts_with("__react") {
+                        eprintln!("[doc:set] key={} ", &key[..key.len().min(24)]);
+                    }
+                    let setter = rc.borrow().props.get(&format!("__set__{}", key)).cloned();
+                    if let Some(Value::Func(_)) = setter {
+                        let saved = self.this_val.take();
+                        self.this_val = Some(o.clone());
+                        let _ = self.call_value(setter.unwrap(), vec![v]);
+                        self.this_val = saved;
+                    } else {
+                        rc.borrow_mut().props.insert(key.to_string(), v);
+                    }
                 }
             }
         }
@@ -2487,25 +4647,84 @@ impl<'h> Interp<'h> {
     // ----------------------------------------------------------- 函数调用
 
     fn call_value(&mut self, f: Value, args: Vec<Value>) -> Result<Value, String> {
+        let self_ref = f.clone();
         let Value::Func(fun) = f else {
             return Err(format!("{} 不是函数", f.to_js_string()));
         };
         if let Some(name) = fun.native {
             return self.call_native(name, args);
         }
-        let env = Env::new(Some(fun.env.clone()));
+        let env = Env::new_func(Some(fun.env.clone()));
+        if !fun.name.is_empty() {
+            env.declare(&fun.name, self_ref);
+        }
+        {
+            let mut h = HashMap::new();
+            for (j, v) in args.iter().enumerate() { h.insert(j.to_string(), v.clone()); }
+            h.insert("length".into(), Value::Num(args.len() as f64));
+            h.insert("__ctor_vm".into(), Value::Bool(true));
+            let mut props = h;
+            props.remove("__ctor_vm");
+            env.declare("arguments", Value::Obj(Rc::new(RefCell::new(Obj { props, kind: ObjKind::Arr }))));
+        }
         for (i, p) in fun.params.iter().enumerate() {
-            env.declare(p, args.get(i).cloned().unwrap_or(Value::Undef));
+            if let Some(rest) = p.strip_prefix("...") {
+                let mut h = HashMap::new();
+                let tail: Vec<Value> = args.get(i..).unwrap_or(&[]).to_vec();
+                for (j, v) in tail.iter().enumerate() {
+                    h.insert(j.to_string(), v.clone());
+                }
+                h.insert("length".into(), Value::Num(tail.len() as f64));
+                env.declare(rest, Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))));
+            } else {
+                env.declare(p, args.get(i).cloned().unwrap_or(Value::Undef));
+            }
         }
         let body = fun.body.clone().unwrap_or_default();
+        if std::env::var("PRISM_JS_TRACE").is_ok() && fun.name == "ho" {
+            let tagv = args.get(1).and_then(|v| if let Value::Obj(o)=v { o.borrow().props.get("tag").map(|t| t.to_display()) } else { None });
+            eprintln!("[ho:enter] nstmts={} arg1.tag={:?} first={:?} last={:?}", body.len(), tagv, body.first().map(|s| format!("{:?}", s).chars().take(30).collect::<String>()), body.last().map(|s| format!("{:?}", s).chars().take(30).collect::<String>()));
+        }
         self.hoist(&body, &env);
-        match self.exec_block(&body, &env)? {
-            Flow::Return(v) => Ok(v),
-            _ => Ok(Value::Undef),
+        self.hoist_vars(&body, &env);
+        let outcome = match self.exec_block(&body, &env) {
+            Ok(Flow::Return(v)) => Ok(v),
+            Ok(_) => Ok(Value::Undef),
+            Err(e) => Err(e),
+        };
+        if fun.is_async {
+            match outcome {
+                Ok(v) => Ok(self.make_promise(v)),
+                Err(e) => {
+                    if std::env::var("PRISM_JS_TRACE").is_ok() { eprintln!("[async err] {e}"); }
+                    let p = self.make_promise(Value::Undef);
+                    if let Value::Obj(o) = &p {
+                        let mut b = o.borrow_mut();
+                        b.props.insert("__rejected".into(), Value::Bool(true));
+                        b.props.insert("__value".into(), Value::str(e));
+                    }
+                    Ok(p)
+                }
+            }
+        } else {
+            outcome
         }
     }
 
     /// `new F(...)`：建实例、把原型挂上、以实例为 this 执行构造函数
+    fn eval_args(&mut self, args: &[Expr], env: &Env) -> Result<Vec<Value>, String> {
+        let mut av = Vec::new();
+        for a in args {
+            if let Expr::Spread(inner) = a {
+                let v = self.eval(inner, env)?;
+                av.extend(iterate(&v));
+            } else {
+                av.push(self.eval(a, env)?);
+            }
+        }
+        Ok(av)
+    }
+
     fn construct(&mut self, f: Value, args: Vec<Value>) -> Result<Value, String> {
         let Value::Func(fun) = f else {
             return Err(format!("{} 不是一个构造器", f.to_js_string()));
@@ -2522,12 +4741,30 @@ impl<'h> Interp<'h> {
                 .props
                 .insert("__proto__".into(), Value::Obj(cv.proto.clone()));
         }
-        let env = Env::new(Some(fun.env.clone()));
+        if let Some(Value::Obj(p)) = fun.props.borrow().get("prototype").cloned() {
+            inst.borrow_mut().props.insert("__proto__".into(), Value::Obj(p));
+        }
+        let env = Env::new_func(Some(fun.env.clone()));
+        if fun.name.is_empty() == false {
+            // 构造器内部也可以按名字自引用
+            // 注意：这里先克隆 Func 的引用需要上层传入，因此仅用于普通函数名解析
+        }
         for (i, p) in fun.params.iter().enumerate() {
-            env.declare(p, args.get(i).cloned().unwrap_or(Value::Undef));
+            if let Some(rest) = p.strip_prefix("...") {
+                let mut h = HashMap::new();
+                let tail: Vec<Value> = args.get(i..).unwrap_or(&[]).to_vec();
+                for (j, v) in tail.iter().enumerate() {
+                    h.insert(j.to_string(), v.clone());
+                }
+                h.insert("length".into(), Value::Num(tail.len() as f64));
+                env.declare(rest, Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))));
+            } else {
+                env.declare(p, args.get(i).cloned().unwrap_or(Value::Undef));
+            }
         }
         let body = fun.body.clone().unwrap_or_default();
         self.hoist(&body, &env);
+        self.hoist_vars(&body, &env);
         let saved = self.this_val.take();
         self.this_val = Some(Value::Obj(inst.clone()));
         let r = self.exec_block(&body, &env);
@@ -2537,6 +4774,86 @@ impl<'h> Interp<'h> {
         }
         r?;
         Ok(Value::Obj(inst))
+    }
+
+    fn own_prop_names(props: &HashMap<String, Value>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for k in props.keys() {
+            let real = if let Some(r) = k.strip_prefix("__get__") {
+                Some(r.to_string())
+            } else if let Some(r) = k.strip_prefix("__set__") {
+                Some(r.to_string())
+            } else if !k.starts_with("__") {
+                Some(k.clone())
+            } else {
+                None
+            };
+            if let Some(r) = real {
+                if r != "length" && r != "message" && r != "name" && r != "stack" && !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    fn props_has_key(props: &HashMap<String, Value>, key: &str) -> bool {
+        props.contains_key(key)
+            || props.contains_key(&format!("__get__{key}"))
+            || props.contains_key(&format!("__set__{key}"))
+    }
+
+    fn url_parse(raw: &str, base: Option<&str>) -> (String, String, String, String, String, String) {
+        let mut scheme = String::new();
+        let mut rest = raw.trim().to_string();
+        if let Some(pos) = rest.find("://") {
+            scheme = rest[..pos].to_ascii_lowercase();
+            rest = rest[pos+3..].to_string();
+        } else if let Some(b) = base {
+            let (bp, bh, bport, bpath, _bq, _bh2) = Self::url_parse(b, None);
+            scheme = bp;
+            let combined = if rest.starts_with('/') {
+                rest.clone()
+            } else if rest.starts_with('?') || rest.starts_with('#') {
+                format!("{bpath}{rest}")
+            } else {
+                let dir = match bpath.rfind('/') { Some(i) => &bpath[..i+1], None => "/" };
+                format!("{dir}{rest}")
+            };
+            // 简化 resolve ./ 与 ../
+            let mut stack: Vec<&str> = Vec::new();
+            let (before_frag, frag) = match combined.split_once('#') { Some((a,b2)) => (a, Some(b2)), None => (combined.as_str(), None) };
+            let (path_part, query_part) = match before_frag.split_once('?') { Some((a,b2)) => (a, Some(b2)), None => (before_frag, None) };
+            let trailing_slash = path_part.ends_with('/');
+            for seg in path_part.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => { stack.pop(); }
+                    x => stack.push(x),
+                }
+            }
+            let mut pathname = format!("/{}", stack.join("/"));
+            if trailing_slash && !pathname.ends_with('/') { pathname.push('/'); }
+            if pathname.is_empty() { pathname = "/".into(); }
+            let search = query_part.map(|q| format!("?{q}")).unwrap_or_default();
+            let hash = frag.map(|h2| format!("#{h2}")).unwrap_or_default();
+            return (scheme, bh, bport, pathname, search, hash);
+        } else {
+            scheme = "http".into();
+        }
+        let (before_frag, frag) = match rest.split_once('#') { Some((a,b2)) => (a, Some(b2)), None => (rest.as_str(), None) };
+        let (before_query, query) = match before_frag.split_once('?') { Some((a,b2)) => (a, Some(b2)), None => (before_frag, None) };
+        let (authority, path) = match before_query.find('/') {
+            Some(i) => (&before_query[..i], &before_query[i..]),
+            None => (before_query, "/"),
+        };
+        let (hostname, port) = if let Some((h2, p)) = authority.rsplit_once(':') {
+            if p.chars().all(|c| c.is_ascii_digit()) && !h2.contains(':') { (h2.to_string(), p.to_string()) } else { (authority.to_string(), String::new()) }
+        } else { (authority.to_string(), String::new()) };
+        let pathname = if path.is_empty() { "/".to_string() } else { path.to_string() };
+        let search = query.map(|q| format!("?{q}")).unwrap_or_default();
+        let hash = frag.map(|h2| format!("#{h2}")).unwrap_or_default();
+        (if scheme.is_empty() { "http".into() } else { scheme }, hostname, port, pathname, search, hash)
     }
 
     fn arg(args: &[Value], i: usize) -> Value {
@@ -2918,6 +5235,44 @@ impl<'h> Interp<'h> {
             return Ok(self.this_val.clone().unwrap_or(Value::Undef));
         }
         match name {
+            "Array.isArray" => {
+                let hit = matches!(Self::arg(&args, 0), Value::Obj(rc) if matches!(rc.borrow().kind, ObjKind::Arr));
+                return Ok(Value::Bool(hit));
+            }
+            "Array.from" => {
+                let items = iterate(&Self::arg(&args, 0));
+                let mapfn = args.get(1).cloned();
+                let mut h = HashMap::new();
+                for (i, item) in items.iter().enumerate() {
+                    let v = if let Some(f @ Value::Func(_)) = mapfn.clone() {
+                        self.call_value(f, vec![item.clone(), Value::Num(i as f64)])?
+                    } else {
+                        item.clone()
+                    };
+                    h.insert(i.to_string(), v);
+                }
+                h.insert("length".into(), Value::Num(items.len() as f64));
+                return Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))));
+            }
+            "Array.of" => {
+                let mut h = HashMap::new();
+                for (i, item) in args.iter().enumerate() {
+                    h.insert(i.to_string(), item.clone());
+                }
+                h.insert("length".into(), Value::Num(args.len() as f64));
+                return Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))));
+            }
+            "Function.ctor" => {
+                let body = args.iter().map(|a| a.to_js_string()).collect::<Vec<_>>().join(" ");
+                if body.contains("return this") || body.contains("return globalThis") || body.contains("return window") {
+                    return Ok(self.native("Function.returnGlobal", 0));
+                }
+                return Ok(self.native("Function.undef", 0));
+            }
+            "Function.returnGlobal" => {
+                return Ok(self.globals.get("window").unwrap_or(Value::Undef));
+            }
+            "Function.undef" => return Ok(Value::Undef),
             "Map.ctor" => {
                 let store = Rc::new(RefCell::new(MapStore::default()));
                 if let Some(init) = args.first() {
@@ -2929,6 +5284,35 @@ impl<'h> Interp<'h> {
                 return Ok(Value::Obj(Rc::new(RefCell::new(Obj {
                     props: HashMap::new(),
                     kind: ObjKind::Map(store),
+                }))));
+            }
+            "WeakMap.ctor" => {
+                let store = Rc::new(RefCell::new(MapStore::default()));
+                if let Some(init) = args.first() {
+                    for pair in iterate(init) {
+                        let (k, v) = split_pair(&pair);
+                        store.borrow_mut().items.push((k, v));
+                    }
+                }
+                return Ok(Value::Obj(Rc::new(RefCell::new(Obj {
+                    props: HashMap::new(),
+                    kind: ObjKind::Map(store),
+                }))));
+            }
+            "WeakSet.ctor" => {
+                let store = Rc::new(RefCell::new(SetStore::default()));
+                if let Some(init) = args.first() {
+                    let mut b = store.borrow_mut();
+                    for v in iterate(init) {
+                        let kk = key_of(&v);
+                        if !b.items.iter().any(|x| key_of(x) == kk) {
+                            b.items.push(v);
+                        }
+                    }
+                }
+                return Ok(Value::Obj(Rc::new(RefCell::new(Obj {
+                    props: HashMap::new(),
+                    kind: ObjKind::Set(store),
                 }))));
             }
             "Proxy.ctor" => {
@@ -2955,6 +5339,41 @@ impl<'h> Interp<'h> {
                     kind: ObjKind::Set(store),
                 }))));
             }
+            "RegExp.ctor" => {
+                let pat = match Self::arg(&args, 0) {
+                    Value::Undef => String::new(),
+                    v => v.to_js_string(),
+                };
+                let flags = match args.get(1) {
+                    Some(Value::Undef) | None => String::new(),
+                    Some(v) => v.to_js_string(),
+                };
+                return Ok(Value::Obj(Rc::new(RefCell::new(Obj {
+                    props: HashMap::new(),
+                    kind: ObjKind::Regex(pat, flags),
+                }))));
+            }
+            "Symbol.for" => {
+                let key = Self::arg(&args, 0).to_js_string();
+                if let Some(v) = self.sym_registry.get(&key) {
+                    return Ok(v.clone());
+                }
+                self.sym_seq += 1;
+                let v = Value::Obj(Rc::new(RefCell::new(Obj {
+                    props: HashMap::new(),
+                    kind: ObjKind::Symbol(key.clone(), self.sym_seq),
+                })));
+                self.sym_registry.insert(key, v.clone());
+                return Ok(v);
+            }
+            "Symbol.keyFor" => {
+                if let Some(Value::Obj(rc)) = args.first() {
+                    if let ObjKind::Symbol(d, _) = &rc.borrow().kind {
+                        return Ok(Value::str(d.clone()));
+                    }
+                }
+                return Ok(Value::Undef);
+            }
             "Symbol.ctor" => {
                 let desc = match args.first() {
                     Some(v) if !matches!(v, Value::Undef) => v.to_js_string(),
@@ -2965,6 +5384,447 @@ impl<'h> Interp<'h> {
                     props: HashMap::new(),
                     kind: ObjKind::Symbol(desc, self.sym_seq),
                 }))));
+            }
+            "decodeURIComponent" | "decodeURI" => {
+                let s = Self::arg(&args, 0).to_js_string();
+                let bytes = s.as_bytes();
+                let mut out: Vec<u8> = Vec::new();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%' && i + 2 < bytes.len() {
+                        if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                            out.push(v);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                return Ok(Value::str(String::from_utf8_lossy(&out).to_string()));
+            }
+            "encodeURIComponent" | "encodeURI" => {
+                let s = Self::arg(&args, 0).to_js_string();
+                let keep = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()";
+                let extra: &[u8] = if name == "encodeURI" { b";/?:@&=+$,#" } else { b"" };
+                let mut out = String::new();
+                for &b in s.as_bytes() {
+                    if keep.contains(&b) || extra.contains(&b) {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{:02X}", b));
+                    }
+                }
+                return Ok(Value::str(out));
+            }
+            "btoa" => {
+                let s = Self::arg(&args, 0).to_js_string();
+                const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                let b = s.as_bytes();
+                let mut out = String::new();
+                let mut i = 0;
+                while i < b.len() {
+                    let n = ((b[i] as u32) << 16) | ((*b.get(i + 1).unwrap_or(&0) as u32) << 8) | (*b.get(i + 2).unwrap_or(&0) as u32);
+                    out.push(T[((n >> 18) & 63) as usize] as char);
+                    out.push(T[((n >> 12) & 63) as usize] as char);
+                    out.push(if i + 1 < b.len() { T[((n >> 6) & 63) as usize] as char } else { '=' });
+                    out.push(if i + 2 < b.len() { T[(n & 63) as usize] as char } else { '=' });
+                    i += 3;
+                }
+                return Ok(Value::str(out));
+            }
+            "atob" => {
+                let s = Self::arg(&args, 0).to_js_string();
+                let mut out: Vec<u8> = Vec::new();
+                let mut buf = 0u32;
+                let mut bits = 0i32;
+                for c in s.bytes() {
+                    let v = match c {
+                        b'A'..=b'Z' => c - b'A',
+                        b'a'..=b'z' => c - b'a' + 26,
+                        b'0'..=b'9' => c - b'0' + 52,
+                        b'+' => 62,
+                        b'/' => 63,
+                        _ => continue,
+                    };
+                    buf = (buf << 6) | v as u32;
+                    bits += 6;
+                    if bits >= 8 {
+                        bits -= 8;
+                        out.push(((buf >> bits) & 0xff) as u8);
+                    }
+                }
+                return Ok(Value::str(String::from_utf8_lossy(&out).to_string()));
+            }
+            "string.charAt" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                let i = Self::arg(&args, 0).to_num() as usize;
+                return Ok(Value::str(s.chars().nth(i).map(|c| c.to_string()).unwrap_or_default()));
+            }
+            "string.charCodeAt" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                let i = Self::arg(&args, 0).to_num() as i64;
+                let code = if i >= 0 { s.chars().nth(i as usize).map(|c| c as u32 as f64).unwrap_or(f64::NAN) } else { f64::NAN };
+                return Ok(Value::Num(code));
+            }
+            "string.substring" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                let ch: Vec<char> = s.chars().collect();
+                let n = ch.len() as i64;
+                let mut a = args.get(0).map(|v| v.to_num() as i64).unwrap_or(0).max(0).min(n);
+                let mut b = args.get(1).map(|v| v.to_num() as i64).unwrap_or(n).max(0).min(n);
+                if a > b { std::mem::swap(&mut a, &mut b); }
+                return Ok(Value::str(ch[a as usize..b as usize].iter().collect::<String>()));
+            }
+            "string.substr" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                let ch: Vec<char> = s.chars().collect();
+                let n = ch.len() as i64;
+                let mut a = args.get(0).map(|v| v.to_num() as i64).unwrap_or(0);
+                if a < 0 { a = (n + a).max(0); }
+                let len = args.get(1).map(|v| v.to_num() as i64).unwrap_or(n - a).max(0);
+                let a = a.min(n) as usize;
+                let b = (a + len as usize).min(ch.len());
+                return Ok(Value::str(ch[a..b].iter().collect::<String>()));
+            }
+            "string.lastIndexOf" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                let needle = Self::arg(&args, 0).to_js_string();
+                let pos = s.rfind(&needle).map(|i| s[..i].chars().count() as f64).unwrap_or(-1.0);
+                return Ok(Value::Num(pos));
+            }
+            "string.concat" => {
+                let mut s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                for a in &args { s.push_str(&a.to_js_string()); }
+                return Ok(Value::str(s));
+            }
+            "string.trimStart" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                return Ok(Value::str(s.trim_start().to_string()));
+            }
+            "string.trimEnd" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                return Ok(Value::str(s.trim_end().to_string()));
+            }
+            "string.padEnd" => {
+                let s = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                let n = Self::arg(&args, 0).to_num().max(0.0) as usize;
+                let fill = args.get(1).map(|v| v.to_js_string()).unwrap_or_else(|| " ".to_string());
+                let mut out = s;
+                let fl: Vec<char> = fill.chars().collect();
+                if fl.is_empty() { return Ok(Value::str(out)); }
+                let mut k = 0;
+                while out.chars().count() < n {
+                    out.push(fl[k % fl.len()]);
+                    k += 1;
+                }
+                return Ok(Value::str(out));
+            }
+            "string.localeCompare" => {
+                let a = self.this_val.as_ref().map(|v| v.to_js_string()).unwrap_or_default();
+                let b = Self::arg(&args, 0).to_js_string();
+                return Ok(Value::Num(match a.cmp(&b) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }));
+            }
+            "num.toString" => {
+                let n = match &self.this_val { Some(Value::Num(x)) => *x, _ => 0.0 };
+                let radix = args.get(0).map(|v| v.to_num() as u32).unwrap_or(10).max(2).min(36);
+                if radix == 10 {
+                    if n.fract() == 0.0 && n.abs() < 1e15 { return Ok(Value::str(format!("{}", n as i64))); }
+                    return Ok(Value::str(format!("{}", n)));
+                }
+                const DIG: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+                if !(n.is_finite()) { return Ok(Value::str(n.to_string())); }
+                let neg = n < 0.0;
+                let mut x = n.abs();
+                let mut ip = x.floor();
+                let mut frac = x - ip;
+                let mut int_part = String::new();
+                if ip == 0.0 { int_part.push('0'); }
+                while ip >= 1.0 {
+                    let d = (ip % radix as f64) as usize;
+                    int_part.push(DIG[d.min(35)] as char);
+                    ip = (ip / radix as f64).floor();
+                }
+                let int_part: String = int_part.chars().rev().collect();
+                let mut out = int_part;
+                if frac > 0.0 {
+                    out.push('.');
+                    let mut i = 0;
+                    while frac > 1e-15 && i < 16 {
+                        frac *= radix as f64;
+                        let d = frac.floor() as usize;
+                        out.push(DIG[d.min(35)] as char);
+                        frac -= d as f64;
+                        i += 1;
+                    }
+                }
+                if neg { out.insert(0, '-'); }
+                return Ok(Value::str(out));
+            }
+            "num.toFixed" => {
+                let n = match &self.this_val { Some(Value::Num(x)) => *x, _ => 0.0 };
+                let d = args.get(0).map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                return Ok(Value::str(format!("{:.*}", d, n)));
+            }
+            "num.toPrecision" => {
+                let n = match &self.this_val { Some(Value::Num(x)) => *x, _ => 0.0 };
+                let d = args.get(0).map(|v| v.to_num().max(1.0) as usize).unwrap_or(1);
+                return Ok(Value::str(format!("{:.*}", d.saturating_sub(1), n)));
+            }
+            "num.valueOf" => return Ok(self.this_val.clone().unwrap_or(Value::Num(0.0))),
+            "Date.now" => {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as f64)
+                    .unwrap_or(0.0);
+                return Ok(Value::Num(ms));
+            }
+            "Date.parse" => {
+                let s = Self::arg(&args, 0).to_js_string();
+                // 常见格式：RFC3339 / ISO，简单解析不了就返回 NaN
+                let v = s.trim();
+                let num = if let Some((y, rest)) = v.split_once('-') {
+                    let y: i64 = y.parse().unwrap_or(0);
+                    let parts: Vec<&str> = rest.split(|c| c == '-' || c == 'T' || c == ':' || c == 'Z' || c == ' ').filter(|x| !x.is_empty()).collect();
+                    let mo: i64 = parts.get(0).and_then(|x| x.parse().ok()).unwrap_or(1);
+                    let d: i64 = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(1);
+                    let hh: i64 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let mm: i64 = parts.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let ss: i64 = parts.get(4).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    // 粗略按 UTC 天数换算
+                    ((y * 365 + mo * 30 + d) * 86400 + hh * 3600 + mm * 60 + ss) as f64 * 1000.0
+                } else {
+                    f64::NAN
+                };
+                return Ok(Value::Num(num));
+            }
+            "Error.ctor" => {
+                let msg = Self::arg(&args, 0).to_js_string();
+                if std::env::var("PRISM_JS_TRACE").is_ok() && msg.contains("React error #156") {
+                    eprintln!("[err156:new] stack={:?}", self.call_stack);
+                }
+                let obj = self.make_obj_with(
+                    ObjKind::Plain,
+                    vec![
+                        ("message", Value::str(msg.clone())),
+                        ("name", Value::str("Error")),
+                        ("stack", Value::str(format!("Error: {msg}"))),
+                    ],
+                );
+                Ok(obj)
+            }
+            "noop" => Ok(Value::Undef),
+            // ---- Object ----
+            "object.keys" | "object.values" | "object.entries" | "object.getOwnPropertyNames" => {
+                let obj = Self::arg(&args, 0);
+                let keys: Vec<String> = match &obj {
+                    Value::Obj(rc) => {
+                        let b = rc.borrow();
+                        let mut ks = Self::own_prop_names(&b.props);
+                        ks.sort_by_key(|k| k.parse::<usize>().unwrap_or(usize::MAX));
+                        ks
+                    }
+                    Value::Func(f) => {
+                        let mut ks = Self::own_prop_names(&f.props.borrow());
+                        ks.sort_by_key(|k| k.parse::<usize>().unwrap_or(usize::MAX));
+                        ks
+                    }
+                    _ => Vec::new(),
+                };
+                if name == "object.getOwnPropertyNames" {
+                    let mut ks = keys;
+                    if matches!(&obj, Value::Obj(rc) if matches!(rc.borrow().kind, ObjKind::Arr)) {
+                        ks.push("length".into());
+                    }
+                    let vals: Vec<Value> = ks.iter().map(|k| Value::str(k.clone())).collect();
+                    return Ok(Self::make_array(&vals));
+                }
+                if name == "object.keys" {
+                    let vals: Vec<Value> = keys.iter().map(|k| Value::str(k.clone())).collect();
+                    return Ok(Self::make_array(&vals));
+                }
+                let mut vals: Vec<Value> = Vec::new();
+                for (i, k) in keys.iter().enumerate() {
+                    let v = self.get_prop(&obj, k);
+                    if name == "object.values" {
+                        vals.push(v);
+                    } else {
+                        let pair = Self::make_array(&[Value::str(k.clone()), v]);
+                        vals.push(pair);
+                    }
+                    let _ = i;
+                }
+                return Ok(Self::make_array(&vals));
+            }
+            "object.assign" => {
+                let target = Self::arg(&args, 0);
+                if let Value::Func(tf) = &target {
+                    for src in args.iter().skip(1) {
+                        let keys: Vec<String> = if let Value::Obj(rc) = src {
+                            let b = rc.borrow();
+                            let mut ks: Vec<String> = b.props.iter().filter_map(|(k, _)| {
+                                if k.starts_with("__get__") { Some(k[7..].to_string()) }
+                                else if k.starts_with("__set__") { Some(k[7..].to_string()) }
+                                else if !k.starts_with("__") { Some(k.clone()) } else { None }
+                            }).collect();
+                            ks.sort(); ks.dedup(); ks.retain(|k| k != "length"); ks
+                        } else { Vec::new() };
+                        for k in keys {
+                            if k == "__proto__" { continue; }
+                            let v = self.get_prop(src, &k);
+                            tf.props.borrow_mut().insert(k, v);
+                        }
+                    }
+                    return Ok(target);
+                }
+                if let Value::Obj(t) = &target {
+                    for src in args.iter().skip(1) {
+                        let keys: Vec<String> = if let Value::Obj(rc) = src {
+                            let b = rc.borrow();
+                            let mut ks: Vec<String> = b.props.iter().filter_map(|(k, _)| {
+                                if k.starts_with("__get__") { Some(k[7..].to_string()) }
+                                else if k.starts_with("__set__") { Some(k[7..].to_string()) }
+                                else if !k.starts_with("__") { Some(k.clone()) } else { None }
+                            }).collect();
+                            ks.sort();
+                            ks.dedup();
+                            ks.retain(|k| k != "length");
+                            ks
+                        } else { Vec::new() };
+                        for k in keys {
+                            if k == "__proto__" { continue; }
+                            let v = self.get_prop(src, &k);
+                            t.borrow_mut().props.insert(k, v);
+                        }
+                    }
+                }
+                Ok(target)
+            }
+            "object.create" => {
+                let proto = Self::arg(&args, 0);
+                let mut h = HashMap::new();
+                h.insert("__proto__".to_string(), proto);
+                Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain }))))
+            }
+            "object.defineProperty" => {
+                let obj = Self::arg(&args, 0);
+                let key = Self::arg(&args, 1).to_js_string();
+                let desc = Self::arg(&args, 2);
+                if let Value::Obj(rc) = &desc {
+                    let props: Vec<(String, Value)> = rc.borrow().props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    if let Value::Obj(o) = &obj {
+                        let mut b = o.borrow_mut();
+                        for (k, v) in props {
+                            if k == "value" { b.props.insert(key.clone(), v); }
+                            else if k == "get" || k == "set" { b.props.insert(format!("__{}__{}", k, key), v); }
+                        }
+                    } else if let Value::Func(f) = &obj {
+                        let mut b = f.props.borrow_mut();
+                        for (k, v) in props {
+                            if k == "value" { b.insert(key.clone(), v); }
+                            else if k == "get" || k == "set" { b.insert(format!("__{}__{}", k, key), v); }
+                        }
+                    }
+                }
+                Ok(obj)
+            }
+            "object.defineProperties" => {
+                let obj = Self::arg(&args, 0);
+                let descs = Self::arg(&args, 1);
+                if let Value::Obj(rc) = &descs {
+                    let entries: Vec<(String, Value)> = rc.borrow().props.iter().filter(|(k, _)| !k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    for (k, d) in entries {
+                        self.call_native("object.defineProperty", vec![obj.clone(), Value::str(k), d])?;
+                    }
+                }
+                Ok(obj)
+            }
+            "object.getOwnPropertyDescriptor" => {
+                let obj = Self::arg(&args, 0);
+                let key = Self::arg(&args, 1).to_js_string();
+                if let Value::Obj(rc) = &obj {
+                    let (val, getter, setter) = {
+                        let b = rc.borrow();
+                        (b.props.get(&key).cloned(), b.props.get(&format!("__get__{key}")).cloned(), b.props.get(&format!("__set__{key}")).cloned())
+                    };
+                    if let Some(v) = val {
+                        return Ok(self.make_obj_with(ObjKind::Plain, vec![
+                            ("value", v), ("writable", Value::Bool(true)), ("enumerable", Value::Bool(true)), ("configurable", Value::Bool(true)),
+                        ]));
+                    }
+                    if getter.is_some() || setter.is_some() {
+                        let mut pairs = vec![("enumerable", Value::Bool(true)), ("configurable", Value::Bool(true))];
+                        if let Some(g) = getter { pairs.push(("get", g)); }
+                        if let Some(st) = setter { pairs.push(("set", st)); }
+                        return Ok(self.make_obj_with(ObjKind::Plain, pairs));
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "object.getOwnPropertySymbols" => Ok(Self::make_array(&[])),
+            "object.getPrototypeOf" => {
+                let obj = Self::arg(&args, 0);
+                if let Value::Obj(rc) = &obj {
+                    return Ok(rc.borrow().props.get("__proto__").cloned().unwrap_or(Value::Null));
+                }
+                Ok(Value::Null)
+            }
+            "object.setPrototypeOf" => {
+                let obj = Self::arg(&args, 0);
+                let proto = Self::arg(&args, 1);
+                if let Value::Obj(rc) = &obj {
+                    rc.borrow_mut().props.insert("__proto__".into(), proto);
+                }
+                Ok(obj)
+            }
+            "object.freeze" | "object.seal" => Ok(Self::arg(&args, 0)),
+            "object.isFrozen" | "object.isSealed" => Ok(Value::Bool(true)),
+            "object.is" => {
+                let a = Self::arg(&args, 0);
+                let b = Self::arg(&args, 1);
+                Ok(Value::Bool(self.binop("===", a, b).truthy()))
+            }
+            "object.hasOwn" => {
+                let obj = Self::arg(&args, 0);
+                let key = Self::arg(&args, 1).to_js_string();
+                let hit = match &obj {
+                    Value::Obj(rc) => Self::props_has_key(&rc.borrow().props, &key),
+                    Value::Func(f) => Self::props_has_key(&f.props.borrow(), &key),
+                    _ => false,
+                };
+                Ok(Value::Bool(hit))
+            }
+            "object.fromEntries" => {
+                let items = iterate(&Self::arg(&args, 0));
+                let mut h = HashMap::new();
+                for it in items {
+                    let pair = iterate(&it);
+                    if let Some(k) = pair.first() {
+                        h.insert(k.to_js_string(), pair.get(1).cloned().unwrap_or(Value::Undef));
+                    }
+                }
+                Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain }))))
+            }
+            "object.hasOwnProperty" => {
+                let this = self.this_val.clone().unwrap_or(Value::Undef);
+                let key = Self::arg(&args, 0).to_js_string();
+                let hit = match &this {
+                    Value::Obj(rc) => Self::props_has_key(&rc.borrow().props, &key),
+                    Value::Func(f) => Self::props_has_key(&f.props.borrow(), &key),
+                    _ => false,
+                };
+                Ok(Value::Bool(hit))
+            }
+            "object.toString" => Ok(Value::str("[object Object]")),
+            "object.valueOf" => Ok(self.this_val.clone().unwrap_or(Value::Undef)),
+            "object.isPrototypeOf" => Ok(Value::Bool(false)),
+            "object.propertyIsEnumerable" => Ok(Value::Bool(true)),
+            "currentScript.getAttribute" => {
+                let key = Self::arg(&args, 0).to_js_string();
+                if key == "src" {
+                    return Ok(self.current_script.clone().map(Value::str).unwrap_or(Value::Undef));
+                }
+                return Ok(Value::Undef);
             }
             "storage.getItem" => {
                 let k = Self::arg(&args, 0).to_js_string();
@@ -2998,6 +5858,780 @@ impl<'h> Interp<'h> {
                 }
                 Ok(Value::Num(1.0))
             }
+            "setTimeout" | "setInterval" => {
+                let interval = name == "setInterval";
+                let delay_ms = args.get(1).map(|v| v.to_num()).unwrap_or(0.0).max(0.0).min(86_400_000.0);
+                let delay = std::time::Duration::from_secs_f64(if interval { delay_ms.max(1.0) } else { delay_ms } / 1000.0);
+                if let Some(f) = args.first().cloned() {
+                    if matches!(f, Value::Func(_)) {
+                        let id = self.state.next_timer_id;
+                        self.state.next_timer_id += 1;
+                        let extra_args: Vec<Value> = args.iter().skip(2).cloned().collect();
+                        self.state.timers.push(TimerEntry {
+                            id,
+                            callback: f,
+                            args: extra_args,
+                            due: std::time::Instant::now() + delay,
+                            interval: if interval { Some(delay) } else { None },
+                        });
+                        return Ok(Value::Num(id as f64));
+                    }
+                }
+                Ok(Value::Num(0.0))
+            }
+            "clearTimeout" | "clearInterval" => {
+                let id = args.first().map(|v| v.to_num() as u64).unwrap_or(0);
+                self.state.timers.retain(|t| t.id != id);
+                Ok(Value::Undef)
+            }
+            "queueMicrotask" => {
+                if let Some(cb) = args.first().cloned() {
+                    let dummy = self.make_promise(Value::Undef);
+                    self.micro.push((dummy, Value::Undef, cb));
+                }
+                Ok(Value::Undef)
+            }
+            "performance.now" => Ok(Value::Num(self.start_time.elapsed().as_secs_f64() * 1000.0)),
+            "JSON.parse" => {
+                let s = Self::arg(&args, 0).to_js_string();
+                let out = json_parse(&s);
+                if std::env::var("PRISM_JS_TRACE").is_ok() {
+                    eprintln!("[js:JSON.parse] in_len={} head={:?} out={}", s.chars().count(), s.chars().take(50).collect::<String>(), out.to_display().chars().take(80).collect::<String>());
+                }
+                Ok(out)
+            }
+            "JSON.stringify" => {
+                let v = Self::arg(&args, 0);
+                fn esc(s: &str) -> String {
+                    let mut o = String::from("\"");
+                    for c in s.chars() {
+                        match c {
+                            '"' => o.push_str("\\\""),
+                            '\\' => o.push_str("\\\\"),
+                            '\n' => o.push_str("\\n"),
+                            '\r' => o.push_str("\\r"),
+                            '\t' => o.push_str("\\t"),
+                            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                            c => o.push(c),
+                        }
+                    }
+                    o.push('"');
+                    o
+                }
+                fn ser(v: &Value) -> Option<String> {
+                    match v {
+                        Value::Undef | Value::Func(_) => None,
+                        Value::Null => Some("null".into()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        Value::Num(n) => Some(if n.is_finite() { format!("{}", n) } else { "null".into() }),
+                        Value::Str(s) => Some(esc(s)),
+                        Value::Obj(rc) => {
+                            let b = rc.borrow();
+                            if matches!(b.kind, ObjKind::Arr) {
+                                let len = b.props.get("length").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                                let mut parts = Vec::new();
+                                for i in 0..len {
+                                    let x = b.props.get(&i.to_string()).cloned().unwrap_or(Value::Undef);
+                                    parts.push(ser(&x).unwrap_or_else(|| "null".into()));
+                                }
+                                Some(format!("[{}]", parts.join(",")))
+                            } else {
+                                let mut ks: Vec<&String> = b.props.keys().filter(|k| !k.starts_with("__")).collect();
+                                ks.sort();
+                                let mut parts = Vec::new();
+                                for k in ks {
+                                    if let Some(x) = b.props.get(k) {
+                                        if let Some(sv) = ser(x) {
+                                            parts.push(format!("{}:{}", esc(k), sv));
+                                        }
+                                    }
+                                }
+                                Some(format!("{{{}}}", parts.join(",")))
+                            }
+                        }
+                    }
+                }
+                Ok(Value::str(ser(&v).unwrap_or_else(|| "undefined".into())))
+            }
+            "textEncoder.ctor" => {
+                let enc = self.native("textEncoder.encode", 1);
+                let obj = self.make_obj_with(ObjKind::Plain, vec![
+                    ("encoding", Value::str("utf-8")),
+                    ("encode", enc),
+                ]);
+                self.set_ctor_proto(&obj, "TextEncoder");
+                Ok(obj)
+            }
+            "textDecoder.ctor" => {
+                let dec = self.native("textDecoder.decode", 2);
+                let obj = self.make_obj_with(ObjKind::Plain, vec![
+                    ("encoding", Value::str("utf-8")),
+                    ("decode", dec),
+                ]);
+                self.set_ctor_proto(&obj, "TextDecoder");
+                Ok(obj)
+            }
+            "textEncoder.encode" => {
+                let s = Self::arg(&args, 0).to_js_string();
+                let v = self.make_typed(s.as_bytes().iter().map(|b| *b as f64).collect(), 1, "u8");
+                self.set_ctor_proto(&v, "Uint8Array");
+                Ok(v)
+            }
+            "textDecoder.decode" => {
+                let input = Self::arg(&args, 0);
+                let bytes: Vec<u8> = if let Value::Obj(rc) = &input {
+                    let len = rc.borrow().props.get("length").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                    (0..len).map(|i| rc.borrow().props.get(&i.to_string()).map(|v| v.to_num() as u8).unwrap_or(0)).collect()
+                } else if let Value::Str(s) = &input {
+                    s.as_bytes().to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok(Value::str(String::from_utf8_lossy(&bytes).to_string()))
+            }
+            "typed.ctor" => {
+                let a0 = Self::arg(&args, 0);
+                let mut vals: Vec<f64> = match &a0 {
+                    Value::Num(n) => vec![0.0; (*n).max(0.0) as usize],
+                    Value::Obj(rc)
+                        if rc.borrow().props.get("__arrayBuffer").is_some()
+                            || rc.borrow().props.get("__typed").is_some() =>
+                    {
+                        let src_len = if rc.borrow().props.get("__arrayBuffer").is_some() {
+                            rc.borrow().props.get("byteLength").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0)
+                        } else {
+                            rc.borrow().props.get("length").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0)
+                        };
+                        let off = if args.len() > 1 { args[1].to_num().max(0.0) as usize } else { 0 };
+                        let len = if args.len() > 2 {
+                            args[2].to_num().max(0.0) as usize
+                        } else {
+                            src_len.saturating_sub(off)
+                        };
+                        let end = (off + len).min(src_len);
+                        (off..end)
+                            .map(|i| rc.borrow().props.get(&i.to_string()).map(|v| v.to_num()).unwrap_or(0.0))
+                            .collect()
+                    }
+                    Value::Obj(rc) if matches!(rc.borrow().kind, ObjKind::Arr) => {
+                        let len = rc.borrow().props.get("length").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                        (0..len).map(|i| rc.borrow().props.get(&i.to_string()).map(|v| v.to_num()).unwrap_or(0.0)).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                vals.truncate(1 << 20);
+                let v = self.make_typed(vals, 1, "u8");
+                self.set_ctor_proto(&v, "Uint8Array");
+                Ok(v)
+            }
+            "typed.indexOf" => {
+                let needle = Self::arg(&args, 0).to_num();
+                let this_obj = self.this_val.clone();
+                if let Some(Value::Obj(me)) = &this_obj {
+                    let len = me.borrow().props.get("length").map(|x| x.to_num().max(0.0) as usize).unwrap_or(0);
+                    let start = args.get(1).map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                    for i in start..len {
+                        let v = me.borrow().props.get(&i.to_string()).map(|v| v.to_num()).unwrap_or(0.0);
+                        if v == needle { return Ok(Value::Num(i as f64)); }
+                    }
+                }
+                Ok(Value::Num(-1.0))
+            }
+            "typed.includes" => {
+                let needle = Self::arg(&args, 0).to_num();
+                let this_obj = self.this_val.clone();
+                if let Some(Value::Obj(me)) = &this_obj {
+                    let len = me.borrow().props.get("length").map(|x| x.to_num().max(0.0) as usize).unwrap_or(0);
+                    for i in 0..len {
+                        let v = me.borrow().props.get(&i.to_string()).map(|v| v.to_num()).unwrap_or(0.0);
+                        if v == needle { return Ok(Value::Bool(true)); }
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            "typed.set" => {
+                let src = Self::arg(&args, 0);
+                let off = Self::arg(&args, 1).to_num().max(0.0) as usize;
+                let items = iterate(&src);
+                if let Some(Value::Obj(me)) = &self.this_val {
+                    for (i, v) in items.iter().enumerate() {
+                        me.borrow_mut().props.insert((off + i).to_string(), Value::Num(v.to_num()));
+                        let need = off + i + 1;
+                        let len = me.borrow().props.get("length").map(|x| x.to_num() as usize).unwrap_or(0);
+                        if need > len { me.borrow_mut().props.insert("length".into(), Value::Num(need as f64)); }
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "typed.subarray" | "typed.slice" => {
+                let start = Self::arg(&args, 0).to_num();
+                let endv = args.get(1).map(|v| v.to_num()).unwrap_or(f64::NAN);
+                if let Some(Value::Obj(me)) = &self.this_val {
+                    let len = me.borrow().props.get("length").map(|x| x.to_num().max(0.0) as usize).unwrap_or(0);
+                    let st = if start.is_nan() || start < 0.0 { 0 } else { (start as usize).min(len) };
+                    let en = if endv.is_nan() { len } else { (endv.max(0.0) as usize).min(len) };
+                    let vals: Vec<f64> = (st..en).map(|i| me.borrow().props.get(&i.to_string()).map(|v| v.to_num()).unwrap_or(0.0)).collect();
+                    let out = self.make_typed(vals, 1, "u8");
+                    self.set_ctor_proto(&out, "Uint8Array");
+                    return Ok(out);
+                }
+                Ok(Value::Undef)
+            }
+            "typed.join" => {
+                let sep = args.first().map(|v| v.to_js_string()).unwrap_or_else(|| ",".into());
+                let items = self.this_array_items();
+                Ok(Value::str(items.iter().map(|v| v.to_js_string()).collect::<Vec<_>>().join(&sep)))
+            }
+            "typed.forEach" => {
+                let cb = Self::arg(&args, 0);
+                let this_obj = self.this_val.clone();
+                if let Some(Value::Obj(me)) = &this_obj {
+                    let len = me.borrow().props.get("length").map(|x| x.to_num().max(0.0) as usize).unwrap_or(0);
+                    for i in 0..len {
+                        let v = me.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Num(0.0));
+                        let _ = self.call_value(cb.clone(), vec![v, Value::Num(i as f64), this_obj.clone().unwrap()]);
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "arrayBuffer.ctor" => {
+                let n = Self::arg(&args, 0).to_num().max(0.0) as usize;
+                let mut h = HashMap::new();
+                for i in 0..n { h.insert(i.to_string(), Value::Num(0.0)); }
+                h.insert("byteLength".into(), Value::Num(n as f64));
+                h.insert("length".into(), Value::Num(n as f64));
+                h.insert("__arrayBuffer".into(), Value::Bool(true));
+                let v = Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain })));
+                self.set_ctor_proto(&v, "ArrayBuffer");
+                Ok(v)
+            }
+            "arrayBuffer.isView" => {
+                let is_view = matches!(&Self::arg(&args, 0), Value::Obj(rc) if rc.borrow().props.get("__typed").is_some());
+                Ok(Value::Bool(is_view))
+            }
+            "arrayBuffer.slice" => Ok(self.this_val.clone().unwrap_or(Value::Undef)),
+            "readableStream.ctor" => {
+                let source = Self::arg(&args, 0);
+                let stream = self.make_obj_with(ObjKind::Plain, vec![
+                    ("__streamChunks", Value::Obj(Rc::new(RefCell::new(Obj { props: HashMap::new(), kind: ObjKind::Arr })))),
+                    ("__streamClosed", Value::Bool(false)),
+                    ("__streamStarted", Value::Bool(false)),
+                ]);
+                self.set_ctor_proto(&stream, "ReadableStream");
+                let c_enq = self.native("streamController.enqueue", 1);
+                let c_close = self.native("streamController.close", 0);
+                let c_err = self.native("streamController.error", 1);
+                let controller = self.make_obj_with(ObjKind::Plain, vec![
+                    ("__stream", stream.clone()),
+                    ("enqueue", c_enq),
+                    ("close", c_close),
+                    ("error", c_err),
+                    ("desiredSize", Value::Num(1.0)),
+                ]);
+                if let Value::Obj(src) = &source {
+                    let start = src.borrow().props.get("start").cloned();
+                    if let Some(f) = start {
+                        if matches!(f, Value::Func(_)) {
+                            let saved = self.this_val.take();
+                            self.this_val = Some(source.clone());
+                            let _ = self.call_value(f, vec![controller]);
+                            self.this_val = saved;
+                        }
+                    }
+                }
+                Ok(stream)
+            }
+            "streamController.enqueue" => {
+                {
+                    let stream = self.this_prop("__stream");
+                    if let Value::Obj(s) = &stream {
+                        let chunks = s.borrow().props.get("__streamChunks").cloned();
+                        if let Some(Value::Obj(arr)) = chunks {
+                            let len = arr.borrow().props.get("length").map(|v| v.to_num() as usize).unwrap_or(0);
+                            arr.borrow_mut().props.insert(len.to_string(), Self::arg(&args, 0));
+                            arr.borrow_mut().props.insert("length".into(), Value::Num((len + 1) as f64));
+                        }
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "streamController.close" => {
+                if let Value::Obj(s) = self.this_prop("__stream") {
+                    s.borrow_mut().props.insert("__streamClosed".into(), Value::Bool(true));
+                }
+                Ok(Value::Undef)
+            }
+            "streamController.error" => Ok(Value::Undef),
+            "readableStream.getReader" => {
+                let stream = self.this_val.clone().unwrap_or(Value::Undef);
+                let r_read = self.native("reader.read", 0);
+                let r_cancel = self.native("reader.cancel", 0);
+                let r_rel = self.native("reader.releaseLock", 0);
+                let reader = self.make_obj_with(ObjKind::Plain, vec![
+                    ("__readerStream", stream),
+                    ("read", r_read),
+                    ("cancel", r_cancel),
+                    ("releaseLock", r_rel),
+                ]);
+                Ok(reader)
+            }
+            "reader.read" => {
+                let stream = self.this_prop("__readerStream");
+                let mut done = true;
+                let mut value = Value::Undef;
+                if let Value::Obj(s) = &stream {
+                    let chunks = s.borrow().props.get("__streamChunks").cloned();
+                    if let Some(Value::Obj(arr)) = chunks {
+                        let len = arr.borrow().props.get("length").map(|v| v.to_num() as usize).unwrap_or(0);
+                        if len > 0 {
+                            done = false;
+                            value = arr.borrow().props.get("0").cloned().unwrap_or(Value::Undef);
+                            let mut rem: Vec<Value> = (1..len).filter_map(|i| arr.borrow().props.get(&i.to_string()).cloned()).collect();
+                            let mut h = HashMap::new();
+                            for (i, v) in rem.iter().enumerate() { h.insert(i.to_string(), v.clone()); }
+                            h.insert("length".into(), Value::Num(rem.len() as f64));
+                            *arr.borrow_mut() = Obj { props: h, kind: ObjKind::Arr };
+                        }
+                    }
+                }
+                let res = self.make_obj_with(ObjKind::Plain, vec![
+                    ("done", Value::Bool(done)),
+                    ("value", value),
+                ]);
+                Ok(self.make_promise(res))
+            }
+            "reader.cancel" | "reader.releaseLock" => Ok(Value::Undef),
+            "readableStream.cancel" => Ok(Value::Undef),
+            "URL.ctor" => {
+                let raw = Self::arg(&args, 0).to_js_string();
+                let base = match args.get(1) {
+                    Some(Value::Undef) | None => None,
+                    Some(v) => Some(v.to_js_string()),
+                };
+                if std::env::var("PRISM_JS_TRACE").is_ok() { eprintln!("[URL] raw={:?} base={:?}", raw, base); }
+                let (protocol, hostname, port, pathname, search, hash) = Self::url_parse(&raw, base.as_deref());
+                let host = if port.is_empty() { hostname.clone() } else { format!("{hostname}:{port}") };
+                let origin = if protocol.is_empty() || host.is_empty() { "null".to_string() } else { format!("{protocol}//{host}") };
+                let href = format!("{origin}{pathname}{search}{hash}");
+                let mut h = HashMap::new();
+                h.insert("href".into(), Value::str(href.clone()));
+                h.insert("protocol".into(), Value::str(protocol));
+                h.insert("host".into(), Value::str(host));
+                h.insert("hostname".into(), Value::str(hostname));
+                h.insert("port".into(), Value::str(port));
+                h.insert("pathname".into(), Value::str(pathname));
+                h.insert("search".into(), Value::str(search));
+                h.insert("hash".into(), Value::str(hash));
+                h.insert("origin".into(), Value::str(origin));
+                h.insert("username".into(), Value::str(String::new()));
+                h.insert("password".into(), Value::str(String::new()));
+                h.insert("searchParams".into(), self.call_native("URLSearchParams.ctor", vec![Value::str(match h.get("search") { Some(Value::Str(s2)) => s2.to_string(), _ => String::new() })] )?);
+                h.insert("toString".into(), self.native("url.toString", 0));
+                h.insert("toJSON".into(), self.native("url.toString", 0));
+                return Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain }))));
+            }
+            "url.toString" => {
+                if let Some(Value::Obj(o)) = &self.this_val {
+                    return Ok(o.borrow().props.get("href").cloned().unwrap_or(Value::str("")));
+                }
+                return Ok(Value::str(""));
+            }
+            "URLSearchParams.ctor" => {
+                let raw = Self::arg(&args, 0).to_js_string();
+                let s2 = raw.strip_prefix('?').unwrap_or(&raw).to_string();
+                let mut h = HashMap::new();
+                h.insert("__usp_raw".into(), Value::str(s2));
+                h.insert("toString".into(), self.native("usp.toString", 0));
+                h.insert("get".into(), self.native("usp.get", 1));
+                h.insert("has".into(), self.native("usp.has", 1));
+                h.insert("append".into(), self.native("usp.append", 2));
+                h.insert("set".into(), self.native("usp.set", 2));
+                h.insert("delete".into(), self.native("usp.delete", 1));
+                h.insert("forEach".into(), self.native("usp.forEach", 1));
+                return Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain }))));
+            }
+            "usp.toString" => {
+                if let Some(Value::Obj(o)) = &self.this_val {
+                    return Ok(o.borrow().props.get("__usp_raw").cloned().unwrap_or(Value::str("")));
+                }
+                return Ok(Value::str(""));
+            }
+            "usp.get" => {
+                let key = Self::arg(&args, 0).to_js_string();
+                if let Some(Value::Obj(o)) = &self.this_val {
+                    let raw = match o.borrow().props.get("__usp_raw").cloned() { Some(Value::Str(s2)) => s2.to_string(), _ => String::new() };
+                    for pair in raw.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == key { return Ok(Value::str(v.to_string())); }
+                        } else if pair == key {
+                            return Ok(Value::str(""));
+                        }
+                    }
+                }
+                return Ok(Value::Null);
+            }
+            "usp.has" => {
+                let key = Self::arg(&args, 0).to_js_string();
+                if let Some(Value::Obj(o)) = &self.this_val {
+                    let raw = match o.borrow().props.get("__usp_raw").cloned() { Some(Value::Str(s2)) => s2.to_string(), _ => String::new() };
+                    let hit = raw.split('&').any(|p| p.split_once('=').map(|(k,_)| k == key).unwrap_or(p == key));
+                    return Ok(Value::Bool(hit));
+                }
+                return Ok(Value::Bool(false));
+            }
+            "usp.append" | "usp.set" | "usp.delete" => {
+                let key = Self::arg(&args, 0).to_js_string();
+                let val = Self::arg(&args, 1).to_js_string();
+                if let Some(Value::Obj(o)) = &self.this_val {
+                    let mut raw = match o.borrow().props.get("__usp_raw").cloned() { Some(Value::Str(s2)) => s2.to_string(), _ => String::new() };
+                    let mut pairs: Vec<(String,String)> = raw.split('&').filter(|p| !p.is_empty()).map(|p| match p.split_once('=') { Some((k,v)) => (k.to_string(), v.to_string()), None => (p.to_string(), String::new()) }).collect();
+                    if name == "usp.append" { pairs.push((key, val)); }
+                    else if name == "usp.set" { let mut done=false; let mut out=Vec::new(); for (k,v) in pairs.into_iter() { if k == key { if !done { out.push((k.clone(), val.clone())); done=true; } } else { out.push((k,v)); } } if !done { out.push((key,val)); } pairs=out; }
+                    else { pairs.retain(|(k,_)| *k != key); }
+                    raw = pairs.into_iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+                    o.borrow_mut().props.insert("__usp_raw".into(), Value::str(raw));
+                }
+                return Ok(Value::Undef);
+            }
+            "usp.forEach" => { return Ok(Value::Undef); }
+            "location.toString" => {
+                if let Some(Value::Obj(o)) = &self.this_val {
+                    return Ok(o.borrow().props.get("href").cloned().unwrap_or(Value::str("")));
+                }
+                return Ok(Value::str(""));
+            }
+            "history.pushState" => {
+                let state = args.get(0).cloned().unwrap_or(Value::Undef);
+                let rel = match args.get(2) {
+                    Some(Value::Null) | Some(Value::Undef) | None => None,
+                    Some(v) => Some(v.to_js_string()),
+                };
+                self.history_apply(false, state, rel);
+                Ok(Value::Undef)
+            }
+            "history.replaceState" => {
+                let state = args.get(0).cloned().unwrap_or(Value::Undef);
+                let rel = match args.get(2) {
+                    Some(Value::Null) | Some(Value::Undef) | None => None,
+                    Some(v) => Some(v.to_js_string()),
+                };
+                self.history_apply(true, state, rel);
+                Ok(Value::Undef)
+            }
+            "history.back" => { self.history_go(-1); Ok(Value::Undef) }
+            "history.forward" => { self.history_go(1); Ok(Value::Undef) }
+            "history.go" => { let d = Self::arg(&args, 0).to_num() as i64; self.history_go(d); Ok(Value::Undef) }
+            "Event.ctor" | "CustomEvent.ctor" => {
+                let ty = Self::arg(&args, 0).to_js_string();
+                let (detail, bubbles, cancelable) = match args.get(1) {
+                    Some(Value::Obj(o)) => {
+                        let b = o.borrow();
+                        (
+                            b.props.get("detail").cloned().unwrap_or(Value::Undef),
+                            matches!(b.props.get("bubbles"), Some(Value::Bool(true))),
+                            matches!(b.props.get("cancelable"), Some(Value::Bool(true))),
+                        )
+                    }
+                    _ => (Value::Undef, false, false),
+                };
+                let prevent = self.native("event.preventDefault", 0);
+                let stop = self.native("event.stopPropagation", 0);
+                let stop_imm = self.native("event.stopImmediatePropagation", 0);
+                let ev = self.make_obj_with(ObjKind::Plain, vec![
+                    ("type", Value::str(ty)),
+                    ("detail", detail),
+                    ("bubbles", Value::Bool(bubbles)),
+                    ("cancelable", Value::Bool(cancelable)),
+                    ("defaultPrevented", Value::Bool(false)),
+                    ("target", Value::Null),
+                    ("currentTarget", Value::Null),
+                    ("__stop", Value::Bool(false)),
+                    ("__stop_immediate", Value::Bool(false)),
+                    ("preventDefault", prevent),
+                    ("stopPropagation", stop),
+                    ("stopImmediatePropagation", stop_imm),
+                ]);
+                Ok(ev)
+            }
+            "dom.noopctor" => {
+                if let Some(v) = self.this_val.clone() { return Ok(v); }
+                Ok(self.make_obj(ObjKind::Plain))
+            }
+            "HTMLElement.ctor" => {
+                if let Some(v) = self.this_val.clone() { return Ok(v); }
+                Ok(self.make_obj(ObjKind::Plain))
+            }
+            "MutationObserver.ctor" => {
+                let cb = Self::arg(&args, 0);
+                let id = self.obs_seq;
+                self.obs_seq += 1;
+                let observe_fn = self.native("MutationObserver.observe", 2);
+                let disconnect_fn = self.native("MutationObserver.disconnect", 0);
+                let take_fn = self.native("MutationObserver.takeRecords", 0);
+                let obj = self.make_obj_with(ObjKind::Plain, vec![
+                    ("__obs_id", Value::Num(id as f64)),
+                    ("observe", observe_fn),
+                    ("disconnect", disconnect_fn),
+                    ("takeRecords", take_fn),
+                ]);
+                self.observers.push(MutationObsState {
+                    id, target: usize::MAX, callback: cb, obj: obj.clone(),
+                    child_list: false, subtree: false, attributes: false, character_data: false,
+                    pending: Vec::new(),
+                });
+                Ok(obj)
+            }
+            "MutationObserver.observe" => {
+                let oid = match &self.this_val {
+                    Some(Value::Obj(o)) => o.borrow().props.get("__obs_id").map(|v| v.to_num() as u64),
+                    _ => None,
+                };
+                let target = match Self::arg(&args, 0) {
+                    Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(id) => Some(id), _ => None },
+                    _ => None,
+                };
+                if let (Some(oid), Some(target)) = (oid, target) {
+                    let (cl, st, at, cd) = match args.get(1) {
+                        Some(Value::Obj(o)) => {
+                            let b = o.borrow();
+                            (
+                                matches!(b.props.get("childList"), Some(Value::Bool(true))),
+                                matches!(b.props.get("subtree"), Some(Value::Bool(true))),
+                                matches!(b.props.get("attributes"), Some(Value::Bool(true))),
+                                matches!(b.props.get("characterData"), Some(Value::Bool(true))),
+                            )
+                        }
+                        _ => (true, false, false, false),
+                    };
+                    if let Some(ob) = self.observers.iter_mut().find(|x| x.id == oid) {
+                        ob.target = target;
+                        ob.child_list = cl;
+                        ob.subtree = st;
+                        ob.attributes = at;
+                        ob.character_data = cd;
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "MutationObserver.takeRecords" => {
+                let oid = match &self.this_val {
+                    Some(Value::Obj(o)) => o.borrow().props.get("__obs_id").map(|v| v.to_num() as u64),
+                    _ => None,
+                };
+                let mut recs = Vec::new();
+                if let Some(oid) = oid {
+                    if let Some(ob) = self.observers.iter_mut().find(|x| x.id == oid) {
+                        recs = std::mem::take(&mut ob.pending);
+                    }
+                }
+                let mut h = HashMap::new();
+                for (i, r) in recs.iter().enumerate() { h.insert(i.to_string(), r.clone()); }
+                h.insert("length".into(), Value::Num(recs.len() as f64));
+                Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))))
+            }
+            "MutationObserver.disconnect" => {
+                let oid = match &self.this_val {
+                    Some(Value::Obj(o)) => o.borrow().props.get("__obs_id").map(|v| v.to_num() as u64),
+                    _ => None,
+                };
+                if let Some(oid) = oid {
+                    if let Some(ob) = self.observers.iter_mut().find(|x| x.id == oid) {
+                        ob.pending.clear();
+                        ob.target = usize::MAX;
+                        ob.child_list = false;
+                        ob.attributes = false;
+                        ob.character_data = false;
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "customElements.define" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                let ctor = Self::arg(&args, 1);
+                if !name.is_empty() && matches!(ctor, Value::Func(_)) {
+                    self.custom_elements.insert(name.clone(), ctor.clone());
+                    let nodes = self.host.all_nodes();
+                    for n in nodes {
+                        if self.host.tag(n).eq_ignore_ascii_case(&name) && !self.custom_instances.contains_key(&n) {
+                            self.construct_custom(ctor.clone(), n);
+                            if self.host.parent_node(n).is_some() {
+                                self.invoke_lifecycle(n, "connectedCallback");
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "customElements.get" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                Ok(self.custom_elements.get(&name).cloned().unwrap_or(Value::Undef))
+            }
+            "customElements.whenDefined" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                let v = self.custom_elements.get(&name).cloned().unwrap_or(Value::Undef);
+                Ok(self.make_promise(v))
+            }
+            "element.attachShadow" => {
+                let Some(host_id) = self.this_node() else { return Ok(Value::Null); };
+                let open = match args.get(0) {
+                    Some(Value::Obj(o)) => !matches!(o.borrow().props.get("mode"), Some(Value::Str(m)) if &***m == "closed"),
+                    _ => true,
+                };
+                if let Some((cid, is_open)) = self.shadows.get(&host_id).cloned() {
+                    if is_open || !open {
+                        return Ok(if is_open { self.element(cid) } else { Value::Null });
+                    }
+                }
+                let cid = self.host.create_element("div");
+                self.host.set_attr(cid, "data-prism-shadow", &cid.to_string());
+                self.host.set_attr(host_id, "data-prism-shadow-host", &cid.to_string());
+                if self.host.parent_node(cid).is_some() { self.host.remove_node(cid); }
+                self.host.append_child(host_id, cid);
+                self.shadows.insert(host_id, (cid, open));
+                Ok(self.element(cid))
+            }
+            "element.cloneNode" => {
+                let deep = Self::arg(&args, 0).truthy();
+                let Some(id) = self.this_node() else { return Ok(Value::Null); };
+                let nid = self.host.clone_dom(id, deep);
+                if nid == usize::MAX { Ok(Value::Null) } else { Ok(self.element(nid)) }
+            }
+            "document.importNode" => {
+                let src = Self::arg(&args, 0);
+                let deep = args.get(1).map(|v| v.truthy()).unwrap_or(false);
+                let sid = match &src { Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(id) => Some(id), _ => None }, _ => None };
+                let Some(sid) = sid else { return Ok(src); };
+                let nid = self.host.clone_dom(sid, deep);
+                if nid == usize::MAX { Ok(Value::Null) } else { Ok(self.element(nid)) }
+            }
+            "element.matches" => {
+                let sel = Self::arg(&args, 0).to_js_string();
+                let Some(id) = self.this_node() else { return Ok(Value::Bool(false)); };
+                let hit = match self.host.parent_node(id) {
+                    Some(p) => self.host.select_in(p, &sel).contains(&id),
+                    None => self.host.select(&sel).contains(&id),
+                };
+                Ok(Value::Bool(hit))
+            }
+            "element.closest" => {
+                let sel = Self::arg(&args, 0).to_js_string();
+                let Some(id) = self.this_node() else { return Ok(Value::Null); };
+                let mut cur = Some(id);
+                let mut depth = 0;
+                while let Some(n) = cur {
+                    let hit = match self.host.parent_node(n) {
+                        Some(p) => self.host.select_in(p, &sel).contains(&n),
+                        None => self.host.select(&sel).contains(&n),
+                    };
+                    if hit { return Ok(self.element(n)); }
+                    cur = self.host.parent_node(n);
+                    depth += 1;
+                    if depth > 512 { break; }
+                }
+                Ok(Value::Null)
+            }
+            "element.querySelector" => {
+                let sel = Self::arg(&args, 0).to_js_string();
+                let root = self.this_node().unwrap_or_else(|| self.host.document_node());
+                let hit = self.host.select_in(root, &sel);
+                Ok(hit.first().map(|id| self.element(*id)).unwrap_or(Value::Null))
+            }
+            "element.querySelectorAll" => {
+                let sel = Self::arg(&args, 0).to_js_string();
+                let root = self.this_node().unwrap_or_else(|| self.host.document_node());
+                let hits = self.host.select_in(root, &sel);
+                let mut h = HashMap::new();
+                for (i, id) in hits.iter().enumerate() { h.insert(i.to_string(), self.element(*id)); }
+                h.insert("length".into(), Value::Num(hits.len() as f64));
+                Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))))
+            }
+            "element.getRootNode" => {
+                let Some(id) = self.this_node() else { return Ok(Value::Null); };
+                let mut cur = id;
+                let mut depth = 0;
+                while let Some(p) = self.host.parent_node(cur) {
+                    cur = p;
+                    depth += 1;
+                    if depth > 512 { break; }
+                }
+                Ok(if cur == self.host.document_node() { self.globals.get("document").unwrap_or(Value::Null) } else { self.element(cur) })
+            }
+            "element.replaceWith" => {
+                let Some(id) = self.this_node() else { return Ok(Value::Undef); };
+                let Some(parent) = self.host.parent_node(id) else { return Ok(Value::Undef); };
+                for a in &args {
+                    let nid = match a { Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(x) => Some(x), _ => None }, _ => None }
+                        .unwrap_or_else(|| { let t = a.to_js_string(); self.host.create_text(&t) });
+                    self.host.insert_before(parent, nid, Some(id));
+                    self.queue_mutation("childList", parent, vec![nid], Vec::new(), None);
+                    self.connected_subtree(nid);
+                }
+                self.disconnected_subtree(id);
+                self.host.remove_child(parent, id);
+                self.queue_mutation("childList", parent, Vec::new(), vec![id], None);
+                Ok(Value::Undef)
+            }
+            "element.prepend" => {
+                let Some(parent) = self.this_node() else { return Ok(Value::Undef); };
+                let first = self.host.child_nodes(parent).first().copied();
+                for a in &args {
+                    let nid = match a { Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(x) => Some(x), _ => None }, _ => None }
+                        .unwrap_or_else(|| { let t = a.to_js_string(); self.host.create_text(&t) });
+                    self.host.insert_before(parent, nid, first);
+                    self.queue_mutation("childList", parent, vec![nid], Vec::new(), None);
+                    self.connected_subtree(nid);
+                }
+                Ok(Value::Undef)
+            }
+            "element.before" | "element.after" => {
+                let Some(id) = self.this_node() else { return Ok(Value::Undef); };
+                let Some(parent) = self.host.parent_node(id) else { return Ok(Value::Undef); };
+                let after = name == "element.after";
+                let reference = if after { self.host.next_sibling(id) } else { Some(id) };
+                for a in &args {
+                    let nid = match a { Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(x) => Some(x), _ => None }, _ => None }
+                        .unwrap_or_else(|| { let t = a.to_js_string(); self.host.create_text(&t) });
+                    self.host.insert_before(parent, nid, reference);
+                    self.queue_mutation("childList", parent, vec![nid], Vec::new(), None);
+                    self.connected_subtree(nid);
+                }
+                Ok(Value::Undef)
+            }
+            "window.addEventListener" => {
+                let ev = Self::arg(&args, 0).to_js_string();
+                let capture = match args.get(2) {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Obj(o)) => matches!(o.borrow().props.get("capture"), Some(Value::Bool(true))),
+                    _ => false,
+                };
+                if let Value::Func(f) = Self::arg(&args, 1) {
+                    self.listeners.push(Listener { node: usize::MAX, event: ev, func: f, capture });
+                }
+                return Ok(Value::Undef);
+            }
+            "window.removeEventListener" => {
+                let ev = Self::arg(&args, 0).to_js_string();
+                if let Value::Func(f) = Self::arg(&args, 1) {
+                    self.listeners.retain(|l| !(l.node == usize::MAX && l.event == ev && Rc::ptr_eq(&l.func, &f)));
+                }
+                return Ok(Value::Undef);
+            }
+            "window.dispatchEvent" => {
+                let evv = Self::arg(&args, 0);
+                let (ty, detail) = if let Value::Obj(o) = &evv {
+                    let b = o.borrow();
+                    let ty = b.props.get("type").map(|v| v.to_js_string()).unwrap_or_default();
+                    let detail = b.props.get("detail").cloned().unwrap_or(Value::Undef);
+                    (ty, detail)
+                } else {
+                    (evv.to_js_string(), Value::Undef)
+                };
+                if ty.is_empty() { return Ok(Value::Bool(true)); }
+                let prevented = self.dispatch_with(0, &ty, &[0], vec![("detail", detail)]);
+                self.drain_microtasks();
+                self.flush_mutations();
+                Ok(Value::Bool(!prevented))
+            }
             "console.log" => {
                 let s = args
                     .iter()
@@ -3006,6 +6640,10 @@ impl<'h> Interp<'h> {
                     .join(" ");
                 self.logs.push(s.clone());
                 self.host.log(&s);
+                if std::env::var("PRISM_STACK").is_ok() {
+                    let tail: Vec<String> = self.call_stack.iter().rev().take(25).cloned().collect();
+                    self.host.log(&format!("[callstack] {}", tail.join(" <- ")));
+                }
                 Ok(Value::Undef)
             }
             "alert" => {
@@ -3016,12 +6654,25 @@ impl<'h> Interp<'h> {
             }
             "parseInt" => {
                 let s = Self::arg(&args, 0).to_js_string();
-                let t: String = s
-                    .trim()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
-                    .collect();
-                Ok(Value::Num(t.parse::<f64>().unwrap_or(f64::NAN)))
+                let mut t = s.trim_start();
+                let mut sign = 1.0f64;
+                if let Some(rest) = t.strip_prefix('-') { sign = -1.0; t = rest; }
+                else if let Some(rest) = t.strip_prefix('+') { t = rest; }
+                let radix_arg = Self::arg(&args, 1).to_num();
+                let mut radix = if radix_arg.is_nan() || radix_arg == 0.0 { 10 } else { radix_arg.trunc() as i64 };
+                if radix == 16 || (radix == 0 && (t.starts_with("0x") || t.starts_with("0X"))) {
+                    if t.starts_with("0x") || t.starts_with("0X") { t = &t[2..]; radix = 16; }
+                }
+                if !(2..=36).contains(&radix) { return Ok(Value::Num(f64::NAN)); }
+                let mut val = 0.0f64;
+                let mut any = false;
+                for ch in t.chars() {
+                    if let Some(d) = ch.to_digit(radix as u32) {
+                        val = val * radix as f64 + d as f64;
+                        any = true;
+                    } else { break; }
+                }
+                Ok(Value::Num(if any { sign * val } else { f64::NAN }))
             }
             "parseFloat" => {
                 let s = Self::arg(&args, 0).to_js_string();
@@ -3046,12 +6697,234 @@ impl<'h> Interp<'h> {
                 x ^= x << 17;
                 Ok(Value::Num((x % 1_000_000) as f64 / 1_000_000.0))
             }
+            "Math.log" => Ok(Value::Num(Self::arg(&args, 0).to_num().ln())),
+            "Math.log2" => Ok(Value::Num(Self::arg(&args, 0).to_num().log2())),
+            "Math.log10" => Ok(Value::Num(Self::arg(&args, 0).to_num().log10())),
+            "Math.exp" => Ok(Value::Num(Self::arg(&args, 0).to_num().exp())),
+            "Math.sign" => { let n = Self::arg(&args, 0).to_num(); Ok(Value::Num(if n.is_nan() { f64::NAN } else if n > 0.0 { 1.0 } else if n < 0.0 { -1.0 } else { 0.0 })) }
+            "Math.trunc" => Ok(Value::Num(Self::arg(&args, 0).to_num().trunc())),
+            "Math.sin" => Ok(Value::Num(Self::arg(&args, 0).to_num().sin())),
+            "Math.cos" => Ok(Value::Num(Self::arg(&args, 0).to_num().cos())),
+            "Math.tan" => Ok(Value::Num(Self::arg(&args, 0).to_num().tan())),
+            "Math.atan2" => Ok(Value::Num(Self::arg(&args, 0).to_num().atan2(Self::arg(&args, 1).to_num()))),
+            "Math.hypot" => Ok(Value::Num(args.iter().map(|v| { let n = v.to_num(); n * n }).sum::<f64>().sqrt())),
+            "Math.clz32" => {
+                let n = Self::arg(&args, 0).to_num() as i64 as u32;
+                Ok(Value::Num(if n == 0 { 32.0 } else { n.leading_zeros() as f64 }))
+            }
+            "Math.imul" => {
+                let a = Self::arg(&args, 0).to_num() as i32;
+                let b = Self::arg(&args, 1).to_num() as i32;
+                Ok(Value::Num(a.wrapping_mul(b) as f64))
+            }
             "Math.max" => Ok(Value::Num(
                 args.iter().map(|v| v.to_num()).fold(f64::NEG_INFINITY, f64::max),
             )),
             "Math.min" => Ok(Value::Num(
                 args.iter().map(|v| v.to_num()).fold(f64::INFINITY, f64::min),
             )),
+            "document.createElement" => {
+                let tag = Self::arg(&args, 0).to_js_string();
+                let id = self.host.create_element(&tag);
+                let lower = tag.to_ascii_lowercase();
+                if let Some(ctor) = self.custom_elements.get(&lower).cloned() {
+                    Ok(self.construct_custom(ctor, id))
+                } else {
+                    Ok(self.element(id))
+                }
+            }
+            "document.createElementNS" => {
+                let tag = Self::arg(&args, 1).to_js_string();
+                let id = self.host.create_element(&tag);
+                let lower = tag.to_ascii_lowercase();
+                if let Some(ctor) = self.custom_elements.get(&lower).cloned() {
+                    Ok(self.construct_custom(ctor, id))
+                } else {
+                    Ok(self.element(id))
+                }
+            }
+            "document.createTextNode" => {
+                let t = Self::arg(&args, 0).to_js_string();
+                let id = self.host.create_text(&t);
+                Ok(self.element(id))
+            }
+            "document.createComment" => {
+                let t = Self::arg(&args, 0).to_js_string();
+                let id = self.host.create_comment(&t);
+                Ok(self.element(id))
+            }
+            "document.createDocumentFragment" => {
+                let id = self.host.create_fragment();
+                Ok(self.element(id))
+            }
+            "element.appendChild" => {
+                let child = Self::arg(&args, 0);
+                let Some(parent) = self.this_node() else { return Ok(child); };
+                let cid = match &child {
+                    Value::Obj(rc) => match rc.borrow().kind {
+                        ObjKind::Element(id) => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let cid = match cid {
+                    Some(id) => id,
+                    None => {
+                        if matches!(child, Value::Null | Value::Undef) {
+                            return Err("appendChild: 参数不是节点".into());
+                        }
+                        let t = child.to_js_string();
+                        self.host.create_text(&t)
+                    }
+                };
+                let moved = if self.host.tag(cid) == "#fragment" { self.host.child_nodes(cid) } else { vec![cid] };
+                self.host.append_child(parent, cid);
+                self.queue_mutation("childList", parent, moved.clone(), Vec::new(), None);
+                for m in &moved { self.connected_subtree(*m); }
+                Ok(child)
+            }
+            "element.insertBefore" => {
+                let child = Self::arg(&args, 0);
+                let r = Self::arg(&args, 1);
+                let Some(parent) = self.this_node() else { return Ok(child); };
+                let cid = if let Value::Obj(rc) = &child {
+                    match rc.borrow().kind {
+                        ObjKind::Element(id) => Some(id),
+                        _ => None,
+                    }
+                } else { None };
+                let Some(cid) = cid else { return Ok(child); };
+                let rid = match &r {
+                    Value::Obj(rc) => match rc.borrow().kind {
+                        ObjKind::Element(id) => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.host.insert_before(parent, cid, rid);
+                self.queue_mutation("childList", parent, vec![cid], Vec::new(), None);
+                self.connected_subtree(cid);
+                Ok(child)
+            }
+            "element.removeChild" => {
+                let child = Self::arg(&args, 0);
+                let Some(parent) = self.this_node() else { return Ok(child); };
+                if let Value::Obj(rc) = &child {
+                    if let ObjKind::Element(cid) = rc.borrow().kind {
+                        self.disconnected_subtree(cid);
+                        self.host.remove_child(parent, cid);
+                        self.queue_mutation("childList", parent, Vec::new(), vec![cid], None);
+                    }
+                }
+                Ok(child)
+            }
+            "element.replaceChild" => {
+                let newc = Self::arg(&args, 0);
+                let oldc = Self::arg(&args, 1);
+                let Some(parent) = self.this_node() else { return Ok(oldc); };
+                let nid = match &newc {
+                    Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(id) => Some(id), _ => None },
+                    _ => None,
+                };
+                let oid = match &oldc {
+                    Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(id) => Some(id), _ => None },
+                    _ => None,
+                };
+                if let (Some(nid), Some(oid)) = (nid, oid) {
+                    self.host.insert_before(parent, nid, Some(oid));
+                    self.host.remove_child(parent, oid);
+                    self.queue_mutation("childList", parent, vec![nid], vec![oid], None);
+                    self.disconnected_subtree(oid);
+                    self.connected_subtree(nid);
+                }
+                Ok(oldc)
+            }
+            "element.append" => {
+                let Some(parent) = self.this_node() else { return Ok(Value::Undef); };
+                for a in &args {
+                    let cid = match a {
+                        Value::Obj(rc) => match rc.borrow().kind {
+                            ObjKind::Element(id) => Some(id),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let new_id = if let Some(cid) = cid {
+                        let moved = if self.host.tag(cid) == "#fragment" { self.host.child_nodes(cid) } else { vec![cid] };
+                        self.host.append_child(parent, cid);
+                        for m in &moved { self.connected_subtree(*m); }
+                        self.queue_mutation("childList", parent, moved, Vec::new(), None);
+                        None
+                    } else if !matches!(a, Value::Null | Value::Undef) {
+                        let t = a.to_js_string();
+                        let id = self.host.create_text(&t);
+                        self.host.append_child(parent, id);
+                        Some(id)
+                    } else { None };
+                    if let Some(id) = new_id {
+                        self.queue_mutation("childList", parent, vec![id], Vec::new(), None);
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "element.removeAttribute" => {
+                let k = Self::arg(&args, 0).to_js_string();
+                if let Some(n) = self.this_node() {
+                    self.host.remove_attr(n, &k);
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some(&k));
+                }
+                Ok(Value::Undef)
+            }
+            "element.hasAttribute" => {
+                let k = Self::arg(&args, 0).to_js_string();
+                let has = self.this_node().map(|n| self.host.get_attr(n, &k).is_some()).unwrap_or(false);
+                Ok(Value::Bool(has))
+            }
+            "element.setAttributeNS" => {
+                let k = Self::arg(&args, 1).to_js_string();
+                let v = Self::arg(&args, 2).to_js_string();
+                if let Some(n) = self.this_node() {
+                    self.host.set_attr(n, &k, &v);
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some(&k));
+                }
+                Ok(Value::Undef)
+            }
+            "element.getAttributeNS" => {
+                let k = Self::arg(&args, 1).to_js_string();
+                let v = self.this_node().and_then(|n| self.host.get_attr(n, &k));
+                Ok(v.map(Value::str).unwrap_or(Value::Null))
+            }
+            "element.removeEventListener" => {
+                if let Some(node) = self.this_node() {
+                    let ev = Self::arg(&args, 0).to_js_string();
+                    if let Value::Func(f) = Self::arg(&args, 1) {
+                        self.listeners.retain(|l| !(l.node == node && l.event == ev && Rc::ptr_eq(&l.func, &f)));
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "element.contains" => {
+                let target = match Self::arg(&args, 0) {
+                    Value::Obj(rc) => match rc.borrow().kind { ObjKind::Element(id) => Some(id), _ => None },
+                    _ => None,
+                };
+                let mut ok = false;
+                if let (Some(mut cur), Some(t)) = (target, self.this_node()) {
+                    loop {
+                        if cur == t { ok = true; break; }
+                        match self.host.parent_node(cur) { Some(p) => cur = p, None => break }
+                    }
+                }
+                Ok(Value::Bool(ok))
+            }
+            "element.rect" => {
+                let mut h = HashMap::new();
+                for k in ["top", "left", "right", "bottom", "width", "height", "x", "y"] {
+                    h.insert(k.to_string(), Value::Num(0.0));
+                }
+                Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain }))))
+            }
+            "element.noop" => Ok(Value::Undef),
             "document.querySelector" => {
                 let sel = Self::arg(&args, 0).to_js_string();
                 let hit = self.host.select(&sel);
@@ -3072,10 +6945,40 @@ impl<'h> Interp<'h> {
                 let hit = self.host.select(&format!("#{id}"));
                 Ok(hit.first().map(|n| self.element(*n)).unwrap_or(Value::Null))
             }
+            "document.getElementsByTagName" => {
+                let t = Self::arg(&args, 0).to_js_string();
+                let hits = if t == "*" {
+                    (1..).take(0).collect::<Vec<usize>>()
+                } else {
+                    self.host.select(&t)
+                };
+                let mut h = HashMap::new();
+                for (i, id) in hits.iter().enumerate() { h.insert(i.to_string(), self.element(*id)); }
+                h.insert("length".into(), Value::Num(hits.len() as f64));
+                Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))))
+            }
+            "document.getElementsByClassName" => {
+                let c = Self::arg(&args, 0).to_js_string().split_whitespace().next().unwrap_or("").to_string();
+                let hits = if c.is_empty() { Vec::new() } else { self.host.select(&format!(".{c}")) };
+                let mut h = HashMap::new();
+                for (i, id) in hits.iter().enumerate() { h.insert(i.to_string(), self.element(*id)); }
+                h.insert("length".into(), Value::Num(hits.len() as f64));
+                Ok(Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr }))))
+            }
             "document.addEventListener" => {
-                // 页面脚本常用 DOMContentLoaded，直接忽略（脚本已在文档解析完后执行）
+                let ev = Self::arg(&args, 0).to_js_string();
+                let capture = match args.get(2) {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Obj(o)) => matches!(o.borrow().props.get("capture"), Some(Value::Bool(true))),
+                    _ => false,
+                };
+                if let Value::Func(f) = Self::arg(&args, 1) {
+                    let docnode = self.host.document_node();
+                    self.listeners.push(Listener { node: docnode, event: ev, func: f, capture });
+                }
                 Ok(Value::Undef)
             }
+            "document.removeEventListener" => Ok(Value::Undef),
             "element.addEventListener" => {
                 if let Some(node) = self.this_node() {
                     let ev = Self::arg(&args, 0).to_js_string();
@@ -3104,24 +7007,27 @@ impl<'h> Interp<'h> {
                 let v = Self::arg(&args, 1).to_js_string();
                 if let Some(n) = self.this_node() {
                     self.host.set_attr(n, &k, &v);
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some(&k));
                 }
                 Ok(Value::Undef)
             }
-            "element.append" => {
+            "element.remove" => {
                 if let Some(n) = self.this_node() {
-                    let v = Self::arg(&args, 0).to_js_string();
-                    if !v.is_empty() {
-                        self.host.set_html(n, &format!("{}{}", self.host.get_text(n), v));
+                    let parent = self.host.parent_node(n);
+                    self.disconnected_subtree(n);
+                    self.host.remove_node(n);
+                    if let Some(p) = parent {
+                        self.queue_mutation("childList", p, Vec::new(), vec![n], None);
                     }
                 }
                 Ok(Value::Undef)
             }
-            "element.remove" => Ok(Value::Undef),
             "style.setProperty" => {
                 let p = Self::arg(&args, 0).to_js_string();
                 let v = Self::arg(&args, 1).to_js_string();
                 if let Some(n) = self.this_node() {
                     self.host.style_set(n, &p, &v);
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some("style"));
                 }
                 Ok(Value::Undef)
             }
@@ -3129,6 +7035,7 @@ impl<'h> Interp<'h> {
                 let p = Self::arg(&args, 0).to_js_string();
                 if let Some(n) = self.this_node() {
                     self.host.style_set(n, &p, "");
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some("style"));
                 }
                 Ok(Value::Undef)
             }
@@ -3146,6 +7053,7 @@ impl<'h> Interp<'h> {
                         cur.push(c);
                     }
                     self.host.set_attr(n, "class", &cur.join(" "));
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some("class"));
                 }
                 Ok(Value::Undef)
             }
@@ -3161,6 +7069,7 @@ impl<'h> Interp<'h> {
                         .filter(|x| x != &c)
                         .collect();
                     self.host.set_attr(n, "class", &cur.join(" "));
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some("class"));
                 }
                 Ok(Value::Undef)
             }
@@ -3180,6 +7089,7 @@ impl<'h> Interp<'h> {
                         next.push(c);
                     }
                     self.host.set_attr(n, "class", &next.join(" "));
+                    self.queue_mutation("attributes", n, Vec::new(), Vec::new(), Some("class"));
                     return Ok(Value::Bool(!has));
                 }
                 Ok(Value::Bool(false))
@@ -3197,6 +7107,247 @@ impl<'h> Interp<'h> {
                     })
                     .unwrap_or(false);
                 Ok(Value::Bool(has))
+            }
+            "array.map" => {
+                let items = self.this_array_items();
+                let f = Self::arg(&args, 0);
+                let mut out = Vec::new();
+                for (i, v) in items.into_iter().enumerate() {
+                    if matches!(f, Value::Func(_)) {
+                        out.push(self.call_value(f.clone(), vec![v, Value::Num(i as f64), self.this_val.clone().unwrap_or(Value::Undef)])?);
+                    }
+                }
+                return Ok(Self::make_array(&out));
+            }
+            "array.filter" => {
+                let items = self.this_array_items();
+                let f = Self::arg(&args, 0);
+                let mut out = Vec::new();
+                for (i, v) in items.into_iter().enumerate() {
+                    if matches!(f, Value::Func(_)) {
+                        let keep = self.call_value(f.clone(), vec![v.clone(), Value::Num(i as f64), self.this_val.clone().unwrap_or(Value::Undef)])?;
+                        if keep.truthy() { out.push(v); }
+                    }
+                }
+                return Ok(Self::make_array(&out));
+            }
+            "array.forEach" => {
+                let items = self.this_array_items();
+                let f = Self::arg(&args, 0);
+                for (i, v) in items.into_iter().enumerate() {
+                    if matches!(f, Value::Func(_)) {
+                        self.call_value(f.clone(), vec![v, Value::Num(i as f64), self.this_val.clone().unwrap_or(Value::Undef)])?;
+                    }
+                }
+                return Ok(Value::Undef);
+            }
+            "array.reduce" | "array.reduceRight" => {
+                let mut items = self.this_array_items();
+                if name == "array.reduceRight" { items.reverse(); }
+                let f = Self::arg(&args, 0);
+                let mut it = items.into_iter();
+                let mut acc = if args.len() >= 2 { args[1].clone() } else { it.next().unwrap_or(Value::Undef) };
+                let mut idx = if args.len() >= 2 { 0usize } else { 1usize };
+                for v in it {
+                    if matches!(f, Value::Func(_)) {
+                        acc = self.call_value(f.clone(), vec![acc, v, Value::Num(idx as f64), self.this_val.clone().unwrap_or(Value::Undef)])?;
+                    }
+                    idx += 1;
+                }
+                return Ok(acc);
+            }
+            "array.some" | "array.every" | "array.find" | "array.findIndex" | "array.findLast" => {
+                let items = self.this_array_items();
+                let f = Self::arg(&args, 0);
+                let mut hit: Option<usize> = None;
+                let iter_rev = name == "array.findLast";
+                let order: Vec<usize> = if iter_rev { (0..items.len()).rev().collect() } else { (0..items.len()).collect() };
+                for i in order {
+                    let v = items[i].clone();
+                    if matches!(f, Value::Func(_)) {
+                        let r = self.call_value(f.clone(), vec![v.clone(), Value::Num(i as f64), self.this_val.clone().unwrap_or(Value::Undef)])?;
+                        if r.truthy() { hit = Some(i); break; }
+                    }
+                }
+                return Ok(match name {
+                    "array.some" => Value::Bool(hit.is_some()),
+                    "array.every" => Value::Bool(hit.is_none()),
+                    "array.find" | "array.findLast" => hit.map(|i| items[i].clone()).unwrap_or(Value::Undef),
+                    "array.findIndex" => Value::Num(hit.map(|i| i as f64).unwrap_or(-1.0)),
+                    _ => Value::Undef,
+                });
+            }
+            "array.includes" => {
+                let items = self.this_array_items();
+                let needle = Self::arg(&args, 0);
+                let from = args.get(1).map(|v| v.to_num() as usize).unwrap_or(0);
+                let hit = items.iter().skip(from).any(|v| self.binop("===", v.clone(), needle.clone()).truthy());
+                return Ok(Value::Bool(hit));
+            }
+            "array.indexOf" => {
+                let items = self.this_array_items();
+                let needle = Self::arg(&args, 0);
+                let from = args.get(1).map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
+                let pos = items.iter().enumerate().skip(from).find(|(_, v)| self.binop("===", (*v).clone(), needle.clone()).truthy()).map(|(i, _)| i as f64).unwrap_or(-1.0);
+                return Ok(Value::Num(pos));
+            }
+            "array.lastIndexOf" => {
+                let items = self.this_array_items();
+                let needle = Self::arg(&args, 0);
+                let pos = items.iter().enumerate().rev().find(|(_, v)| self.binop("===", (*v).clone(), needle.clone()).truthy()).map(|(i, _)| i as f64).unwrap_or(-1.0);
+                return Ok(Value::Num(pos));
+            }
+            "array.slice" => {
+                let items = self.this_array_items();
+                let len = items.len() as i64;
+                let norm = |x: i64| if x < 0 { (len + x).max(0) } else { x.min(len) };
+                let a = args.get(0).map(|v| norm(v.to_num() as i64)).unwrap_or(0);
+                let b = args.get(1).map(|v| norm(v.to_num() as i64)).unwrap_or(len);
+                let out: Vec<Value> = if a < b { items[a as usize..b as usize].to_vec() } else { Vec::new() };
+                return Ok(Self::make_array(&out));
+            }
+            "array.splice" => {
+                let mut items = self.this_array_items();
+                let len = items.len() as i64;
+                let start = args.get(0).map(|v| { let x = v.to_num() as i64; if x < 0 { (len + x).max(0) } else { x.min(len) } }).unwrap_or(0) as usize;
+                let del = args.get(1).map(|v| (v.to_num().max(0.0) as usize).min(items.len().saturating_sub(start))).unwrap_or(items.len().saturating_sub(start));
+                let removed: Vec<Value> = items.splice(start..(start + del).min(items.len()), args.iter().skip(2).cloned()).collect();
+                self.set_this_array(items);
+                return Ok(Self::make_array(&removed));
+            }
+            "array.concat" => {
+                let mut out = self.this_array_items();
+                for a in args.iter() {
+                    if let Value::Obj(rc) = a {
+                        if matches!(rc.borrow().kind, ObjKind::Arr) {
+                            let len = rc.borrow().props.get("length").map(|v| v.to_num() as usize).unwrap_or(0);
+                            for i in 0..len {
+                                let v = rc.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undef);
+                                out.push(v);
+                            }
+                            continue;
+                        }
+                    }
+                    out.push(a.clone());
+                }
+                return Ok(Self::make_array(&out));
+            }
+            "array.reverse" => {
+                let mut items = self.this_array_items();
+                items.reverse();
+                self.set_this_array(items.clone());
+                return Ok(Self::make_array(&items));
+            }
+            "array.sort" => {
+                let mut items = self.this_array_items();
+                if let Some(f @ Value::Func(_)) = args.get(0).cloned() {
+                    // 插入排序，够小数组用
+                    for i in 1..items.len() {
+                        let mut j = i;
+                        while j > 0 {
+                            let r = self.call_value(f.clone(), vec![items[j - 1].clone(), items[j].clone()])?;
+                            if r.to_num() > 0.0 {
+                                items.swap(j - 1, j);
+                                j -= 1;
+                            } else { break; }
+                        }
+                    }
+                } else {
+                    items.sort_by(|a, b| a.to_js_string().cmp(&b.to_js_string()));
+                }
+                self.set_this_array(items.clone());
+                return Ok(Self::make_array(&items));
+            }
+            "array.shift" => {
+                let items = self.this_array_items();
+                let first = items.first().cloned().unwrap_or(Value::Undef);
+                let rest: Vec<Value> = items.into_iter().skip(1).collect();
+                self.set_this_array(rest);
+                return Ok(first);
+            }
+            "array.unshift" => {
+                let items = self.this_array_items();
+                let mut out: Vec<Value> = args.clone();
+                out.extend(items);
+                let n = out.len();
+                self.set_this_array(out);
+                return Ok(Value::Num(n as f64));
+            }
+            "array.pop" => {
+                let items = self.this_array_items();
+                let last = items.last().cloned().unwrap_or(Value::Undef);
+                let keep = items.len().saturating_sub(1);
+                let rest: Vec<Value> = items.into_iter().take(keep).collect();
+                self.set_this_array(rest);
+                return Ok(last);
+            }
+            "array.flat" => {
+                let depth = args.get(0).map(|v| v.to_num() as i32).unwrap_or(1);
+                fn flatten(items: Vec<Value>, depth: i32, out: &mut Vec<Value>) {
+                    for v in items {
+                        if depth > 0 {
+                            if let Value::Obj(rc) = &v {
+                                if matches!(rc.borrow().kind, ObjKind::Arr) {
+                                    let len = rc.borrow().props.get("length").map(|x| x.to_num() as usize).unwrap_or(0);
+                                    let sub: Vec<Value> = (0..len).map(|i| rc.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undef)).collect();
+                                    flatten(sub, depth - 1, out);
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(v);
+                    }
+                }
+                let mut out = Vec::new();
+                flatten(self.this_array_items(), depth, &mut out);
+                return Ok(Self::make_array(&out));
+            }
+            "array.flatMap" => {
+                let items = self.this_array_items();
+                let f = Self::arg(&args, 0);
+                let mut out = Vec::new();
+                for (i, v) in items.into_iter().enumerate() {
+                    if matches!(f, Value::Func(_)) {
+                        let r = self.call_value(f.clone(), vec![v, Value::Num(i as f64)])?;
+                        if let Value::Obj(rc) = &r {
+                            if matches!(rc.borrow().kind, ObjKind::Arr) {
+                                let len = rc.borrow().props.get("length").map(|x| x.to_num() as usize).unwrap_or(0);
+                                for j in 0..len {
+                                    out.push(rc.borrow().props.get(&j.to_string()).cloned().unwrap_or(Value::Undef));
+                                }
+                                continue;
+                            }
+                        }
+                        out.push(r);
+                    }
+                }
+                return Ok(Self::make_array(&out));
+            }
+            "array.fill" => {
+                let mut items = self.this_array_items();
+                let v = Self::arg(&args, 0);
+                for it in items.iter_mut() { *it = v.clone(); }
+                self.set_this_array(items);
+                return Ok(Self::arg(&args, 0));
+            }
+            "array.at" => {
+                let items = self.this_array_items();
+                let idx = Self::arg(&args, 0).to_num() as i64;
+                let i = if idx < 0 { items.len() as i64 + idx } else { idx };
+                return Ok(if i >= 0 && (i as usize) < items.len() { items[i as usize].clone() } else { Value::Undef });
+            }
+            "array.keys" | "array.values" | "array.entries" => {
+                let items = self.this_array_items();
+                let vals: Vec<Value> = match &name[6..] {
+                    "keys" => (0..items.len()).map(|i| Value::Num(i as f64)).collect(),
+                    "values" => items,
+                    _ => items.iter().enumerate().map(|(i, v)| Self::make_array(&[Value::Num(i as f64), v.clone()])).collect(),
+                };
+                return Ok(Self::make_array(&vals));
+            }
+            "array.toString" => {
+                let items = self.this_array_items();
+                return Ok(Value::str(items.iter().map(|v| v.to_js_string()).collect::<Vec<_>>().join(",")));
             }
             "array.push" => {
                 if let Some(Value::Obj(rc)) = self.this_val.clone() {
@@ -3384,11 +7535,22 @@ impl<'h> Interp<'h> {
             }
             "string.startsWith" => {
                 let s = self.this_val.clone().map(|v| v.to_js_string()).unwrap_or_default();
-                Ok(Value::Bool(s.starts_with(&Self::arg(&args, 0).to_js_string())))
+                let sub = Self::arg(&args, 0).to_js_string();
+                let cs: Vec<char> = s.chars().collect();
+                let pos_arg = Self::arg(&args, 1).to_num();
+                let mut pos = if pos_arg.is_nan() { 0 } else { pos_arg.trunc().max(0.0) as usize };
+                if pos > cs.len() { pos = cs.len(); }
+                let rest: String = cs[pos..].iter().collect();
+                Ok(Value::Bool(rest.starts_with(&sub)))
             }
             "string.endsWith" => {
                 let s = self.this_val.clone().map(|v| v.to_js_string()).unwrap_or_default();
-                Ok(Value::Bool(s.ends_with(&Self::arg(&args, 0).to_js_string())))
+                let sub = Self::arg(&args, 0).to_js_string();
+                let cs: Vec<char> = s.chars().collect();
+                let end_arg = Self::arg(&args, 1).to_num();
+                let end = if end_arg.is_nan() { cs.len() } else { (end_arg.trunc().max(0.0) as usize).min(cs.len()) };
+                let pre: String = cs[..end].iter().collect();
+                Ok(Value::Bool(pre.ends_with(&sub)))
             }
             "string.repeat" => {
                 let s = self.this_val.clone().map(|v| v.to_js_string()).unwrap_or_default();
@@ -3410,6 +7572,57 @@ impl<'h> Interp<'h> {
                 Ok(Value::str(out))
             }
             // ---- Promise ----
+            "Promise.ctor" => {
+                let p = self.make_deferred_promise();
+                let executor = Self::arg(&args, 0);
+                let resolve = self.make_settler(p.clone(), false);
+                let reject = self.make_settler(p.clone(), true);
+                if matches!(executor, Value::Func(_)) {
+                    if let Err(e) = self.call_value(executor, vec![resolve, reject]) {
+                        if let Value::Obj(o) = &p {
+                            let mut b = o.borrow_mut();
+                            b.props.insert("__settled".into(), Value::Bool(true));
+                            b.props.insert("__value".into(), Value::str(e));
+                            b.props.insert("__rejected".into(), Value::Bool(true));
+                        }
+                    }
+                }
+                Ok(p)
+            }
+            "__settlePromise" => {
+                let p = Self::arg(&args, 0);
+                let v = Self::arg(&args, 1);
+                let rej = Self::arg(&args, 2).truthy();
+                if let Value::Obj(o) = &p {
+                    let mut b = o.borrow_mut();
+                    if !matches!(b.props.get("__settled"), Some(Value::Bool(true))) {
+                        b.props.insert("__settled".into(), Value::Bool(true));
+                        b.props.insert("__value".into(), v);
+                        if rej {
+                            b.props.insert("__rejected".into(), Value::Bool(true));
+                        }
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "promise.finally" => {
+                let cur = self.this_val.clone().unwrap_or(Value::Undef);
+                let cb = Self::arg(&args, 0);
+                let next = self.make_promise(Value::Undef);
+                if !matches!(cb, Value::Undef) {
+                    self.micro.push((next.clone(), cur, cb));
+                } else if let Value::Obj(o) = &next {
+                    o.borrow_mut().props.insert("__value".into(), unwrap_promise(&cur));
+                }
+                Ok(next)
+            }
+            "promise.race" => {
+                let items = iterate(&Self::arg(&args, 0));
+                if let Some(first) = items.first() {
+                    return Ok(self.make_promise(unwrap_promise(first)));
+                }
+                Ok(self.make_deferred_promise())
+            }
             "promise.resolve" => {
                 let v = Self::arg(&args, 0);
                 Ok(self.make_promise(v))
@@ -3472,6 +7685,54 @@ impl<'h> Interp<'h> {
                 Ok(next)
             }
             "promise.catch" => Ok(self.this_val.clone().unwrap_or(Value::Undef)),
+            "func.bind" => {
+                let target = self.this_val.clone().unwrap_or(Value::Undef);
+                let this_arg = Self::arg(&args, 0);
+                let bound_args: Vec<Value> = args.iter().skip(1).cloned().collect();
+                let env = Env::new(Some(self.globals.clone()));
+                let bc = self.native("__boundCall", 3);
+                env.declare("__boundCall", bc);
+                env.declare("__fn", target);
+                env.declare("__this", this_arg);
+                env.declare("__bargs", Self::make_array(&bound_args));
+                let body = vec![Stmt::Return(Some(Expr::Call(
+                    Box::new(Expr::Ident("__boundCall".into())),
+                    vec![
+                        Expr::Ident("__fn".into()),
+                        Expr::Ident("__this".into()),
+                        Expr::Ident("__bargs".into()),
+                        Expr::Spread(Box::new(Expr::Ident("a".into()))),
+                    ],
+                )))];
+                return Ok(Value::Func(Rc::new(Func {
+                    name: "bound".into(),
+                    params: vec!["...a".into()],
+                    body: Some(body),
+                    env,
+                    native: None,
+                    class: None,
+                    is_async: false,
+                    props: std::cell::RefCell::new(HashMap::new()),
+                })));
+            }
+            "__boundCall" => {
+                let target = Self::arg(&args, 0);
+                let this_arg = Self::arg(&args, 1);
+                let bound = Self::arg(&args, 2);
+                let mut all: Vec<Value> = iterate(&bound);
+                all.extend(args.iter().skip(3).cloned());
+                let saved = self.this_val.take();
+                self.this_val = if matches!(this_arg, Value::Undef) { None } else { Some(this_arg) };
+                let r = self.call_value(target, all);
+                self.this_val = saved;
+                return r;
+            }
+            "Function.proto" => {
+                let saved = self.this_val.take();
+                let r = self.call_value(Self::arg(&args, 0), Vec::new());
+                self.this_val = saved;
+                return r;
+            }
             "func.call" => {
                 let f = self.this_val.clone().unwrap_or(Value::Undef);
                 let this = Self::arg(&args, 0);
@@ -3514,7 +7775,7 @@ impl<'h> Interp<'h> {
                 self.this_val = saved;
                 r
             }
-            // ---- fetch（同步请求，包成已完成 Promise） ----
+            // ---- fetch（同步请求包成 Promise；带 CORS 预检/ACAO 校验与 Cookie） ----
             "fetch" => {
                 let url = Self::arg(&args, 0).to_js_string();
                 let base = self
@@ -3528,38 +7789,120 @@ impl<'h> Interp<'h> {
                         Err(e) => return Err(format!("fetch 地址无效：{e}")),
                     },
                 };
-                let resp = crate::net::fetch(&full);
-                let (body, status, ok) = match resp {
+                let origin = crate::net::origin_of(&full);
+                let page_origin = self
+                    .base_url
+                    .as_ref()
+                    .and_then(|b| crate::url::Url::parse(b).ok())
+                    .map(|u| crate::net::origin_of(&u))
+                    .unwrap_or_else(|| "null".to_string());
+                let _ = origin;
+                // 解析 fetch(url, { method, headers, body })
+                let init = Self::arg(&args, 1);
+                let mut method = "GET".to_string();
+                let mut body_str: Option<String> = None;
+                let mut req_headers: Vec<(String, String)> = Vec::new();
+                if let Value::Obj(rc) = &init {
+                    let b = rc.borrow();
+                    if let Some(m) = b.props.get("method") {
+                        let ms = m.to_js_string();
+                        if !ms.is_empty() { method = ms.to_ascii_uppercase(); }
+                    }
+                    if let Some(bd) = b.props.get("body") {
+                        if !matches!(bd, Value::Undef | Value::Null) {
+                            body_str = Some(bd.to_js_string());
+                        }
+                    }
+                    if let Some(hs) = b.props.get("headers") {
+                        if let Value::Obj(hrc) = hs {
+                            if matches!(hrc.borrow().kind, ObjKind::Arr) {
+                                let hb = hrc.borrow();
+                                let len = hb.props.get("length").map(|v| v.to_num() as usize).unwrap_or(0);
+                                for i in 0..len {
+                                    if let Some(Value::Obj(pair)) = hb.props.get(&i.to_string()) {
+                                        let p = pair.borrow();
+                                        let k = p.props.get("0").map(|v| v.to_js_string()).unwrap_or_default();
+                                        let v = p.props.get("1").map(|v| v.to_js_string()).unwrap_or_default();
+                                        if !k.is_empty() { req_headers.push((k, v)); }
+                                    }
+                                }
+                            } else {
+                                for (k, v) in hrc.borrow().props.iter() {
+                                    if !k.starts_with("__") { req_headers.push((k.clone(), v.to_js_string())); }
+                                }
+                            }
+                        }
+                    }
+                }
+                let resp = crate::net::fetch_cors(
+                    &full,
+                    &page_origin,
+                    &method,
+                    body_str.as_deref().map(|b| b.as_bytes()),
+                    &req_headers,
+                );
+                let (body, status, ok, headers_obj) = match resp {
                     Ok(r) => {
                         let ok = r.status >= 200 && r.status < 400;
-                        (String::from_utf8_lossy(&r.body).to_string(), r.status, ok)
+                        let mut hm = HashMap::new();
+                        for (k, v) in &r.headers {
+                            hm.insert(k.clone(), Value::str(v.clone()));
+                            hm.insert(format!("__raw:{}", k), Value::str(v.clone()));
+                        }
+                        let get_fn = self.native("response.headers.get", 1);
+                        hm.insert("get".into(), get_fn);
+                        (String::from_utf8_lossy(&r.body).to_string(), r.status, ok, Some(hm))
                     }
-                    Err(e) => (String::new(), 0, false),
+                    Err(e) => {
+                        // 浏览器控制台会记录 CORS/网络错误；Promise 以失败状态返回
+                        eprintln!("[js] fetch 失败: {e}");
+                        self.state.errors.push(format!("fetch: {e}"));
+                        (e, 0u16, false, None)
+                    }
                 };
                 let text_fn = self.native("response.text", 0);
                 let json_fn = self.native("response.json", 0);
+                let headers_val = match headers_obj {
+                    Some(hm) => Value::Obj(Rc::new(RefCell::new(Obj { props: hm, kind: ObjKind::Plain }))),
+                    None => Value::Undef,
+                };
                 let h = vec![
                     ("__promise", Value::Bool(true)),
                     ("__value", Value::Undef),
+                    ("__settled", Value::Bool(true)),
                     ("then", self.native("promise.then", 1)),
+                    ("catch", self.native("promise.catch", 1)),
+                    ("finally", self.native("promise.finally", 1)),
                 ];
-                let inner = self.make_obj_with(
-                    ObjKind::Plain,
-                    vec![
-                        ("__body", Value::str(body)),
-                        ("status", Value::Num(status as f64)),
-                        ("ok", Value::Bool(ok)),
-                        ("text", text_fn),
-                        ("json", json_fn),
-                    ],
-                );
+                let inner_props = vec![
+                    ("__body", Value::str(body)),
+                    ("status", Value::Num(status as f64)),
+                    ("ok", Value::Bool(ok)),
+                    ("headers", headers_val),
+                    ("text", text_fn),
+                    ("json", json_fn),
+                ];
+                let inner = self.make_obj_with(ObjKind::Plain, inner_props);
                 let p = self.make_obj_with(ObjKind::Plain, h);
                 if let Value::Obj(rc) = &p {
-                    rc.borrow_mut()
-                        .props
-                        .insert("__value".into(), inner);
+                    let mut b = rc.borrow_mut();
+                    b.props.insert("__value".into(), inner);
+                    if status == 0 || !ok && status == 0 {
+                        b.props.insert("__rejected".into(), Value::Bool(true));
+                    }
                 }
                 Ok(p)
+            }
+            "response.headers.get" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                let cur = self.this_val.clone().unwrap_or(Value::Undef);
+                Ok(match cur {
+                    Value::Obj(rc) => {
+                        let b = rc.borrow();
+                        b.props.get(&name).or_else(|| b.props.get(&format!("__raw:{name}"))).cloned().unwrap_or(Value::Null)
+                    }
+                    _ => Value::Null,
+                })
             }
             "response.text" => {
                 let cur = self.this_val.clone().unwrap_or(Value::Undef);
@@ -3612,14 +7955,28 @@ impl<'h> Interp<'h> {
     }
 
     fn element(&mut self, id: usize) -> Value {
-        self.make_obj(ObjKind::Element(id))
+        if let Some(v) = SHARED_ELEMENTS.with(|m| m.borrow().get(&id).cloned()) { return v; }
+        let v = self.make_obj(ObjKind::Element(id));
+        SHARED_ELEMENTS.with(|m| { m.borrow_mut().insert(id, v.clone()); });
+        v
     }
 
     /// 触发一次事件：捕获阶段（根→目标）→ 目标 → 冒泡阶段（目标→根）。
     /// 事件对象带 `stopPropagation` / `preventDefault`，
     /// `addEventListener` 第三参数为 true 或在 `{capture:true}` 时进捕获阶段。
-    pub fn dispatch(&mut self, node: usize, event: &str, node_path: &[usize]) {
-        self.dispatch_with(node, event, node_path, Vec::new());
+    pub fn dispatch(&mut self, node: usize, event: &str, node_path: &[usize]) -> bool {
+        let r = self.dispatch_with(node, event, node_path, Vec::new());
+        self.drain_microtasks();
+        self.flush_mutations();
+        r
+    }
+
+    fn event_prevented(ev: &Value) -> bool {
+        if let Value::Obj(o) = ev {
+            matches!(o.borrow().props.get("__prevented"), Some(Value::Bool(true)))
+        } else {
+            false
+        }
     }
 
     /// 带额外字段的事件（如鼠标坐标 `clientX/clientY`）
@@ -3629,7 +7986,7 @@ impl<'h> Interp<'h> {
         event: &str,
         node_path: &[usize],
         extra: Vec<(&str, Value)>,
-    ) {
+    ) -> bool {
         let stop = self.native("event.stopPropagation", 0);
         let stop_imm = self.native("event.stopImmediatePropagation", 0);
         let prevent = self.native("event.preventDefault", 0);
@@ -3650,36 +8007,345 @@ impl<'h> Interp<'h> {
         }
         let ev = self.make_obj_with(ObjKind::Plain, props);
 
-        // node_path 是"叶子→根"，捕获要从根往叶子走
+        // node_path 是"叶子→根"，捕获要从根往叶子走；末尾补 document 节点（0）
         let mut chain: Vec<usize> = node_path.to_vec();
         if chain.is_empty() || chain[0] != node {
             chain.insert(0, node);
+        }
+        if chain.last().copied() != Some(self.host.document_node()) {
+            chain.push(self.host.document_node());
         }
         chain.dedup();
         let mut capture_order: Vec<usize> = chain.clone();
         capture_order.reverse();
 
-        // 1) 捕获阶段（目标自身不在这里，避免重复触发）
+        // 1) 捕获阶段（window 在最顶层，目标自身不在这里，避免重复触发）
+        if !self.fire(usize::MAX, event, &ev, true, node) { return Self::event_prevented(&ev); }
         for target in &capture_order {
             if *target == node {
                 continue;
             }
             if !self.fire(*target, event, &ev, true, node) {
-                return;
+                return Self::event_prevented(&ev);
             }
         }
         // 2) 目标阶段：捕获监听器先跑，再跑冒泡监听器
         if !self.fire(node, event, &ev, true, node) {
-            return;
+            return Self::event_prevented(&ev);
         }
         if !self.fire(node, event, &ev, false, node) {
-            return;
+            return Self::event_prevented(&ev);
         }
-        // 3) 冒泡阶段：从目标的父节点往根
+        // 3) 冒泡阶段：从目标的父节点往根，最后到 window
         for target in chain.iter().skip(1) {
             if !self.fire(*target, event, &ev, false, node) {
-                return;
+                return Self::event_prevented(&ev);
             }
+        }
+        let _ = self.fire(usize::MAX, event, &ev, false, node);
+        Self::event_prevented(&ev)
+    }
+
+    // ------------------------------------------------------------ P1 运行时支撑
+
+    fn ensure_history(&mut self) {
+        if self.history_inited { return; }
+        self.history_inited = true;
+        let url = PAGE_URL.with(|p| p.borrow().clone())
+            .or_else(|| self.base_url.clone())
+            .unwrap_or_default();
+        self.history_entries = vec![(url, Value::Null)];
+        self.history_idx = 0;
+        self.sync_history_obj();
+    }
+
+    fn sync_history_obj(&mut self) {
+        if let Some(Value::Obj(h)) = self.globals.get("history") {
+            let state = self.history_entries.get(self.history_idx).map(|e| e.1.clone()).unwrap_or(Value::Null);
+            let len = self.history_entries.len().max(1) as f64;
+            let mut b = h.borrow_mut();
+            b.props.insert("state".into(), state);
+            b.props.insert("length".into(), Value::Num(len));
+        }
+    }
+
+    fn update_location_props(&mut self, url: &str) {
+        let (proto, host, port, path, search, hash) = Self::url_parse(url, None);
+        let origin = if proto.is_empty() || host.is_empty() { "null".to_string() } else {
+            let hp = if port.is_empty() { host.clone() } else { format!("{host}:{port}") };
+            format!("{proto}//{hp}")
+        };
+        let hostport = if port.is_empty() { host.clone() } else { format!("{host}:{port}") };
+        let href = if origin == "null" { url.to_string() } else { format!("{origin}{path}{search}{hash}") };
+        if let Some(Value::Obj(loc)) = self.globals.get("location") {
+            let mut b = loc.borrow_mut();
+            b.props.insert("href".into(), Value::str(href));
+            b.props.insert("protocol".into(), Value::str(proto));
+            b.props.insert("host".into(), Value::str(hostport));
+            b.props.insert("hostname".into(), Value::str(host));
+            b.props.insert("port".into(), Value::str(port));
+            b.props.insert("pathname".into(), Value::str(path));
+            b.props.insert("search".into(), Value::str(search));
+            b.props.insert("hash".into(), Value::str(hash));
+            b.props.insert("origin".into(), Value::str(origin));
+        }
+    }
+
+    fn set_current_url(&mut self, url: &str) {
+        PAGE_URL.with(|p| *p.borrow_mut() = Some(url.to_string()));
+        self.base_url = Some(url.to_string());
+        self.spa_url = Some(url.to_string());
+        self.update_location_props(url);
+    }
+
+    fn resolve_url_against(base: &str, rel: &str) -> String {
+        let rel = rel.trim();
+        if rel.is_empty() { return base.to_string(); }
+        let has_scheme = rel.find("://").map(|i| i > 0 && !rel[..i].contains('/')).unwrap_or(false)
+            || rel.starts_with("data:") || rel.starts_with("mailto:") || rel.starts_with("javascript:");
+        if has_scheme { return rel.to_string(); }
+        let scheme_end = base.find("://").map(|i| i + 3);
+        if rel.starts_with("//") {
+            if let Some(se) = base.find("://") { return format!("{}:{}", &base[..se], rel); }
+            return rel.to_string();
+        }
+        let (base_no_hash, _base_hash) = match base.find('#') { Some(i) => (&base[..i], &base[i..]), None => (base, "") };
+        if let Some(h) = rel.strip_prefix('#') {
+            return format!("{base_no_hash}#{h}");
+        }
+        let (base_no_q, _base_q) = match base_no_hash.find('?') { Some(i) => (&base_no_hash[..i], &base_no_hash[i..]), None => (base_no_hash, "") };
+        if let Some(q) = rel.strip_prefix('?') {
+            return format!("{base_no_q}?{q}");
+        }
+        let (prefix, base_path) = if let Some(se) = scheme_end {
+            let rest = &base[se..];
+            match rest.find('/') {
+                Some(i) => (&base[..se + i], &rest[i..]),
+                None => (base, "/"),
+            }
+        } else {
+            ("", base_no_q)
+        };
+        let mut segs: Vec<&str> = if rel.starts_with('/') { Vec::new() } else {
+            base_path.rsplit_once('/').map(|(d, _)| d.split('/').filter(|x| !x.is_empty()).collect()).unwrap_or_default()
+        };
+        for part in rel.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => { segs.pop(); }
+                x => segs.push(x),
+            }
+        }
+        let path = format!("/{}", segs.join("/"));
+        if prefix.is_empty() { path } else { format!("{prefix}{path}") }
+    }
+
+    fn history_apply(&mut self, replace: bool, state: Value, rel: Option<String>) {
+        self.ensure_history();
+        let cur = self.history_entries.get(self.history_idx).map(|e| e.0.clone())
+            .or_else(|| PAGE_URL.with(|p| p.borrow().clone())).unwrap_or_default();
+        let next_url = match rel {
+            Some(r) if !r.is_empty() => {
+                let resolved = Self::resolve_url_against(&cur, &r);
+                // 只允许同源（pushState 安全约束）；本地文件/特殊地址放过
+                let cd = Self::url_parse(&cur, None);
+                let nd = Self::url_parse(&resolved, None);
+                if !cd.0.is_empty() && !nd.0.is_empty() && (cd.0 != nd.0 || cd.1 != nd.1 || cd.2 != nd.2) {
+                    cur.clone()
+                } else { resolved }
+            }
+            _ => cur.clone(),
+        };
+        let st = if matches!(state, Value::Undef) { Value::Null } else { state };
+        let hi = self.history_idx;
+        if replace {
+            if let Some(e) = self.history_entries.get_mut(hi) {
+                e.0 = next_url.clone();
+                e.1 = st;
+            }
+        } else {
+            if hi + 1 < self.history_entries.len() {
+                self.history_entries.truncate(hi + 1);
+            }
+            self.history_entries.push((next_url.clone(), st));
+            self.history_idx = self.history_entries.len() - 1;
+        }
+        if next_url != cur {
+            self.set_current_url(&next_url);
+        }
+        self.sync_history_obj();
+    }
+
+    fn history_go(&mut self, delta: i64) {
+        self.ensure_history();
+        let n = self.history_entries.len() as i64;
+        if n == 0 { return; }
+        let ni = (self.history_idx as i64 + delta).clamp(0, n - 1) as usize;
+        if ni == self.history_idx || ni >= self.history_entries.len() { return; }
+        let old_url = PAGE_URL.with(|p| p.borrow().clone()).unwrap_or_default();
+        let old_hash = Self::url_parse(&old_url, None).5;
+        self.history_idx = ni;
+        let (url, state) = self.history_entries[ni].clone();
+        self.set_current_url(&url);
+        self.sync_history_obj();
+        self.dispatch_with(0, "popstate", &[0], vec![("state", state)]);
+        let new_hash = Self::url_parse(&url, None).5;
+        if new_hash != old_hash {
+            self.dispatch_with(0, "hashchange", &[0], vec![("oldURL", Value::str(old_url)), ("newURL", Value::str(url))]);
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+    }
+
+    /// P1 生命周期：loading → interactive（DOMContentLoaded）→ complete（load）
+    pub fn fire_load_events(&mut self) {
+        self.ensure_history();
+        self.ready_state = "interactive".into();
+        self.dispatch_with(0, "readystatechange", &[0], Vec::new());
+        self.dispatch_with(0, "DOMContentLoaded", &[0], Vec::new());
+        self.ready_state = "complete".into();
+        self.dispatch_with(0, "readystatechange", &[0], Vec::new());
+        self.dispatch_with(0, "load", &[0], Vec::new());
+        self.drain_microtasks();
+        self.flush_mutations();
+    }
+
+    fn node_list_value(&mut self, ids: &[usize]) -> Value {
+        let mut h = HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            h.insert(i.to_string(), self.element(*id));
+        }
+        h.insert("length".into(), Value::Num(ids.len() as f64));
+        Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr })))
+    }
+
+    fn queue_mutation(&mut self, kind: &str, target: usize, added: Vec<usize>, removed: Vec<usize>, attr: Option<&str>) {
+        if self.observers.is_empty() { return; }
+        let matched: Vec<usize> = self.observers.iter().enumerate().filter(|(_, o)| {
+            let ok_kind = match kind {
+                "childList" => o.child_list,
+                "attributes" => o.attributes,
+                "characterData" => o.character_data,
+                _ => false,
+            };
+            if !ok_kind { return false; }
+            if target == o.target { return true; }
+            if !o.subtree { return false; }
+            let mut cur = self.host.parent_node(target);
+            let mut depth = 0;
+            while let Some(p) = cur {
+                if p == o.target { return true; }
+                cur = self.host.parent_node(p);
+                depth += 1;
+                if depth > 256 { break; }
+            }
+            false
+        }).map(|(i, _)| i).collect();
+        for oi in matched {
+            let tval = self.element(target);
+            let added_v = self.node_list_value(&added);
+            let removed_v = self.node_list_value(&removed);
+            let mut h = HashMap::new();
+            h.insert("type".into(), Value::str(kind));
+            h.insert("target".into(), tval);
+            h.insert("addedNodes".into(), added_v);
+            h.insert("removedNodes".into(), removed_v);
+            h.insert("attributeName".into(), match attr { Some(a) => Value::str(a), None => Value::Null });
+            h.insert("oldValue".into(), Value::Null);
+            h.insert("previousSibling".into(), Value::Null);
+            h.insert("nextSibling".into(), Value::Null);
+            let rec = Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain })));
+            self.observers[oi].pending.push(rec);
+        }
+    }
+
+    pub fn flush_mutations(&mut self) {
+        for _ in 0..8 {
+            let Some(oi) = self.observers.iter().position(|o| !o.pending.is_empty()) else { break };
+            let records = std::mem::take(&mut self.observers[oi].pending);
+            let cb = self.observers[oi].callback.clone();
+            let obj = self.observers[oi].obj.clone();
+            if !matches!(cb, Value::Func(_)) { continue; }
+            let mut h = HashMap::new();
+            for (i, r) in records.iter().enumerate() { h.insert(i.to_string(), r.clone()); }
+            h.insert("length".into(), Value::Num(records.len() as f64));
+            let arr = Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Arr })));
+            let saved = self.this_val.take();
+            self.this_val = Some(obj.clone());
+            let r = self.call_value(cb, vec![arr, obj]);
+            self.this_val = saved;
+            if let Err(e) = r { self.errors.push(e.clone()); self.host.fail(&e); }
+        }
+    }
+
+    fn construct_custom(&mut self, ctor: Value, id: usize) -> Value {
+        let wrapper = self.element(id);
+        let Value::Func(fun) = ctor.clone() else { return wrapper };
+        if let Value::Obj(rc) = &wrapper {
+            if let Some(cv) = &fun.class {
+                let mut b = rc.borrow_mut();
+                b.kind = ObjKind::Element(id);
+                b.props.insert("__proto__".into(), Value::Obj(cv.proto.clone()));
+            }
+            self.custom_instances.insert(id, wrapper.clone());
+            SHARED_ELEMENTS.with(|m| { m.borrow_mut().insert(id, wrapper.clone()); });
+        }
+        if let Some(body) = fun.body.clone() {
+            if !body.is_empty() {
+                let env = Env::new_func(Some(fun.env.clone()));
+                for (i, p) in fun.params.iter().enumerate() {
+                    if let Some(rest) = p.strip_prefix("...") {
+                        env.declare(rest, self.node_list_value(&[]));
+                    } else {
+                        let _ = i;
+                    }
+                }
+                self.hoist(&body, &env);
+                self.hoist_vars(&body, &env);
+                let saved = self.this_val.take();
+                self.this_val = Some(wrapper.clone());
+                let r = self.exec_block(&body, &env);
+                self.this_val = saved;
+                if let Err(e) = r {
+                    self.errors.push(e.clone());
+                    self.host.fail(&e);
+                }
+            }
+        }
+        wrapper
+    }
+
+    fn invoke_lifecycle(&mut self, id: usize, name: &str) {
+        let Some(wrapper) = self.custom_instances.get(&id).cloned() else { return };
+        let f = self.get_prop(&wrapper, name);
+        if matches!(f, Value::Func(_)) {
+            let saved = self.this_val.take();
+            self.this_val = Some(wrapper);
+            let r = self.call_value(f, Vec::new());
+            self.this_val = saved;
+            if let Err(e) = r { self.errors.push(e.clone()); self.host.fail(&e); }
+        }
+    }
+
+    fn connected_subtree(&mut self, id: usize) {
+        let mut stack = vec![id];
+        let mut seen = 0;
+        while let Some(n) = stack.pop() {
+            seen += 1;
+            if seen > 4096 { break; }
+            self.invoke_lifecycle(n, "connectedCallback");
+            for c in self.host.child_nodes(n) { stack.push(c); }
+        }
+    }
+
+    fn disconnected_subtree(&mut self, id: usize) {
+        let mut stack = vec![id];
+        let mut seen = 0;
+        while let Some(n) = stack.pop() {
+            seen += 1;
+            if seen > 4096 { break; }
+            self.invoke_lifecycle(n, "disconnectedCallback");
+            for c in self.host.child_nodes(n) { stack.push(c); }
         }
     }
 
@@ -3698,16 +8364,43 @@ impl<'h> Interp<'h> {
             .filter(|l| l.node == target && l.event == event && l.capture == capture)
             .map(|l| l.func.clone())
             .collect();
-        for f in hits {
+        if std::env::var("PRISM_JS_TRACE").is_ok() && event == "click" {
+            eprintln!("[evt] node={target} event={event} capture={capture} hits={}", hits.len());
+        }
+        let mut handlers: Vec<Value> = hits.into_iter().map(Value::Func).collect();
+        // P1：支持 el.onclick / window.onpopstate / document.on... 这类属性处理器
+        if !capture {
+            let key = format!("on{event}");
+            let hv = if target == usize::MAX {
+                self.globals.get(&key).unwrap_or(Value::Undef)
+            } else if target == self.host.document_node() {
+                match self.globals.get("document") {
+                    Some(Value::Obj(d)) => d.borrow().props.get(&key).cloned().unwrap_or(Value::Undef),
+                    _ => Value::Undef,
+                }
+            } else {
+                match self.element(target) {
+                    Value::Obj(rc) => rc.borrow().props.get(&key).cloned().unwrap_or(Value::Undef),
+                    _ => Value::Undef,
+                }
+            };
+            if let Value::Func(f) = hv { handlers.push(Value::Func(f)); }
+        }
+        for f in handlers {
             // currentTarget 必须是正在处理的那个节点
-            if let (Value::Obj(o), Value::Obj(e)) = (self.element(target), ev) {
+            let target_val = if target == usize::MAX {
+                self.globals.get("window").unwrap_or(Value::Undef)
+            } else {
+                self.element(target)
+            };
+            if let (Value::Obj(o), Value::Obj(e)) = (target_val.clone(), ev) {
                 e.borrow_mut()
                     .props
                     .insert("currentTarget".into(), Value::Obj(o));
             }
             let saved = self.this_val.take();
-            self.this_val = Some(self.element(target));
-            if let Err(e) = self.call_value(Value::Func(f), vec![ev.clone()]) {
+            self.this_val = Some(target_val);
+            if let Err(e) = self.call_value(f, vec![ev.clone()]) {
                 self.errors.push(e.clone());
                 self.host.fail(&e);
             }
@@ -3926,9 +8619,12 @@ mod tests {
                 Some(Value::Func(f)) => f,
                 _ => panic!("拿不到函数 {n}"),
             };
-            it.listeners.push(Listener { node: 1, event: "click".into(), func: grab(&it, "cap"), capture: true });
-            it.listeners.push(Listener { node: 1, event: "click".into(), func: grab(&it, "bub"), capture: false });
-            it.listeners.push(Listener { node: 5, event: "click".into(), func: grab(&it, "tgt"), capture: false });
+            let f_cap = grab(&it, "cap");
+            let f_bub = grab(&it, "bub");
+            let f_tgt = grab(&it, "tgt");
+            it.listeners.push(Listener { node: 1, event: "click".into(), func: f_cap, capture: true });
+            it.listeners.push(Listener { node: 1, event: "click".into(), func: f_bub, capture: false });
+            it.listeners.push(Listener { node: 5, event: "click".into(), func: f_tgt, capture: false });
             // 路径：目标 5 → 父 3 → 根 1
             it.dispatch(5, "click", &[5, 3, 1]);
         }
@@ -3948,8 +8644,10 @@ mod tests {
                 Some(Value::Func(f)) => f,
                 _ => panic!("拿不到函数 {n}"),
             };
-            it.listeners.push(Listener { node: 1, event: "click".into(), func: grab(&it, "bub"), capture: false });
-            it.listeners.push(Listener { node: 5, event: "click".into(), func: grab(&it, "tgt"), capture: false });
+            let f_bub = grab(&it, "bub");
+            let f_tgt = grab(&it, "tgt");
+            it.listeners.push(Listener { node: 1, event: "click".into(), func: f_bub, capture: false });
+            it.listeners.push(Listener { node: 5, event: "click".into(), func: f_tgt, capture: false });
             it.dispatch(5, "click", &[5, 3, 1]);
         }
         assert_eq!(h.log, vec!["target"]);
@@ -5013,10 +9711,10 @@ mod js_more_tests {
             "let add = (a, b) => a + b;
              let sq = x => x * x;
              console.log(add(2, 3));
-             console.log([1,2,3].map);
+             console.log(typeof [1,2,3].map);
              console.log(sq(4));",
         );
-        assert_eq!(out, vec!["5", "undefined", "16"]);
+        assert_eq!(out, vec!["5", "function", "16"]);
     }
 
     #[test]

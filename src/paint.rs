@@ -152,9 +152,69 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn stroke_round_rect(&mut self, r: Rect, radius: f32, width: f32, c: Color) {
+        if c.a == 0 || width <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let s = self.scale;
+        let r = Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
+        let rad = (radius * s).min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+        let width = width * s;
+        let scroll = self.scroll_y * s;
+        let ir = Rect { x: r.x + width, y: r.y + width, w: r.w - width * 2.0, h: r.h - width * 2.0 };
+        let irad = (rad - width).max(0.0);
+        if rad < 0.75 {
+            return;
+        }
+        let inside = |px: f32, py: f32, rr: Rect, rd: f32| -> bool {
+            if px < rr.x || px >= rr.right() || py < rr.y || py >= rr.bottom() {
+                return false;
+            }
+            let corners = [
+                (rr.x + rd, rr.y + rd, 0i32, 0i32),
+                (rr.right() - rd, rr.y + rd, 1, 0),
+                (rr.x + rd, rr.bottom() - rd, 0, 1),
+                (rr.right() - rd, rr.bottom() - rd, 1, 1),
+            ];
+            for &(cx, cy, hx, hy) in &corners {
+                let in_x = if hx == 0 { px < cx } else { px > cx };
+                let in_y = if hy == 0 { py < cy } else { py > cy };
+                if in_x && in_y && ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() > rd {
+                    return false;
+                }
+            }
+            true
+        };
+        let y0 = (r.y - scroll).floor() as i32;
+        let y1 = (r.bottom() - scroll).ceil() as i32;
+        let x0 = r.x.floor() as i32;
+        let x1 = r.right().ceil() as i32;
+        for sy in y0..y1 {
+            for sx in x0..x1 {
+                let px = sx as f32 + 0.5;
+                let py = sy as f32 + scroll + 0.5;
+                if inside(px, py, r, rad) && !inside(px, py, ir, irad) {
+                    self.blend(sx, sy, c, 1.0);
+                }
+            }
+        }
+    }
+
     fn draw_borders(&mut self, b: &LayoutBox) {
         let bx = b.border_box();
         let c = b.style.border_colors;
+        let edges = b.border;
+        let uniform = (edges.top - edges.left).abs() < 0.01
+            && (edges.top - edges.right).abs() < 0.01
+            && (edges.top - edges.bottom).abs() < 0.01
+            && edges.top > 0.0
+            && c[0] == c[1] && c[0] == c[2] && c[0] == c[3]
+            && b.draw_edges.iter().all(|&x| x);
+        let radius = b.style.border_radius;
+        if radius > 0.75 && uniform && radius.min(bx.w / 2.0).min(bx.h / 2.0) >= 0.75 {
+            self.stroke_round_rect(bx, radius, edges.top, c[0]);
+            return;
+        }
         if b.border.top > 0.0 && c[0].a > 0 && b.draw_edges[0] {
             self.fill_rect(Rect { x: bx.x, y: bx.y, w: bx.w, h: b.border.top }, c[0]);
         }
@@ -205,6 +265,58 @@ impl<'a> Painter<'a> {
         }
     }
 
+
+    fn blit_glyph_stroke(&mut self, g: &Glyph, gx: i32, gy: i32, r: f32, c: Color) {
+        let ir = r.ceil() as i32;
+        if ir <= 0 || g.w == 0 || g.h == 0 {
+            return;
+        }
+        let mut offs: Vec<(i32, i32)> = Vec::new();
+        let rr = (r + 0.75) * (r + 0.75);
+        for dy in -ir..=ir {
+            for dx in -ir..=ir {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                if (dx * dx + dy * dy) as f32 <= rr {
+                    offs.push((dx, dy));
+                }
+            }
+        }
+        if offs.is_empty() {
+            offs.extend([(-1, 0), (1, 0), (0, -1), (0, 1)]);
+        }
+        let gw = g.w as i32;
+        let gh = g.h as i32;
+        let pad = ir;
+        for y in -pad..gh + pad {
+            for x in -pad..gw + pad {
+                let inside = if x >= 0 && x < gw && y >= 0 && y < gh {
+                    g.cov[(y * gw + x) as usize] as f32 / 255.0
+                } else {
+                    0.0
+                };
+                if inside > 0.35 {
+                    continue; // 字形内部保持镂空，只画外沿描边环
+                }
+                let mut m = 0u8;
+                for &(dx, dy) in &offs {
+                    let sx = x + dx;
+                    let sy = y + dy;
+                    if sx >= 0 && sx < gw && sy >= 0 && sy < gh {
+                        let cv = g.cov[(sy * gw + sx) as usize];
+                        if cv > m {
+                            m = cv;
+                        }
+                    }
+                }
+                if m > 0 {
+                    self.blend(gx + x, gy + y, c, m as f32 / 255.0);
+                }
+            }
+        }
+    }
+
     pub fn draw_text(&mut self, x: f32, baseline: f32, text: &str, style: &ComputedStyle) {
         let bold = style.is_bold();
         let italic = style.font_style == FontStyle::Italic;
@@ -213,13 +325,20 @@ impl<'a> Painter<'a> {
         let font_size = style.font_size * s;
         let mut pen = x * s;
         let base_y = (baseline - self.scroll_y) * s;
+        let stroke_w = style.text_stroke_width * s;
+        let stroke_col = style.text_stroke_color;
         for ch in text.chars() {
             if let Some(g) = self.fonts.glyph(style.family, font_size, ch, bold, italic) {
                 let gx = (pen + g.left).round() as i32;
                 let gy = (base_y - g.top).round() as i32;
-                self.blit_glyph(&g, gx, gy, style.color);
-                if g.synth_bold {
-                    self.blit_glyph(&g, gx + (1.0 * s).round() as i32, gy, style.color);
+                if stroke_w > 0.3 && stroke_col.a > 0 {
+                    self.blit_glyph_stroke(&g, gx, gy, stroke_w / 2.0, stroke_col);
+                }
+                if style.color.a > 0 {
+                    self.blit_glyph(&g, gx, gy, style.color);
+                    if g.synth_bold {
+                        self.blit_glyph(&g, gx + (1.0 * s).round() as i32, gy, style.color);
+                    }
                 }
                 pen += g.advance;
             }

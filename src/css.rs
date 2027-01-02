@@ -29,6 +29,10 @@ pub enum Length {
     Number(f32),
     /// `calc()` 的线性组合：px + 百分比 + em + rem
     Calc(CalcSum),
+    /// `clamp(min, preferred, max)`：三个 CalcSum
+    Clamp(CalcSum, CalcSum, CalcSum),
+    /// `width: max-content` 等内在尺寸关键字
+    MaxContent,
 }
 
 /// calc() 求值结果：线性组合，解析时才代入基准
@@ -60,9 +64,24 @@ impl Length {
             Length::Percent(p) => Some(base * p / 100.0),
             Length::Em(e) => Some(font_size * e),
             Length::Rem(r) => Some(root_font * r),
-            Length::Auto => None,
+            Length::Auto | Length::MaxContent => None,
             Length::Calc(c) => Some(c.px + base * c.pct / 100.0 + font_size * c.em + root_font * c.rem),
+            Length::Clamp(lo, mid, hi) => {
+                let r = |c: CalcSum| c.px + base * c.pct / 100.0 + font_size * c.em + root_font * c.rem;
+                Some(r(mid).max(r(lo)).min(r(hi)))
+            }
         }
+    }
+}
+
+fn to_calc_sum(l: Length) -> CalcSum {
+    match l {
+        Length::Px(v) | Length::Number(v) => CalcSum { px: v, ..Default::default() },
+        Length::Percent(p) => CalcSum { pct: p, ..Default::default() },
+        Length::Em(e) => CalcSum { em: e, ..Default::default() },
+        Length::Rem(r) => CalcSum { rem: r, ..Default::default() },
+        Length::Calc(c) | Length::Clamp(c, _, _) => c,
+        Length::Auto | Length::MaxContent => CalcSum::default(),
     }
 }
 
@@ -75,15 +94,29 @@ pub fn parse_length(s: &str) -> Option<Length> {
         return None;
     }
     let lower = s.to_ascii_lowercase();
+    if matches!(lower.as_str(), "max-content" | "min-content" | "fit-content") {
+        return Some(Length::MaxContent);
+    }
     if lower.starts_with("calc(") && lower.ends_with(')') {
         let inner = &s[5..s.len() - 1];
         let sum = parse_calc(inner)?;
         return Some(if sum.is_plain_px() { Length::Px(sum.px) } else { Length::Calc(sum) });
     }
+    if lower.starts_with("clamp(") && lower.ends_with(')') {
+        let inner = &s[6..s.len() - 1];
+        let parts = split_top_level(inner, ',');
+        if parts.len() == 3 {
+            let a = to_calc_sum(parse_length(&parts[0])?);
+            let b = to_calc_sum(parse_length(&parts[1])?);
+            let c = to_calc_sum(parse_length(&parts[2])?);
+            return Some(Length::Clamp(a, b, c));
+        }
+        return None;
+    }
     for (suffix, ctor) in [
         ("px", 0u8),
-        ("em", 1),
         ("rem", 2),
+        ("em", 1),
         ("%", 3),
         ("pt", 4),
     ] {
@@ -105,6 +138,54 @@ pub fn parse_length(s: &str) -> Option<Length> {
 
 pub fn parse_color(s: &str) -> Option<Color> {
     let s = s.trim().to_ascii_lowercase();
+    if let Some(inner) = s.strip_prefix("color-mix(").and_then(|x| x.strip_suffix(')')) {
+        // color-mix(in oklab, <color> <pct>%, transparent|<color> <pct>%)
+        let mut parts: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        for ch in inner.chars() {
+            match ch {
+                '(' => { depth += 1; cur.push(ch); }
+                ')' => { depth -= 1; cur.push(ch); }
+                ',' if depth == 0 => { parts.push(cur.trim().to_string()); cur.clear(); }
+                _ => cur.push(ch),
+            }
+        }
+        parts.push(cur.trim().to_string());
+        if parts.len() >= 3 {
+            let parse_part = |p: &str| -> Option<(Color, f32)> {
+                let toks: Vec<&str> = p.split_whitespace().collect();
+                if toks.is_empty() { return None; }
+                let mut pct = 50.0f32;
+                let mut color_toks: Vec<&str> = Vec::new();
+                for t in toks {
+                    if let Some(v) = t.strip_suffix('%').and_then(|x| x.parse::<f32>().ok()) {
+                        pct = v;
+                    } else {
+                        color_toks.push(t);
+                    }
+                }
+                if color_toks.is_empty() {
+                    if p.replace(' ', "") == "transparent" { return Some((Color::rgba(0, 0, 0, 0), pct)); }
+                    return None;
+                }
+                let c = parse_color(&color_toks.join(" ")).unwrap_or(Color::rgba(0, 0, 0, 0));
+                Some((c, pct))
+            };
+            let (c1, p1) = parse_part(&parts[1])?;
+            let (c2, p2) = parse_part(&parts[2])?;
+            let total = (p1 + p2).max(0.001);
+            let w1 = p1 / total;
+            let w2 = p2 / total;
+            let a1 = c1.a as f32 / 255.0 * w1;
+            let a2 = c2.a as f32 / 255.0 * w2;
+            let a = a1 + a2;
+            if a <= 0.0001 { return Some(Color::rgba(0, 0, 0, 0)); }
+            let mix = |x: u8, y: u8| ((x as f32 * a1 + y as f32 * a2) / a).round().clamp(0.0, 255.0) as u8;
+            return Some(Color::rgba(mix(c1.r, c2.r), mix(c1.g, c2.g), mix(c1.b, c2.b), (a * 255.0).round() as u8));
+        }
+        return None;
+    }
     if let Some(hex) = s.strip_prefix('#') {
         let h: Vec<char> = hex.chars().collect();
         let d = |c: char| c.to_digit(16).map(|v| v as u8);
@@ -565,7 +646,32 @@ fn read_ident(chars: &[char], i: &mut usize) -> String {
     let mut s = String::new();
     while *i < chars.len() {
         let c = chars[*i];
-        if c.is_alphanumeric() || c == '-' || c == '_' || (c as u32) > 127 {
+        if c == '\\' {
+            // CSS escape: Tailwind encodes `:`, `/`, `[`, `]`, `.`, `%` and
+            // other punctuation in generated class selectors as `\\<char>`.
+            *i += 1;
+            if *i >= chars.len() {
+                break;
+            }
+            if chars[*i].is_ascii_hexdigit() {
+                let mut val = 0u32;
+                let mut n = 0;
+                while n < 6 && *i < chars.len() && chars[*i].is_ascii_hexdigit() {
+                    val = val * 16 + chars[*i].to_digit(16).unwrap_or(0);
+                    *i += 1;
+                    n += 1;
+                }
+                if *i < chars.len() && chars[*i].is_whitespace() {
+                    *i += 1;
+                }
+                if let Some(ch) = char::from_u32(val) {
+                    s.push(ch);
+                }
+            } else {
+                s.push(chars[*i]);
+                *i += 1;
+            }
+        } else if c.is_alphanumeric() || c == '-' || c == '_' || (c as u32) > 127 {
             s.push(c);
             *i += 1;
         } else {
@@ -621,6 +727,8 @@ pub struct Rule {
     pub order: usize,
     /// 选择器里带 :hover / :active（悬停增量重算只跑这些规则）
     pub has_hover: bool,
+    /// true = 浏览器默认样式表（author 规则即使特异性低也应覆盖它）
+    pub is_ua: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -660,6 +768,15 @@ impl Stylesheet {
         parse_into(text, None, &mut sheet, &mut 0);
         for (i, r) in sheet.rules.iter_mut().enumerate() {
             r.order = i;
+        }
+        sheet
+    }
+
+    /// Parse the user-agent stylesheet and mark its rules as UA-origin.
+    pub fn parse_ua(text: &str) -> Stylesheet {
+        let mut sheet = Self::parse(text);
+        for r in &mut sheet.rules {
+            r.is_ua = true;
         }
         sheet
     }
@@ -724,6 +841,16 @@ fn parse_into(text: &str, media: Option<&str>, sheet: &mut Stylesheet, counter: 
                     };
                     parse_into(&block, Some(&merged), sheet, counter);
                 } else if lower.starts_with("@supports") {
+                    // 只展开正向 @supports；`@supports not (...)` 是给不支持该特性的浏览器兜底，
+                    // 引擎自己支持这些特性时不能套用兜底规则（例如 -webkit-text-stroke 的实心字回退）。
+                    let cond = prelude.trim().strip_prefix("@supports").unwrap_or("").trim();
+                    if !cond.starts_with("not ") {
+                        parse_into(&block, media, sheet, counter);
+                    }
+                } else if lower.starts_with("@layer") {
+                    // CSS cascade layers: flatten in source order. Tailwind v4 wraps
+                    // its base/theme/utilities rules in @layer blocks; ignoring
+                    // those blocks left the entire stylesheet unapplied.
                     parse_into(&block, media, sheet, counter);
                 } else if lower.starts_with("@keyframes") || lower.starts_with("@-webkit-keyframes") {
                     let name = prelude
@@ -830,6 +957,7 @@ fn parse_into(text: &str, media: Option<&str>, sheet: &mut Stylesheet, counter: 
             media: media.map(|m| m.to_string()),
             order: *counter,
             has_hover,
+            is_ua: false,
         });
         *counter += 1;
     }
@@ -932,7 +1060,14 @@ fn media_matches_inner(cond: &str, viewport_width: f32, viewport_height: Option<
         if let Some((name, value)) = feature.split_once(':') {
             let name = name.trim();
             let raw = value.trim();
-            let val: f32 = raw.trim_end_matches("px").trim().parse().unwrap_or(f32::NAN);
+            let r = raw.trim();
+            let val: f32 = if let Some(v) = r.strip_suffix("px") {
+                v.trim().parse().unwrap_or(f32::NAN)
+            } else if let Some(v) = r.strip_suffix("rem").or_else(|| r.strip_suffix("em")) {
+                v.trim().parse::<f32>().map(|x| x * 16.0).unwrap_or(f32::NAN)
+            } else {
+                r.parse().unwrap_or(f32::NAN)
+            };
             if !val.is_nan() {
                 match name {
                     "max-width" => ok &= viewport_width <= val,

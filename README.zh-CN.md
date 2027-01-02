@@ -5,7 +5,7 @@
 一个**全部用 Rust 从零写成**的浏览器：内核叫 **Onyx**，可执行文件叫 **prism**。没有 Chromium、没有 WebKit、没有 Gecko、没有 Servo——从一条 TCP 报文到屏幕上的一个像素，整条渲染管线都是自己实现的，最后还带一个基于 X11 的真实窗口。
 
 - 仓库：<https://github.com/Rui2b/Prism>
-- 下载：<https://github.com/Rui2b/Prism/releases/tag/1.0>（macOS arm64 pkg / zip、Linux deb / tar.gz、源码包）
+- 下载：<https://github.com/Rui2b/Prism/releases/tag/1.0>（全部为单文件安装包：macOS Intel + Apple Silicon 通用 pkg、Linux amd64 / arm64 deb、Windows x86_64 / arm64 setup.exe）
 
 ```bash
 cargo build --release
@@ -17,6 +17,7 @@ cargo build --release
 ./target/release/prism --make-deb dist/prism_1.0_amd64.deb
 ./target/release/prism --make-pkg dist/Prism-1.0.pkg
 ./target/release/prism --make-tar dist/prism-1.0-linux-x86_64.tar.gz
+./target/release/prism --make-win dist/prism-1.0-windows-x86_64.zip --arch x86_64
 ./target/release/prism --inspect-pkg dist/Prism-1.0.pkg   # 读回自检
 ```
 
@@ -48,9 +49,19 @@ cargo build --release
 | Canvas 2D（`fillRect` / 路径 / `arc` / `fill` / `stroke` / `fillText` / `drawImage` / 渐变 / `clip` / `transform` / `save-restore`） | `src/canvas.rs` | 自己写 |
 | 安装包：`gzip` / `tar` / `ar` / `cpio(odc)` / `xar` / `sha1` | `src/pkg.rs` | 自己写（不调 `dpkg-deb` / `xar` / `tar`） |
 
-**唯一的第三方代码是 TLS**（`rustls` + `ring`）。密码学不该由一个人手写——这是工程判断，不是能力边界。除此之外 `Cargo.toml` 里没有任何渲染、编解码、字体、压缩、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
+**第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**23406 行 Rust**（24 个模块），71 个单元测试，release 可执行文件 3.4 MB。
+**约 2.4 万行 Rust**（26 个模块），macOS 上 **120 个测试全部通过**、Linux 上 **119 个测试全部通过**，release 可执行文件约 3.4 MB。
+
+**本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
+
+**本轮 P1 能力**：
+- **SPA 框架兼容**：`history.pushState/replaceState/back/forward/go`（同源校验、前进栈截断、URL/base_url/location 同步且不重新加载）、`popstate`/`hashchange`（带 `state`）、`document.readyState` 的 `loading→interactive→complete` 与 `readystatechange`/`DOMContentLoaded`/`load` 事件、`onclick`/`onpopstate` 等属性事件处理器、`MutationObserver`（childList/subtree/attributes/characterData/takeRecords/disconnect）。
+- **Web Components 与 Shadow DOM**：全局 `Event`/`CustomEvent`/`Node`/`Element`/`DocumentFragment`/`Document`/`Window`/`HTMLElement`/`MutationObserver`/`customElements`；自定义元素类沿原型链查方法/getter；`attachShadow` 与 `shadowRoot`（查询作用域隔离）、`template.content` 克隆、`cloneNode`/`matches`/`closest`/`getRootNode`/`replaceWith`/`prepend`/`before`/`after`、`connectedCallback`/`disconnectedCallback`；渲染前刷新动态 `<style>` 和 Shadow DOM 内 `<style>`，影子内样式按宿主/容器作用域隔离并支持 `:host` / `:host(.class)`。
+- **字体与图片**：`@font-face` 支持 WOFF1（自研 DEFLATE 解压后重建 sfnt 表）与 WOFF2（`wuff` 解 Brotli 得到 sfnt 后交给自研字体解析器），TTF/OTF/TTC 照旧；新增自研 BMP（24/32 位、正/倒高度）、ICO/CUR（内嵌 BMP DIB）与 TIFF（小端/大端未压缩 RGB）解码，macOS 上另保留 ImageIO 兜底。
+- **下载与上传**：`<a download>`、`data:` URL、表单提交写入 `~/Downloads`（唯一文件名、`Content-Disposition` 文件名、本地路径复制）；`input type=file` 路径输入面板、`input.files`（name/size/type）与 `multipart/form-data` 上传请求体。
+- **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
+- **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
 
 ---
 
@@ -225,7 +236,7 @@ DOM         : 413 元素 / 695 文本节点
 - **WebP 无损（VP8L）**：5 位前缀码、LZ77 反向引用（距离码 1..120 走近邻平面表）、颜色缓存、四种变换（predictor / cross-color / subtract-green / palette）、熵图里的多 Huffman 组。
 - **CSS 伪元素**：`::before` / `::after` 会被物化成真实的 `<prism-before>` / `<prism-after>` 节点（含 `content: "…"` 与 `attr()`），之后走同一条排版与绘制流水线，盒树里不需要特判。
 - **`@keyframes` 动画**：解析整组关键帧，渲染时按页面时间在相邻两帧之间插值（颜色按 rgba 通道、长度/数字按单位），支持 `animation` 简写、`duration`/`delay`/`iteration-count`/`timing-function`。
-- **`@font-face`**：`src: url(...)` 会在加载期下载并注册成自定义字族（TrueType/OpenType 轮廓；WOFF/WOFF2 需要额外解压，遇到会明确报出来）。
+- **`@font-face`**：`src: url(...)` 会在加载期下载并注册成自定义字族（TrueType/OpenType 轮廓、WOFF1 自研重建 sfnt、WOFF2 解 Brotli 后重建 sfnt）。
 - **`repeat(auto-fit, minmax(min, 1fr))`**：列数按容器宽度算，宽度够就多塞一列。
 - 格式按魔数分派；**WebP 有损（VP8）** 走自研解码器（默认路径）：5 张真实照片 + 9 张合成图与 libwebp / ImageIO **逐像素一致**（`max diff = 0`），只有自研解码返回错误时才退回 macOS ImageIO 兜底。
 - **WebP 动图（ANMF）**：解析 VP8X 画布与每帧的 `x/y/w/h/duration/flags`，逐帧解 VP8/VP8L 并按帧做 alpha 混合（blend）或直接覆盖（no_blend），支持 `dispose`（帧画完清回透明）；`AnimImage::frame_at(t)` 按累计时长取模循环取帧，paint 层 `draw_image` 在绘制图片时按页面时间（GUI 下 `Tab.loaded_at` 起算、离线用 `PRISM_ANIM_MS`）选当前帧；`tick()` 检测到页面含动图时每 33ms 标脏重绘（≈30fps）。
@@ -263,6 +274,7 @@ DOM         : 413 元素 / 695 文本节点
 - `cpio` odc（`070707`）：macOS `Payload` 的格式，外加一个解析器做往返自检；
 - `xar`（macOS `.pkg` 外层）：28 字节头 + zlib(TOC) + heap，TOC 每个文件带 `archived`/`extracted` 双 sha1（`sha1` 也是自己写的）。
 - 三条命令：`--make-deb`（真能被 `dpkg-deb -I/-c` 读懂、能 `dpkg -i` 装上）、`--make-pkg`（`xar` 结构完整、`--inspect-pkg` 能逐层读回 Distribution/PackageInfo/Payload 与里面的 cpio 条目）、`--make-tar`（含 `install.sh` / `.desktop` / 128×128 图标，图标也是引擎的 PNG 编码器画出来的）。
+- 正式下载全部是单文件安装包：`Prism-1.0.pkg`（macOS 通用）、`prism_1.0_amd64.deb` / `prism_1.0_arm64.deb`（Linux）、`Prism-1.0-windows-x86_64-setup.exe` / `Prism-1.0-windows-arm64-setup.exe`（Windows）。Windows 安装程序是自带 `prism.exe` 载荷的 Win32 单文件安装包，源码在 `installer/windows/`。
 - **`.pkg` 缺 `Bom` 文件**：macOS 的 `Installer.app` 会读 Apple 私有的二进制索引 `Bom`，这里不生成（格式没有公开规范，只能在 macOS 上用 `bomutils` 之类补）。所以这个 `.pkg` 目前适合 `xar -tf` / `pkgutil --expand` 检查结构，**真机双击安装还差一个 BOM 生成器**——这条写在「没做的」里，不装作能装。
 
 **没做的（会降级，不会崩）**
@@ -271,6 +283,9 @@ DOM         : 413 元素 / 695 文本节点
   - 3D：`transform` 支持 `translateZ/translate3d/scaleZ/scale3d/rotateX/rotateY/rotateZ/rotate3d/perspective/matrix3d`，以及 `perspective` 属性（沿祖先链传给 3D 子元素）；z=0 平面合成 3×3 齐次矩阵后逐像素求逆投影采样。
 - 布局：没有 `grid` 的 `subgrid`。（`flex order`、`grid` 的 `min-content`/`max-content` 轨道、`table-layout: fixed` 已支持。）
 - 图片：AVIF / HEIF / JPEG XL 未支持（都需要新的解码器：AV1/HEVC/JPEG XL 码流解析 + 变换/滤波，属于多轮工程量）；WebP 动图已支持；JPEG 不支持 CMYK / 12 位精度；SVG 没有滤镜与 `mask`。
+- 字体：WOFF1/WOFF2 支持 TrueType 轮廓；WOFF2 的 CFF/CFF2 集合与可变字体轴尚未解释。
+- Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content 与宿主/容器级 CSS 作用域，但 `<slot>` 的完整投影（当前渲染 fallback 子节点）、`::part`/`::slotted` 与声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
+- SPA：未实现 `history.scrollRestoration`、Navigation API 与预取；`pushState` 更新 URL/历史并派发 popstate/hashchange，不做服务端路由渲染。
 - JS：`async` 是「同步执行 + Promise 包装」，不是真事件循环；没有 `setTimeout/setInterval`；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
 - Canvas：没有 WebGL（2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText）。
 - **`.pkg` 的 `Bom` 索引**：`Installer.app` 需要它，Linux 侧生成不了；在 macOS 上用 `mkbom` 对定版二进制生成后 `--make-pkg <out.pkg> --bom <bom>` 即可打出能双击装的 flat package（不带 `--bom` 的包只能被 `xar`/`pkgutil` 展开）。

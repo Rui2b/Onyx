@@ -56,6 +56,78 @@ impl Doc {
         }
     }
 
+    /// 在 parent 的 children 中把 child 插到 reference 前；reference 为空或不在 parent 下则追加。
+    pub fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        self.detach(child);
+        if let Some(r) = reference {
+            if let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == r) {
+                self.nodes[parent].children.insert(pos, child);
+                self.nodes[child].parent = Some(parent);
+                return;
+            }
+        }
+        self.append(parent, child);
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.parent)
+    }
+
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.parent(id)?;
+        let ch = &self.nodes[p].children;
+        let pos = ch.iter().position(|&c| c == id)?;
+        ch.get(pos + 1).copied()
+    }
+
+    pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.parent(id)?;
+        let ch = &self.nodes[p].children;
+        let pos = ch.iter().position(|&c| c == id)?;
+        if pos == 0 { None } else { Some(ch[pos - 1]) }
+    }
+
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) {
+        if let NodeKind::Element(e) = &mut self.nodes[id].kind {
+            e.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        }
+    }
+
+    pub fn node_type(&self, id: NodeId) -> u8 {
+        match &self.nodes.get(id).map(|n| &n.kind) {
+            Some(NodeKind::Element(e)) if e.name == "#fragment" => 11,
+            Some(NodeKind::Element(_)) => 1,
+            Some(NodeKind::Text(_)) => 3,
+            Some(NodeKind::Comment(_)) => 8,
+            Some(NodeKind::Document) => 9,
+            None => 0,
+        }
+    }
+
+    pub fn node_name(&self, id: NodeId) -> String {
+        match &self.nodes.get(id).map(|n| &n.kind) {
+            Some(NodeKind::Element(e)) if e.name == "#fragment" => "#document-fragment".into(),
+            Some(NodeKind::Element(e)) => e.name.to_uppercase(),
+            Some(NodeKind::Text(_)) => "#text".into(),
+            Some(NodeKind::Comment(_)) => "#comment".into(),
+            Some(NodeKind::Document) => "#document".into(),
+            None => String::new(),
+        }
+    }
+
+    pub fn node_value(&self, id: NodeId) -> String {
+        match &self.nodes.get(id).map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) | Some(NodeKind::Comment(t)) => t.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn set_node_value(&mut self, id: NodeId, text: &str) {
+        if let Some(Node { kind: NodeKind::Text(t) | NodeKind::Comment(t), .. }) = self.nodes.get_mut(id) {
+            *t = text.to_string();
+        }
+    }
+
     /// 追加文本节点；若最后一个子节点也是文本则直接拼接。
     pub fn append_text(&mut self, parent: NodeId, text: &str) {
         if let Some(&last) = self.nodes[parent].children.last() {
