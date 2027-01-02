@@ -53,6 +53,12 @@ mod imgmore;
 mod imageio;
 #[cfg(target_os = "macos")]
 mod window_mac;
+/// P12：macOS 读屏桥（NSAccessibility / VoiceOver）
+#[cfg(target_os = "macos")]
+mod a11y_mac;
+/// P12：Windows 读屏桥（UI Automation / Narrator）
+#[cfg(target_os = "windows")]
+mod a11y_uia;
 
 /// 测试间共享进程全局状态（环境变量 / 无痕开关 / Cookie 罐）的串行锁。
 #[cfg(test)]
@@ -1944,9 +1950,10 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
     if std::env::var("PRISM_A11Y").is_ok() {
         println!("{}", a11y::to_json(&a11y::tree(&doc)));
     }
-    // P11：Linux AT-SPI 桥调试/测试模式：载入页面后发布无障碍树并常驻等待读屏器查询
+    // P11：Linux AT-SPI 桥调试/测试模式：载入页面后发布无障碍树并常驻等待读屏器查询。
+    // PRISM_A11Y_BRIDGE=gui 时跳过这个无窗口模式，改由 --gui 的 Session 每帧发布（P12 起带布局/焦点/编辑）。
     #[cfg(target_os = "linux")]
-    if std::env::var("PRISM_A11Y_BRIDGE").is_ok() {
+    if std::env::var("PRISM_A11Y_BRIDGE").map(|v| v != "gui").unwrap_or(false) {
         a11y_atspi::publish(&doc);
         a11y_atspi::serve_forever();
     }

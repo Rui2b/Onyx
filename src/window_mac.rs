@@ -664,6 +664,36 @@ unsafe extern "C" fn view_tick(_this: Id, _cmd: Sel, _timer: Id) {
         }
     }
 
+    // P12：NSAccessibility 桥自测。PRISM_A11Y_MAC_SELFTEST=1 打印两棵树（按下复选框前后）后继续运行；
+    // =quit 打印完退出。树是通过 objc 消息从 PrismA11yElement 对象上逐个读回来的（与 VoiceOver 同一批 getter）。
+    if let Ok(mode) = std::env::var("PRISM_A11Y_MAC_SELFTEST") {
+        use std::sync::atomic::Ordering as O;
+        static A11Y_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let phase = A11Y_PHASE.load(O::SeqCst);
+        if phase == 0 && ctx.frames >= 1 {
+            ctx.sess.request_repaint();
+            A11Y_PHASE.store(1, O::SeqCst);
+        } else if phase == 1 && ctx.frames >= 2 {
+            println!("[ax] ==== tree (before) ====\n{}", crate::a11y_mac::selftest_dump());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let pressed = crate::a11y_mac::selftest_press("AXCheckBox");
+            println!("[ax] accessibilityPerformPress(AXCheckBox) = {pressed}");
+            println!("{}", crate::a11y_mac::ax_api_probe());
+            ctx.sess.request_repaint();
+            A11Y_PHASE.store(2, O::SeqCst);
+        } else if phase == 2 && ctx.frames >= 3 {
+            ctx.sess.request_repaint();
+            A11Y_PHASE.store(3, O::SeqCst);
+        } else if phase == 3 && ctx.frames >= 4 {
+            println!("[ax] ==== tree (after press) ====\n{}", crate::a11y_mac::selftest_dump());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            A11Y_PHASE.store(4, O::SeqCst);
+            if mode == "quit" {
+                terminate_app(ctx.app);
+            }
+        }
+    }
+
     if let Some(ms) = ctx.autoclose_ms {
         if ctx.started.elapsed().as_millis() as u64 >= ms {
             terminate_app(app);
@@ -848,6 +878,8 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
         if layer.is_null() {
             return Err("内容视图没有 layer".into());
         }
+        // P12：把 NSAccessibility（VoiceOver）读屏桥挂到内容视图上
+        crate::a11y_mac::install(view, win);
 
         // 输入法链路自测：不依赖真实键盘/输入法，直接调约定的两个回调
         if std::env::var("PRISM_IME_SELFTEST").is_ok() {

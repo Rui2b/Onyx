@@ -10,9 +10,14 @@
 //! 已实现：子节点枚举（GetChildAtIndex / GetChildren / Children 属性）、父节点、
 //! 名称、描述、角色（GetRole / GetRoleName / GetLocalizedRoleName）、状态位
 //! （GetState：enabled/visible/showing/focusable/selectable/checked/expanded/editable）、
-//! Interfaces、GetAttributes、Properties.Get/GetAll/Set、Introspect。
-//! 未实现（如实说明）：Action 接口（DoAction 激活控件）、Component 接口（屏幕坐标
-//! 与命中测试）、Text 接口、事件信号（StateChanged/NameChanged 等）与缓存。
+//! Interfaces、GetAttributes、Properties.Get/GetAll/Set、Introspect；
+//! Action（DoAction 激活控件）；Component（布局盒换算的屏幕矩形、Contains /
+//! GetAccessibleAtPoint 命中测试、GrabFocus）；Text（只读文本 + 选区/光标，
+//! GetSelection/SetSelection/AddSelection/RemoveSelection/GetRangeExtents）；
+//! EditableText（SetTextContents/InsertText/DeleteText，经会话层写回 DOM 并触发 input 事件）；
+//! 事件信号（Name/Description/State/Children/Text/TextCaretMoved/TextSelectionChanged，
+//! 发布新快照时与上一份比对后发到无障碍总线）。
+//! 未实现（如实说明）：CopyText/CutText/PasteText（不接管系统剪贴板）；表格/多选等更细的接口。
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +79,7 @@ struct Lib {
     err_is_set: unsafe extern "C" fn(*mut DbError) -> c_int,
     err_free: unsafe extern "C" fn(*mut DbError),
     new_method_call: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut c_void,
+    new_signal: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> *mut c_void,
     new_method_return: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     new_error: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void,
     send_with_reply_block: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut DbError) -> *mut c_void,
@@ -138,6 +144,7 @@ fn load_lib() -> Result<&'static Lib, String> {
             err_is_set: sym!("dbus_error_is_set": unsafe extern "C" fn(*mut DbError) -> c_int),
             err_free: sym!("dbus_error_free": unsafe extern "C" fn(*mut DbError)),
             new_method_call: sym!("dbus_message_new_method_call": unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut c_void),
+            new_signal: sym!("dbus_message_new_signal": unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> *mut c_void),
             new_method_return: sym!("dbus_message_new_method_return": unsafe extern "C" fn(*mut c_void) -> *mut c_void),
             new_error: sym!("dbus_message_new_error": unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void),
             send_with_reply_block: sym!("dbus_connection_send_with_reply_and_block": unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut DbError) -> *mut c_void),
@@ -176,6 +183,13 @@ struct Node {
     dom_id: Option<usize>,
     interactive: bool,
     has_text: bool,
+    /// P12：EditableText 可写（未禁用的输入框/文本域）
+    editable: bool,
+    /// P12：Component 矩形（窗口坐标，左上原点）：x, y, w, h
+    extents: [i32; 4],
+    /// P12：文本光标与选区（窗口坐标下的字符偏移；仅当前聚焦的可编辑控件非零）
+    caret: i32,
+    sel: [i32; 2],
 }
 
 struct Shared {
@@ -192,6 +206,32 @@ static PENDING_ACTIONS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub fn drain_actions() -> Vec<usize> {
     PENDING_ACTIONS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
 }
+
+/// P12：读屏器对可编辑文本发起的修改（由 GUI 会话在下一帧写回 DOM）。
+pub use crate::a11y::EditOp;
+
+static PENDING_EDITS: Mutex<Vec<(usize, EditOp)>> = Mutex::new(Vec::new());
+
+fn queue_edit(dom: usize, op: EditOp) {
+    if let Ok(mut q) = PENDING_EDITS.lock() {
+        q.push((dom, op));
+    }
+}
+
+/// GUI 会话每帧调用：取出读屏器排队的编辑/聚焦操作（dom 节点 id, 操作）。
+pub fn drain_edits() -> Vec<(usize, EditOp)> {
+    PENDING_EDITS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+}
+
+/// 还有没有读屏器排队的操作（GUI 主循环据此决定是否立刻再渲染一帧）。
+pub fn has_pending() -> bool {
+    let a = PENDING_ACTIONS.lock().map(|g| !g.is_empty()).unwrap_or(false);
+    if a {
+        return true;
+    }
+    PENDING_EDITS.lock().map(|g| !g.is_empty()).unwrap_or(false)
+}
+
 static STARTED: AtomicBool = AtomicBool::new(false);
 struct VtWrap(ObjectPathVTable);
 unsafe impl Send for VtWrap {}
@@ -267,7 +307,48 @@ fn is_interactive(role: &str) -> bool {
     )
 }
 
-fn flatten(n: &A11yNode, parent: Option<usize>, out: &mut Vec<Node>) -> usize {
+/// 把布局树里的盒子换算成 DOM 节点矩形（窗口坐标，左上原点，已叠加标签栏高度与滚动）。
+fn collect_rects(
+    b: &crate::layout::LayoutBox,
+    map: &mut std::collections::HashMap<usize, [i32; 4]>,
+    off_y: f32,
+    scroll: f32,
+) {
+    if let Some(n) = b.node {
+        let r = b.border_box();
+        map.entry(n).or_insert([
+            r.x.round() as i32,
+            (off_y + r.y - scroll).round() as i32,
+            r.w.round().max(0.0) as i32,
+            r.h.round().max(0.0) as i32,
+        ]);
+    }
+    for f in &b.children {
+        match f {
+            crate::layout::Flow::Box(c) => collect_rects(c, map, off_y, scroll),
+            crate::layout::Flow::Line(l) => {
+                for run in &l.runs {
+                    if let crate::layout::RunKind::Atomic(a) = &run.kind {
+                        collect_rects(&a.borrow(), map, off_y, scroll);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 发布快照时附带的界面上下文：布局树（算屏幕矩形）、滚动量、视口大小、当前聚焦输入框。
+#[derive(Default)]
+pub struct Extras<'a> {
+    pub root: Option<&'a crate::layout::LayoutBox>,
+    pub scroll: f32,
+    pub view: (f32, f32),
+    /// (DOM 节点 id, 光标字符偏移, 选区锚点)
+    pub field: Option<(usize, i32, Option<i32>)>,
+}
+
+fn flatten(n: &A11yNode, parent: Option<usize>, out: &mut Vec<Node>, ex: &Extras, rects: &std::collections::HashMap<usize, [i32; 4]>) -> usize {
     let id = out.len();
     let (role, role_name) = role_number(&n.role);
     let mut states = [0u32; 2];
@@ -285,10 +366,27 @@ fn flatten(n: &A11yNode, parent: Option<usize>, out: &mut Vec<Node>) -> usize {
     set(&mut states, 4, n.checked == Some(true)); // checked
     set(&mut states, 39, n.checked.is_some()); // checkable
     set(&mut states, 7, matches!(n.role.as_str(), "textbox" | "searchbox")); // editable
+    set(&mut states, 12, ex.field.map(|f| f.0 == n.node).unwrap_or(false)); // focused
     set(&mut states, 26, matches!(n.role.as_str(), "textbox" | "searchbox")); // single line
     if let Some(e) = n.expanded {
         set(&mut states, 9, true); // expandable
         set(&mut states, 10, e); // expanded
+    }
+    let editable = matches!(n.role.as_str(), "textbox" | "searchbox" | "spinbutton") && !n.disabled;
+    let mut caret = 0i32;
+    let mut sel = [0i32; 2];
+    if let Some((fd, c, a)) = ex.field {
+        if fd == n.node {
+            let len = node_text_raw(n).chars().count() as i32;
+            let c = c.clamp(0, len);
+            caret = c;
+            if let Some(an) = a {
+                let an = an.clamp(0, len);
+                sel = [an.min(c), an.max(c)];
+            } else {
+                sel = [c, c];
+            }
+        }
     }
     out.push(Node {
         role,
@@ -305,17 +403,37 @@ fn flatten(n: &A11yNode, parent: Option<usize>, out: &mut Vec<Node>) -> usize {
             "heading" | "paragraph" | "link" | "button" | "textbox" | "searchbox" | "label" | "cell"
                 | "columnheader" | "rowheader" | "listitem" | "static" | "note" | "caption"
         ),
+        editable,
+        extents: rects.get(&n.node).copied().unwrap_or([0, 0, 0, 0]),
+        caret,
+        sel,
     });
     let mut kids = Vec::new();
     for c in &n.children {
-        kids.push(flatten(c, Some(id), out));
+        kids.push(flatten(c, Some(id), out, ex, rects));
     }
     out[id].children = kids;
     id
 }
 
-fn build_nodes(doc: &Doc) -> Vec<Node> {
+/// 无障碍节点自身的文本（不依赖快照）：可编辑控件用值，其余用名称兜底。
+fn node_text_raw(n: &A11yNode) -> String {
+    if !n.value.is_empty() {
+        n.value.clone()
+    } else if matches!(n.role.as_str(), "textbox" | "searchbox" | "spinbutton") {
+        String::new()
+    } else {
+        n.name.clone()
+    }
+}
+
+fn build_nodes(doc: &Doc, ex: &Extras) -> Vec<Node> {
     let mut out = Vec::new();
+    let mut rects: std::collections::HashMap<usize, [i32; 4]> = std::collections::HashMap::new();
+    if let Some(root) = ex.root {
+        collect_rects(root, &mut rects, crate::session::TAB_H, ex.scroll);
+    }
+    let (vw, vh) = if ex.view.0 > 0.0 && ex.view.1 > 0.0 { (ex.view.0 as i32, ex.view.1 as i32) } else { (0, 0) };
     // 0 = 应用根；1 = 文档窗口（页面）；其余为无障碍树节点
     out.push(Node {
         role: 75,
@@ -328,6 +446,10 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
         dom_id: None,
         interactive: false,
         has_text: false,
+        editable: false,
+        extents: [0, 0, vw, vh],
+        caret: 0,
+        sel: [0, 0],
     });
     out[0].states[0] |= 1 << (8 % 32); // enabled
     out[0].states[0] |= 1 << (24 % 32); // sensitive
@@ -345,6 +467,10 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
         dom_id: None,
         interactive: false,
         has_text: false,
+        editable: false,
+        extents: [0, crate::session::TAB_H as i32, vw, (vh - crate::session::TAB_H as i32).max(0)],
+        caret: 0,
+        sel: [0, 0],
     });
     out[1].states[0] |= 1 << 8;
     out[1].states[0] |= 1 << 30;
@@ -352,7 +478,7 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
     let tree = a11y::tree(doc);
     let mut kids = Vec::new();
     for c in &tree.children {
-        kids.push(flatten(c, Some(1), &mut out));
+        kids.push(flatten(c, Some(1), &mut out, ex, &rects));
     }
     out[1].children = kids;
     out
@@ -360,15 +486,21 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
 
 /// 释放上一份快照（给分配的新节点注册 D-Bus 路径），并把当前页面的无障碍树发布给读屏器。
 pub fn publish(doc: &Doc) {
+    publish_with(doc, &Extras::default());
+}
+
+/// 同 `publish`，额外带布局/焦点信息（P12：Component 矩形、Text 光标选区）。
+pub fn publish_with(doc: &Doc, ex: &Extras) {
     if std::env::var("PRISM_A11Y_BRIDGE").is_err() {
         return;
     }
     start();
-    let nodes = build_nodes(doc);
+    let nodes = build_nodes(doc, ex);
     let n = nodes.len();
+    let mut old: Vec<Node> = Vec::new();
     if let Some(sh) = SHARED.get() {
         if let Ok(mut g) = sh.nodes.lock() {
-            *g = nodes;
+            old = std::mem::replace(&mut *g, nodes.clone());
         }
     }
     // 为新出现的节点 id 注册对象路径（已经注册过的重复注册会失败，忽略）
@@ -388,6 +520,188 @@ pub fn publish(doc: &Doc) {
             }
             *maxid = n;
         }
+    }
+    // P12：内容变化时向无障碍总线发事件信号
+    emit_changes(&old, &nodes);
+}
+
+// ------------------------------------------------------------------ events
+
+/// 发一个 AT-SPI 事件信号：`(siiv(so))` = (detail, detail1, detail2, variant data, 源对象引用)。
+/// 信号路径就是发出事件的无障碍对象路径；监听方按 org.a11y.atspi.Event.* 的匹配规则接收。
+fn emit_event(iface: &str, member: &str, id: usize, detail: &str, d1: i32, d2: i32, data: SignalData) {
+    let Ok(lib) = load_lib() else { return };
+    let conn = CONN.load(Ordering::SeqCst) as *mut c_void;
+    if conn.is_null() {
+        return;
+    }
+    let Some(sh) = SHARED.get() else { return };
+    let bus = sh.bus_name.lock().map(|g| g.clone()).unwrap_or_default();
+    if bus.is_empty() {
+        return;
+    }
+    unsafe {
+        let path = cstr(&node_path(id));
+        let msg = (lib.new_signal)(path.as_ptr(), cstr(iface).as_ptr(), cstr(member).as_ptr());
+        if msg.is_null() {
+            return;
+        }
+        let mut it = MessageIter::new();
+        (lib.iter_init_append)(msg, &mut it);
+        put_str(&mut it, DBUS_TYPE_STRING, detail);
+        put_basic(&mut it, DBUS_TYPE_INT32, &d1 as *const _ as *const c_void);
+        put_basic(&mut it, DBUS_TYPE_INT32, &d2 as *const _ as *const c_void);
+        match data {
+            SignalData::Str(s) => put_variant_str(&lib, &mut it, &s),
+            SignalData::Int(x) => {
+                let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("i"));
+                put_basic(&mut v, DBUS_TYPE_INT32, &x as *const _ as *const c_void);
+                close_cont(&lib, &mut it, &mut v);
+            }
+            SignalData::Empty => {
+                let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("s"));
+                put_str(&mut v, DBUS_TYPE_STRING, "");
+                close_cont(&lib, &mut it, &mut v);
+            }
+        }
+        put_ref(&lib, &mut it, &bus, &node_path(id));
+        let mut serial: u32 = 0;
+        (lib.send)(conn, msg, &mut serial);
+        (lib.msg_unref)(msg);
+    }
+}
+
+#[derive(Clone)]
+enum SignalData {
+    Str(String),
+    Int(i32),
+    Empty,
+}
+
+fn state_bit(node: &Node, bit: u32) -> bool {
+    node.states[(bit / 32) as usize] & (1u32 << (bit % 32)) != 0
+}
+
+fn child_index(nodes: &[Node], id: usize) -> i32 {
+    nodes
+        .get(id)
+        .and_then(|n| n.parent)
+        .and_then(|p| nodes.get(p))
+        .and_then(|p| p.children.iter().position(|&c| c == id))
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
+/// 比对上一份与当前快照，把变化翻译成 AT-SPI 事件。
+/// 状态位序号见 `flatten`：4 checked、8 enabled、9 expandable、10 expanded、22 selectable。
+fn emit_changes(old: &[Node], new: &[Node]) {
+    if old.is_empty() || CONN.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let n = old.len().min(new.len());
+    for i in 0..n {
+        let (o, w) = (&old[i], &new[i]);
+        if o.name != w.name {
+            emit_event(
+                "org.a11y.atspi.Event.Object",
+                "PropertyChange",
+                i,
+                "accessible-name",
+                0,
+                0,
+                SignalData::Str(w.name.clone()),
+            );
+        }
+        if o.desc != w.desc {
+            emit_event(
+                "org.a11y.atspi.Event.Object",
+                "PropertyChange",
+                i,
+                "accessible-description",
+                0,
+                0,
+                SignalData::Str(w.desc.clone()),
+            );
+        }
+        for (bit, name) in [(4u32, "checked"), (8, "enabled"), (9, "expandable"), (10, "expanded"), (22, "selectable")] {
+            let (a, b) = (state_bit(o, bit), state_bit(w, bit));
+            if a != b {
+                emit_event(
+                    "org.a11y.atspi.Event.Object",
+                    "StateChanged",
+                    i,
+                    name,
+                    bit as i32,
+                    if b { 1 } else { 0 },
+                    SignalData::Empty,
+                );
+            }
+        }
+        let ot = node_text(o);
+        let nt = node_text(w);
+        if ot != nt {
+            let oc: Vec<char> = ot.chars().collect();
+            let nc: Vec<char> = nt.chars().collect();
+            let mut pre = 0usize;
+            while pre < oc.len() && pre < nc.len() && oc[pre] == nc[pre] {
+                pre += 1;
+            }
+            let mut suf = 0usize;
+            while suf < oc.len() - pre && suf < nc.len() - pre && oc[oc.len() - 1 - suf] == nc[nc.len() - 1 - suf] {
+                suf += 1;
+            }
+            let removed = oc.len() - pre - suf;
+            let inserted = nc.len() - pre - suf;
+            if removed > 0 {
+                emit_event("org.a11y.atspi.Event.Object", "TextChanged", i, "delete", pre as i32, removed as i32, SignalData::Str(nt.clone()));
+            }
+            if inserted > 0 {
+                emit_event("org.a11y.atspi.Event.Object", "TextChanged", i, "insert", pre as i32, inserted as i32, SignalData::Str(nt.clone()));
+            }
+            // 值也变了（输入框内容）
+            if w.role == 79 {
+                emit_event("org.a11y.atspi.Event.Object", "ValueChanged", i, "", 0, 0, SignalData::Str(nt.clone()));
+            }
+        }
+        if o.caret != w.caret {
+            emit_event("org.a11y.atspi.Event.Object", "TextCaretMoved", i, "", w.caret, 0, SignalData::Empty);
+        }
+        if o.sel != w.sel {
+            emit_event("org.a11y.atspi.Event.Object", "TextSelectionChanged", i, "", 0, 0, SignalData::Empty);
+        }
+        if o.children.len() != w.children.len() {
+            let (detail, d1) = if w.children.len() > o.children.len() {
+                ("add", w.children.len() as i32 - 1)
+            } else {
+                ("remove", w.children.len() as i32)
+            };
+            emit_event("org.a11y.atspi.Event.Object", "ChildrenChanged", i, detail, d1, 0, SignalData::Empty);
+        }
+        if o.extents != w.extents {
+            emit_event("org.a11y.atspi.Event.Object", "BoundsChanged", i, "", 0, 0, SignalData::Empty);
+        }
+    }
+    if new.len() > old.len() {
+        // 新出现的节点：给它的父节点发 ChildrenChanged("add", 索引)
+        for i in old.len()..new.len() {
+            if new[i].dom_id.is_none() && new[i].role != 82 {
+                continue;
+            }
+            if let Some(p) = new[i].parent {
+                let idx = child_index(new, i);
+                emit_event("org.a11y.atspi.Event.Object", "ChildrenChanged", p, "add", idx, 0, SignalData::Empty);
+            }
+        }
+    } else if new.len() < old.len() {
+        emit_event(
+            "org.a11y.atspi.Event.Object",
+            "ChildrenChanged",
+            1,
+            "remove",
+            new.len() as i32,
+            0,
+            SignalData::Empty,
+        );
     }
 }
 
@@ -683,6 +997,7 @@ unsafe fn put_u32_array(lib: &Lib, iter: *mut MessageIter, items: &[u32]) {
 fn ifaces(interactive: bool) -> Vec<&'static str> {
     let mut v = vec![
         "org.a11y.atspi.Accessible",
+        "org.a11y.atspi.Component",
         "org.freedesktop.DBus.Properties",
         "org.freedesktop.DBus.Introspectable",
     ];
@@ -697,14 +1012,18 @@ fn ifaces_node(node: &Node) -> Vec<&'static str> {
     if node.has_text {
         v.push("org.a11y.atspi.Text");
     }
+    if node.editable {
+        v.push("org.a11y.atspi.EditableText");
+    }
     v
 }
 
 fn node_text(node: &Node) -> String {
-    if !node.desc.is_empty() {
+    // 入口/数值控件：文本就是它的值（空值就是空串，不能拿标签名顶替）
+    if node.role == 79 || node.role == 52 {
         node.desc.clone()
-    } else if node.role == 79 {
-        node.name.clone()
+    } else if !node.desc.is_empty() {
+        node.desc.clone()
     } else {
         node.name.clone()
     }
@@ -752,7 +1071,34 @@ const INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS
     <method name="GetSelectionCount"><arg direction="out" type="i"/></method>
     <method name="GetCaretOffset"><arg direction="out" type="i"/></method>
     <method name="SetCaretOffset"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="GetSelection"><arg direction="in" type="i"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="AddSelection"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="SetSelection"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="RemoveSelection"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="GetRangeExtents"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="i"/><arg direction="out" type="i"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetAttributeRun"><arg direction="in" type="i"/><arg direction="in" type="b"/><arg direction="out" type="a{ss}"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetDefaultAttributeSet"><arg direction="out" type="a{ss}"/></method>
+    <method name="GetAllAttributes"><arg direction="out" type="a{ss}"/></method>
     <method name="GetAttributes"><arg direction="in" type="i"/><arg direction="out" type="a{ss}"/></method>
+  </interface>
+  <interface name="org.a11y.atspi.EditableText">
+    <method name="SetTextContents"><arg direction="in" type="s"/><arg direction="out" type="b"/></method>
+    <method name="InsertText"><arg direction="in" type="i"/><arg direction="in" type="s"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="DeleteText"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="CopyText"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="CutText"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="PasteText"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+  </interface>
+  <interface name="org.a11y.atspi.Component">
+    <method name="Contains"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="b"/><arg direction="out" type="b"/></method>
+    <method name="GetAccessibleAtPoint"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="(so)"/></method>
+    <method name="GetExtents"><arg direction="in" type="u"/><arg direction="out" type="i"/><arg direction="out" type="i"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetPosition"><arg direction="in" type="u"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetSize"><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetLayer"><arg direction="out" type="u"/></method>
+    <method name="GetMDIZOrder"><arg direction="out" type="n"/></method>
+    <method name="GrabFocus"><arg direction="out" type="b"/></method>
+    <method name="GetAlpha"><arg direction="out" type="d"/></method>
   </interface>
   <interface name="org.freedesktop.DBus.Properties">
     <method name="Get"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="out" type="v"/></method>
@@ -908,7 +1254,7 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                     }
                     "CaretOffset" => {
                         let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("i"));
-                        let c: i32 = 0;
+                        let c: i32 = node.caret;
                         put_basic(&mut v, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
                         close_cont(&lib, &mut it, &mut v);
                     }
@@ -976,6 +1322,27 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                 put_str(&mut de, DBUS_TYPE_STRING, "Children");
                 let mut v = open_cont(&lib, &mut de, DBUS_TYPE_VARIANT, Some("a(so)"));
                 put_children_array(&lib, &mut v, &kids);
+                close_cont(&lib, &mut de, &mut v);
+                close_cont(&lib, &mut arr, &mut de);
+                // CharacterCount / CaretOffset（Text）
+                let mut de = open_cont(&lib, &mut arr, DBUS_TYPE_STRUCT, None);
+                put_str(&mut de, DBUS_TYPE_STRING, "CharacterCount");
+                let mut v = open_cont(&lib, &mut de, DBUS_TYPE_VARIANT, Some("i"));
+                let cc = node_text(node).chars().count() as i32;
+                put_basic(&mut v, DBUS_TYPE_INT32, &cc as *const _ as *const c_void);
+                close_cont(&lib, &mut de, &mut v);
+                close_cont(&lib, &mut arr, &mut de);
+                let mut de = open_cont(&lib, &mut arr, DBUS_TYPE_STRUCT, None);
+                put_str(&mut de, DBUS_TYPE_STRING, "CaretOffset");
+                let mut v = open_cont(&lib, &mut de, DBUS_TYPE_VARIANT, Some("i"));
+                put_basic(&mut v, DBUS_TYPE_INT32, &node.caret as *const _ as *const c_void);
+                close_cont(&lib, &mut de, &mut v);
+                close_cont(&lib, &mut arr, &mut de);
+                // NActions（Action）
+                let mut de = open_cont(&lib, &mut arr, DBUS_TYPE_STRUCT, None);
+                put_str(&mut de, DBUS_TYPE_STRING, "NActions");
+                let mut v = open_cont(&lib, &mut de, DBUS_TYPE_VARIANT, Some("u"));
+                put_u32(&mut v, if node.interactive { 1 } else { 0 });
                 close_cont(&lib, &mut de, &mut v);
                 close_cont(&lib, &mut arr, &mut de);
                 close_cont(&lib, &mut it, &mut arr);
@@ -1173,30 +1540,278 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                     send_reply(&lib, conn, reply);
                     return DBUS_HANDLER_RESULT_HANDLED;
                 }
-                "GetSelectionCount" | "GetCaretOffset" => {
+                "GetSelectionCount" => {
                     let reply = (lib.new_method_return)(msg);
                     let mut it = MessageIter::new();
                     (lib.iter_init_append)(reply, &mut it);
-                    let c: i32 = 0;
+                    let c: i32 = if node.sel[1] > node.sel[0] { 1 } else { 0 };
                     put_basic(&mut it, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
                     send_reply(&lib, conn, reply);
                     return DBUS_HANDLER_RESULT_HANDLED;
                 }
-                "SetCaretOffset" => {
+                "GetCaretOffset" => {
                     let reply = (lib.new_method_return)(msg);
                     let mut it = MessageIter::new();
                     (lib.iter_init_append)(reply, &mut it);
-                    let bv: c_int = 0;
+                    let c: i32 = node.caret;
+                    put_basic(&mut it, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetSelection" => {
+                    let idx = read_i32_arg(&lib, msg).unwrap_or(0);
+                    let ok = idx == 0 && node.sel[1] > node.sel[0];
+                    let reply = (lib.new_method_return)(msg);
+                    if ok {
+                        let mut it = MessageIter::new();
+                        (lib.iter_init_append)(reply, &mut it);
+                        let a = node.sel[0];
+                        let b = node.sel[1];
+                        put_basic(&mut it, DBUS_TYPE_INT32, &a as *const _ as *const c_void);
+                        put_basic(&mut it, DBUS_TYPE_INT32, &b as *const _ as *const c_void);
+                        send_reply(&lib, conn, reply);
+                    } else {
+                        (lib.msg_unref)(reply);
+                        send_err(&lib, conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "no such selection");
+                    }
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "AddSelection" | "SetSelection" => {
+                    // SetSelection(sel_num, start, end)；AddSelection(start, end)（只支持单选，等价于设置唯一选区）
+                    let (ok_range, start, end) = if member == "SetSelection" {
+                        let num = read_int_arg_n(&lib, msg, 0).unwrap_or(-1);
+                        (num == 0, read_int_arg_n(&lib, msg, 1).unwrap_or(0), read_int_arg_n(&lib, msg, 2).unwrap_or(0))
+                    } else {
+                        (true, read_int_arg_n(&lib, msg, 0).unwrap_or(0), read_int_arg_n(&lib, msg, 1).unwrap_or(0))
+                    };
+                    let ok = ok_range && node.editable && start >= 0 && end >= start && (end as usize) <= n;
+                    if ok {
+                        if let Some(d) = node.dom_id {
+                            queue_edit(d, EditOp::SetSelection(start as usize, end as usize));
+                        }
+                    }
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let bv: c_int = if ok { 1 } else { 0 };
                     put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
                     send_reply(&lib, conn, reply);
                     return DBUS_HANDLER_RESULT_HANDLED;
                 }
-                "GetAttributes" => {
+                "RemoveSelection" => {
+                    let idx = read_i32_arg(&lib, msg).unwrap_or(-1);
+                    let ok = idx == 0 && node.editable;
+                    if ok {
+                        if let Some(d) = node.dom_id {
+                            queue_edit(d, EditOp::SetCaret(node.caret.max(0) as usize));
+                        }
+                    }
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let bv: c_int = if ok { 1 } else { 0 };
+                    put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetRangeExtents" => {
+                    // 文本选区近似为节点矩形（不做逐字排版测量）
+                    let [x, y, w, h] = node.extents;
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    for v in [x, y, w, h] {
+                        put_basic(&mut it, DBUS_TYPE_INT32, &v as *const _ as *const c_void);
+                    }
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "SetCaretOffset" => {
+                    let pos = read_i32_arg(&lib, msg).unwrap_or(-1);
+                    let ok = node.editable && pos >= 0 && (pos as usize) <= n;
+                    if ok {
+                        if let Some(d) = node.dom_id {
+                            queue_edit(d, EditOp::SetCaret(pos as usize));
+                        }
+                    }
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let bv: c_int = if ok { 1 } else { 0 };
+                    put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetAttributes" | "GetDefaultAttributeSet" | "GetAllAttributes" => {
                     let reply = (lib.new_method_return)(msg);
                     let mut it = MessageIter::new();
                     (lib.iter_init_append)(reply, &mut it);
                     let mut arr = open_cont(&lib, &mut it, DBUS_TYPE_ARRAY, Some("{ss}"));
                     close_cont(&lib, &mut it, &mut arr);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetAttributeRun" => {
+                    let off = read_i32_arg(&lib, msg).unwrap_or(0).max(0) as usize;
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let mut arr = open_cont(&lib, &mut it, DBUS_TYPE_ARRAY, Some("{ss}"));
+                    close_cont(&lib, &mut it, &mut arr);
+                    let a = off as i32;
+                    let b = n.saturating_sub(off) as i32;
+                    put_basic(&mut it, DBUS_TYPE_INT32, &a as *const _ as *const c_void);
+                    put_basic(&mut it, DBUS_TYPE_INT32, &b as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                _ => {}
+            }
+        }
+        if iface == "org.a11y.atspi.EditableText" && node.editable {
+            let bool_reply = |reply: *mut c_void, ok: bool| {
+                let mut it = MessageIter::new();
+                (lib.iter_init_append)(reply, &mut it);
+                let bv: c_int = if ok { 1 } else { 0 };
+                put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
+                send_reply(&lib, conn, reply);
+            };
+            let cur: Vec<char> = node_text(node).chars().collect();
+            match member.as_str() {
+                "SetTextContents" => {
+                    let s = read_str_arg(&lib, msg, 0).unwrap_or_default();
+                    let ok = node.dom_id.is_some();
+                    if let Some(d) = node.dom_id {
+                        queue_edit(d, EditOp::SetText(s));
+                    }
+                    bool_reply((lib.new_method_return)(msg), ok);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "InsertText" => {
+                    let pos = read_int_arg_n(&lib, msg, 0).unwrap_or(-1);
+                    let s = read_str_arg(&lib, msg, 1).unwrap_or_default();
+                    let ok = node.dom_id.is_some() && pos >= 0 && (pos as usize) <= cur.len();
+                    if ok {
+                        if let Some(d) = node.dom_id {
+                            queue_edit(d, EditOp::Insert(pos as usize, s));
+                        }
+                    }
+                    bool_reply((lib.new_method_return)(msg), ok);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "DeleteText" => {
+                    let start = read_int_arg_n(&lib, msg, 0).unwrap_or(-1);
+                    let end = read_int_arg_n(&lib, msg, 1).unwrap_or(-1);
+                    let ok = node.dom_id.is_some() && start >= 0 && end >= start && (end as usize) <= cur.len();
+                    if ok {
+                        if let Some(d) = node.dom_id {
+                            queue_edit(d, EditOp::Delete(start as usize, end as usize));
+                        }
+                    }
+                    bool_reply((lib.new_method_return)(msg), ok);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                // 剪贴板操作交给系统/会话层，读屏器走 Ctrl+C/X/V 即可
+                "CopyText" | "CutText" | "PasteText" => {
+                    bool_reply((lib.new_method_return)(msg), false);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                _ => {}
+            }
+        }
+        if iface == "org.a11y.atspi.Component" {
+            let [ex, ey, ew, eh] = node.extents;
+            let i32_reply = |reply: *mut c_void, vals: &[i32]| {
+                let mut it = MessageIter::new();
+                (lib.iter_init_append)(reply, &mut it);
+                for v in vals {
+                    let vv = *v;
+                    put_basic(&mut it, DBUS_TYPE_INT32, &vv as *const i32 as *const c_void);
+                }
+                send_reply(&lib, conn, reply);
+            };
+            match member.as_str() {
+                "Contains" => {
+                    let x = read_int_arg_n(&lib, msg, 0).unwrap_or(-1);
+                    let y = read_int_arg_n(&lib, msg, 1).unwrap_or(-1);
+                    let hit = ew > 0 && eh > 0 && x >= ex && y >= ey && x < ex + ew && y < ey + eh;
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let bv: c_int = if hit { 1 } else { 0 };
+                    put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetAccessibleAtPoint" => {
+                    let x = read_int_arg_n(&lib, msg, 0).unwrap_or(-1);
+                    let y = read_int_arg_n(&lib, msg, 1).unwrap_or(-1);
+                    // 最深的、包含该点的节点（节点 id 按 DFS 前序分配，id 最大者最深）
+                    let mut best: Option<usize> = None;
+                    for (i, cand) in nodes.iter().enumerate() {
+                        let [cx, cy, cw, ch] = cand.extents;
+                        if cw > 0 && ch > 0 && x >= cx && y >= cy && x < cx + cw && y < cy + ch {
+                            best = Some(i);
+                        }
+                    }
+                    let hit = best.unwrap_or(0);
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    put_ref(&lib, &mut it, &bus, &node_path(hit));
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetExtents" => {
+                    i32_reply((lib.new_method_return)(msg), &[ex, ey, ew, eh]);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetPosition" => {
+                    i32_reply((lib.new_method_return)(msg), &[ex, ey]);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetSize" => {
+                    i32_reply((lib.new_method_return)(msg), &[ew, eh]);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetLayer" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    put_u32(&mut it, 0); // ATSPI_LAYER_INVALID / 默认层
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetMDIZOrder" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let v: i16 = 0;
+                    put_basic(&mut it, b'n' as c_int, &v as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetAlpha" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let v: f64 = 1.0;
+                    put_basic(&mut it, b'd' as c_int, &v as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GrabFocus" => {
+                    let ok = if let Some(d) = node.dom_id {
+                        queue_edit(d, EditOp::GrabFocus);
+                        true
+                    } else {
+                        false
+                    };
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let bv: c_int = if ok { 1 } else { 0 };
+                    put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
                     send_reply(&lib, conn, reply);
                     return DBUS_HANDLER_RESULT_HANDLED;
                 }
@@ -1239,5 +1854,40 @@ mod tests {
         assert_eq!(role_number("no-such-role"), (67, "unknown"));
         assert!(is_interactive("button") && is_interactive("checkbox"));
         assert!(!is_interactive("heading"));
+    }
+
+    #[test]
+    fn p12_component_text_editable_surface() {
+        let n = Node {
+            role: 79,
+            role_name: "entry",
+            name: "Search".into(),
+            desc: String::new(),
+            parent: Some(1),
+            children: vec![],
+            states: [0; 2],
+            dom_id: Some(5),
+            interactive: true,
+            has_text: true,
+            editable: true,
+            extents: [10, 70, 200, 24],
+            caret: 3,
+            sel: [1, 3],
+        };
+        let ifs = ifaces_node(&n);
+        assert!(ifs.contains(&"org.a11y.atspi.Component"));
+        assert!(ifs.contains(&"org.a11y.atspi.Text"));
+        assert!(ifs.contains(&"org.a11y.atspi.EditableText"));
+        assert!(ifs.contains(&"org.a11y.atspi.Action"));
+        // 入口的文本是它的值：值为空时 GetText 必须是空串，而不是标签名
+        assert_eq!(node_text(&n), "");
+        // 标题类节点仍然回退到名称
+        let h = Node { role: 83, role_name: "heading", name: "Hello".into(), desc: String::new(), editable: false, has_text: true, interactive: false, ..n.clone() };
+        assert_eq!(node_text(&h), "Hello");
+        assert!(!ifaces_node(&h).contains(&"org.a11y.atspi.EditableText"));
+        let mut on = n.clone();
+        on.states[0] |= 1 << 4;
+        assert!(state_bit(&on, 4));
+        assert!(!state_bit(&n, 4));
     }
 }

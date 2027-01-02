@@ -42,6 +42,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_GETOBJECT: u32 = 0x003D;
 
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
@@ -304,6 +305,13 @@ unsafe fn paint(st: *mut WinState, hdc: HDC) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // P12：Windows 读屏桥（UI Automation / Narrator）——收到 WM_GETOBJECT 时把根元素交给 UIA Core
+    if msg == WM_GETOBJECT {
+        if let Some(r) = crate::a11y_uia::on_wm_getobject(hwnd, wparam, lparam) {
+            return r;
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     let st = STATE;
     if st.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -487,6 +495,8 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
         if hwnd.is_null() {
             return Err("CreateWindowExW 失败".into());
         }
+        // P12：登记窗口句柄，读屏桥开始按帧发布 UIA 快照
+        crate::a11y_uia::set_hwnd(hwnd);
 
         let mut state = WinState {
             sess,

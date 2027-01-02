@@ -3092,21 +3092,198 @@ impl Session {
         }
     }
 
+    /// 立刻再画一帧（供读屏桥自测、外部刷新用）
+    pub fn request_repaint(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn needs_render(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if crate::a11y_atspi::has_pending() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::a11y_mac::has_pending() {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        if crate::a11y_uia::has_pending() {
+            return true;
+        }
         self.dirty
+    }
+
+    /// P12：把读屏器排队的编辑（EditableText / Text 选区 / UIA Value.SetValue）写回当前页面的输入控件。
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn apply_a11y_edit(&mut self, node: NodeId, op: crate::a11y::EditOp) {
+        use crate::a11y::EditOp;
+        if !self.tabs[self.active].page.doc.is_element(node) {
+            return;
+        }
+        let tag = self.tabs[self.active].page.doc.tag(node).unwrap_or("").to_string();
+        let ty = self.tabs[self.active].page.doc.attr(node, "type").unwrap_or("text").to_ascii_lowercase();
+        let text_input = tag == "textarea"
+            || (tag == "input" && matches!(ty.as_str(), "" | "text" | "search" | "email" | "url" | "tel" | "password" | "number"));
+        match op {
+            EditOp::GrabFocus => {
+                if text_input {
+                    self.focus_field(node);
+                } else {
+                    self.a11y_focus = Some(node);
+                    self.dirty = true;
+                }
+                return;
+            }
+            _ => {}
+        }
+        if !text_input || self.tabs[self.active].page.doc.attr(node, "disabled").is_some() {
+            return;
+        }
+        let cur = field_text(&self.tabs[self.active].page, node);
+        let chars: Vec<char> = cur.chars().collect();
+        let len = chars.len();
+        match op {
+            EditOp::SetText(s) => {
+                self.focus_field(node);
+                self.field_set_value(node, &s);
+                let n = s.chars().count();
+                if let Some(f) = self.field_focus.as_mut() {
+                    f.caret = n;
+                    f.anchor = None;
+                    f.since = Instant::now();
+                }
+                let _ = self.dispatch_event(node, "input", Vec::new());
+            }
+            EditOp::Insert(pos, s) => {
+                let pos = pos.min(len);
+                let mut next: String = chars[..pos].iter().collect();
+                next.push_str(&s);
+                next.extend(chars[pos..].iter());
+                self.focus_field(node);
+                self.field_set_value(node, &next);
+                let nc = pos + s.chars().count();
+                if let Some(f) = self.field_focus.as_mut() {
+                    f.caret = nc;
+                    f.anchor = None;
+                    f.since = Instant::now();
+                }
+                let _ = self.dispatch_event(node, "input", Vec::new());
+            }
+            EditOp::Delete(a, b) => {
+                let a = a.min(len);
+                let b = b.min(len).max(a);
+                let mut next: String = chars[..a].iter().collect();
+                next.extend(chars[b..].iter());
+                self.focus_field(node);
+                self.field_set_value(node, &next);
+                if let Some(f) = self.field_focus.as_mut() {
+                    f.caret = a;
+                    f.anchor = None;
+                    f.since = Instant::now();
+                }
+                let _ = self.dispatch_event(node, "input", Vec::new());
+            }
+            EditOp::SetCaret(p) => {
+                self.focus_field(node);
+                let p = p.min(len);
+                if let Some(f) = self.field_focus.as_mut() {
+                    f.caret = p;
+                    f.anchor = None;
+                    f.since = Instant::now();
+                }
+            }
+            EditOp::SetSelection(a, b) => {
+                self.focus_field(node);
+                let a = a.min(len);
+                let b = b.min(len);
+                if let Some(f) = self.field_focus.as_mut() {
+                    f.anchor = Some(a.min(b));
+                    f.caret = a.max(b);
+                    f.since = Instant::now();
+                }
+            }
+            EditOp::GrabFocus => {}
+        }
+        self.dirty = true;
+    }
+
+    /// P12：把当前页面快照/布局/焦点发布给平台读屏桥（Linux AT-SPI / macOS NSAccessibility / Windows UIA）。
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn a11y_publish(&self) {
+        let doc = &self.tabs[self.active].page.doc;
+        let scroll = self.tabs[self.active].scroll;
+        let field = self.field_focus.as_ref().map(|ff| (ff.node, ff.caret as i32, ff.anchor.map(|a| a as i32)));
+        #[cfg(target_os = "linux")]
+        {
+            let ex = crate::a11y_atspi::Extras { root: self.last_root.as_ref(), scroll, view: (self.w, self.h), field };
+            crate::a11y_atspi::publish_with(doc, &ex);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if crate::a11y_mac::is_installed() {
+                let ex = crate::a11y_mac::Extras { root: self.last_root.as_ref(), scroll, view: (self.w, self.h), field };
+                crate::a11y_mac::publish_with(doc, &ex);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if crate::a11y_uia::is_installed() {
+                let ex = crate::a11y_uia::Extras { root: self.last_root.as_ref(), scroll, view: (self.w, self.h), field };
+                crate::a11y_uia::publish_with(doc, &ex);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let _ = (doc, scroll, field);
     }
 
     /// 真正画一帧：页面 → 合成画布（标签栏 / 地址栏 / 滚动条 / 提示）
     pub fn render(&mut self) -> Result<(), String> {
+        let mut a11y_acted = false;
+        self.a11y_publish();
+        // 读屏器排队的操作：AT-SPI DoAction / EditableText / Text 选区；VoiceOver 的 AXPress / 写值
         #[cfg(target_os = "linux")]
         {
-            crate::a11y_atspi::publish(&self.tabs[self.active].page.doc);
-            // P11：读屏器通过 AT-SPI DoAction 触发的控件，在当前帧里真正激活
             let acts = crate::a11y_atspi::drain_actions();
             for dom in acts {
+                a11y_acted = true;
                 if self.tabs[self.active].page.doc.is_element(dom) {
                     let _ = self.activate_a11y_node(dom);
                 }
+            }
+            let edits = crate::a11y_atspi::drain_edits();
+            for (dom, op) in edits {
+                a11y_acted = true;
+                self.apply_a11y_edit(dom, op);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let acts = crate::a11y_mac::drain_actions();
+            for dom in acts {
+                a11y_acted = true;
+                if self.tabs[self.active].page.doc.is_element(dom) {
+                    let _ = self.activate_a11y_node(dom);
+                }
+            }
+            let edits = crate::a11y_mac::drain_edits();
+            for (dom, op) in edits {
+                a11y_acted = true;
+                self.apply_a11y_edit(dom, op);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let acts = crate::a11y_uia::drain_actions();
+            for dom in acts {
+                a11y_acted = true;
+                if self.tabs[self.active].page.doc.is_element(dom) {
+                    let _ = self.activate_a11y_node(dom);
+                }
+            }
+            let edits = crate::a11y_uia::drain_edits();
+            for (dom, op) in edits {
+                a11y_acted = true;
+                self.apply_a11y_edit(dom, op);
             }
         }
         if !self.dirty {
@@ -3214,6 +3391,10 @@ impl Session {
 
         self.canvas = Some(comp);
         self.dirty = false;
+        // P12：本帧处理了读屏器操作（按钮按下/写值）→ 用新布局与 DOM 状态再发布一次，让读屏器立刻收到变化通知
+        if a11y_acted {
+            self.a11y_publish();
+        }
         // P2：首次显示时启动带 autoplay 的本地音频/视频（headless 渲染不触发）
         if !self.shown_once {
             let auto: Vec<String> = crate::media_autoplay.lock().map(|mut g| g.drain(..).collect()).unwrap_or_default();

@@ -3,6 +3,18 @@
 
 use crate::dom::{Doc, NodeId};
 
+/// 读屏器（AT-SPI / NSAccessibility / UIA）对页面发起的操作，由 GUI 会话在下一帧写回 DOM。
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditOp {
+    SetText(String),
+    Insert(usize, String),
+    Delete(usize, usize),
+    SetCaret(usize),
+    SetSelection(usize, usize),
+    /// 文本框获得键盘焦点，其余控件成为无障碍焦点
+    GrabFocus,
+}
+
 #[derive(Clone, Debug)]
 pub struct A11yNode {
     pub node: NodeId,
@@ -234,6 +246,10 @@ fn value_of(doc: &Doc, id: NodeId, role: &str) -> String {
                 return v.to_string();
             }
             if doc.tag(id) == Some("textarea") {
+                // 会话层编辑文本域时把当前内容写在 value 属性上（优先于初始文本内容）
+                if let Some(v) = doc.attr(id, "value") {
+                    return v.to_string();
+                }
                 return doc.text_content(id).trim().to_string();
             }
             if doc.tag(id) == Some("select") {
