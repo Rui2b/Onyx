@@ -2218,6 +2218,24 @@ impl<'h> Interp<'h> {
 
     pub fn take_state(self) -> JsState { self.state }
 
+    /// P8：按名字读取全局变量（扩展后台派发用）
+    pub fn get_global(&self, name: &str) -> Option<Value> {
+        self.state.globals.get(name)
+    }
+
+    /// P8：调用全局函数（this 绑定到 self/window），不存在或不是函数返回 None
+    pub fn call_global(&mut self, name: &str, args: Vec<Value>) -> Option<Result<Value, String>> {
+        let f = self.state.globals.get(name)?;
+        if !matches!(f, Value::Func(_)) {
+            return None;
+        }
+        let saved = self.this_val.take();
+        self.this_val = self.state.globals.get("self");
+        let r = self.call_value(f, args);
+        self.this_val = saved;
+        Some(r)
+    }
+
     fn install_builtins(&mut self) {
         let cached = SHARED_DOCUMENT.with(|d| d.borrow().clone());
         let doc = match cached {
@@ -2335,6 +2353,19 @@ impl<'h> Interp<'h> {
         );
         if let Value::Obj(n) = &nav { n.borrow_mut().props.insert("serviceWorker".into(), sw_obj); }
         self.globals.declare("navigator", nav);
+        // P8：扩展宿主原生钩子（chrome.* 兼容层背后的实现）
+        for (gname, native) in [
+            ("__prismExtStorageDump", "ext.storageDump"),
+            ("__prismExtStorageWrite", "ext.storageWrite"),
+            ("__prismExtSendMessage", "ext.sendMessage"),
+            ("__prismExtTabsQuery", "ext.tabsQuery"),
+            ("__prismExtTabsGet", "ext.tabsGet"),
+            ("__prismExtAction", "ext.action"),
+            ("__prismExtPermissionsContains", "ext.permissionsContains"),
+        ] {
+            let f = self.native(native, 4);
+            self.globals.declare(gname, f);
+        }
         // P1：Web Components / MutationObserver / Event 等构造器
         let ev_ctor = self.native("Event.ctor", 2);
         for name in ["Event", "CustomEvent"] {
@@ -9220,6 +9251,60 @@ impl<'h> Interp<'h> {
                     .collect();
                 let arr = Self::make_array(&items);
                 Ok(self.make_promise(arr))
+            }
+            // ---------------- P8：WebExtension 宿主钩子
+            "ext.storageDump" => {
+                let id = Self::arg(&args, 0).to_js_string();
+                Ok(Value::str(crate::extwe::storage_dump(&id)))
+            }
+            "ext.storageWrite" => {
+                let id = Self::arg(&args, 0).to_js_string();
+                let json = Self::arg(&args, 1).to_js_string();
+                if crate::extwe::has_permission(&id, "storage") {
+                    crate::extwe::storage_write(&id, &json);
+                }
+                Ok(Value::Undef)
+            }
+            "ext.sendMessage" => {
+                let id = Self::arg(&args, 0).to_js_string();
+                let json = Self::arg(&args, 1).to_js_string();
+                Ok(match crate::extwe::send_message(&id, &json) {
+                    Some(s) => Value::str(s),
+                    None => Value::Undef,
+                })
+            }
+            "ext.tabsQuery" => {
+                let id = Self::arg(&args, 0).to_js_string();
+                let q = Self::arg(&args, 1).to_js_string();
+                if !crate::extwe::has_permission(&id, "tabs") {
+                    return Ok(Value::str("[]"));
+                }
+                Ok(Value::str(crate::extwe::tabs_query(&id, &q)))
+            }
+            "ext.tabsGet" => {
+                let id = Self::arg(&args, 0).to_js_string();
+                let tab_id = Self::arg(&args, 1).to_num() as u64;
+                if !crate::extwe::has_permission(&id, "tabs") {
+                    return Ok(Value::Undef);
+                }
+                Ok(match crate::extwe::tabs_get(&id, tab_id) {
+                    Some(s) => Value::str(s),
+                    None => Value::Undef,
+                })
+            }
+            "ext.action" => {
+                let id = Self::arg(&args, 0).to_js_string();
+                let method = Self::arg(&args, 1).to_js_string();
+                let a = Self::arg(&args, 2).to_js_string();
+                let tid = Self::arg(&args, 3).to_num().max(0.0) as u64;
+                Ok(Value::str(crate::extwe::action_call(&id, &method, &a, tid)))
+            }
+            "ext.permissionsContains" => {
+                let id = Self::arg(&args, 0).to_js_string();
+                let json = Self::arg(&args, 1).to_js_string();
+                let perms = crate::extwe::json_str_array(&json, "permissions");
+                let origins = crate::extwe::json_str_array(&json, "origins");
+                Ok(Value::Bool(crate::extwe::permissions_contains(&id, &perms, &origins)))
             }
             other => Err(format!("未实现的内建函数 {other}")),
         }

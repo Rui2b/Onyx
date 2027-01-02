@@ -50,6 +50,12 @@ pub fn probe_duration(path: &Path) -> f64 {
     if let Some(d) = wav_duration(&bytes) {
         return d;
     }
+    // P8：AVI(MJPEG)/裸 MJPEG 用内置容器解析拿时长，不依赖 ffprobe
+    if let Some(d) = crate::vidnative::duration_native(path) {
+        if d > 0.0 && d.is_finite() {
+            return d;
+        }
+    }
     // P3：非 WAV 用系统 ffprobe 读取容器时长
     if let Some(ffprobe) = find_command(&["ffprobe", "ffprobe.exe"]) {
         if let Ok(out) = Command::new(ffprobe)
@@ -73,12 +79,19 @@ pub fn probe_duration(path: &Path) -> f64 {
     0.0
 }
 
-/// P3：用系统 ffmpeg 在时间点 t 解一帧为 320x180 RGBA 位图。
+/// P3/P8：在时间点 t 解一帧为 320x180 RGBA 位图。
+/// P8：AVI(MJPEG) 与裸 MJPEG 走内置解码器（自研 AVI 解复用 + 自研 JPEG），不调用 ffmpeg；
+/// 其它编码才回退到系统 ffmpeg。
 pub fn decode_video_frame(path: &Path, t: f64) -> Option<Bitmap> {
-    let ffmpeg = find_command(&["ffmpeg", "ffmpeg.exe"])?;
     if !path.exists() {
         return None;
     }
+    if crate::vidnative::is_native_video(path) {
+        if let Some(bmp) = crate::vidnative::decode_frame_native(path, t) {
+            return Some(bmp);
+        }
+    }
+    let ffmpeg = find_command(&["ffmpeg", "ffmpeg.exe"])?;
     let ts = format!("{:.3}", t.max(0.0));
     let out = Command::new(ffmpeg)
         .args(["-v", "error", "-ss", &ts, "-i"])

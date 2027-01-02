@@ -19,6 +19,8 @@ mod jpeg;
 mod cff;
 mod layout;
 mod extensions;
+mod extwe;
+mod vidnative;
 mod media;
 mod net;
 mod paint;
@@ -467,6 +469,20 @@ fn load_source(target: &str) -> Result<(String, Option<Url>, Option<PathBuf>), S
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         Ok((String::from_utf8_lossy(&data).to_string(), None, Some(dir)))
+    }
+}
+
+/// P8：按 `run_at` 阶段执行扩展内容脚本（先前导再脚本）
+fn run_extension_js(it: &mut js::Interp<'_>, injections: &[crate::extensions::Injection], stage: crate::extensions::RunAt) {
+    for inj in injections {
+        if inj.run_at != stage || inj.js.trim().is_empty() {
+            continue;
+        }
+        it.set_current_script(Some(crate::extensions::script_url(&inj.id)));
+        if !inj.preamble.is_empty() {
+            it.run_script(&inj.preamble);
+        }
+        it.run_script(&inj.js);
     }
 }
 
@@ -1814,6 +1830,8 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
         {
             let mut it = js::Interp::new(&mut host);
             it.base_url = base_url.as_ref().map(|u| format!("{}://{}:{}{}{}", u.scheme, u.host, u.port, u.path, u.query));
+            // P8：document_start 的内容脚本先于页面脚本执行
+            run_extension_js(&mut it, &injections, crate::extensions::RunAt::DocumentStart);
             for (src, url, is_module) in &scripts {
                 if *is_module {
                     it.set_current_script(None);
@@ -1823,17 +1841,11 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
                     it.run_script(src);
                 }
             }
-            // P2：扩展内容脚本（document_start 语义：页面脚本执行后、load 事件前）
-            for inj in &injections {
-                if inj.js.trim().is_empty() { continue; }
-                it.set_current_script(Some(crate::extensions::script_url(&inj.id)));
-                if !inj.preamble.is_empty() {
-                    it.run_script(&inj.preamble);
-                }
-                it.run_script(&inj.js);
-            }
-            // 解析/脚本执行完毕 → 派发 DOMContentLoaded / load，再跑 0ms 定时器
+            // P8：document_end（以及旧式平铺 manifest）的内容脚本：页面脚本之后、load 之前
+            run_extension_js(&mut it, &injections, crate::extensions::RunAt::DocumentEnd);
+            // 解析/脚本执行完毕 → 派发 DOMContentLoaded / load，再跑 document_idle 内容脚本与 0ms 定时器
             it.fire_load_events();
+            run_extension_js(&mut it, &injections, crate::extensions::RunAt::DocumentIdle);
             it.flush_mutations();
             it.flush_immediate_timers(64);
             listeners = it.listeners.clone();
@@ -1860,6 +1872,7 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
     }
     if profile { eprintln!("[prof] 脚本 {:?}", t0.elapsed()); }
     let title = doc.document_title().unwrap_or_else(|| target.to_string());
+    crate::extwe::set_tab_title(&title);
     let src_len = source.len();
     let source = source;
     // 图片在加载期一次解码完（动画 WebP 连全部帧一起登记），后续重绘直接复用
@@ -3341,5 +3354,110 @@ self.addEventListener('fetch', function(event) {
         // 注销后不再拦截
         assert!(crate::sw::unregister(&scope[4..]));
         let _ = std::fs::remove_file(&cache);
+    }
+}
+
+#[cfg(test)]
+mod p8_ext_tests {
+    use super::*;
+
+    #[test]
+    fn webextension_background_content_script_messaging_storage_and_permissions() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("prism_p8_ext_{}", std::process::id()));
+        let ext_root = base.join("exts");
+        let store = base.join("store");
+        let ext_dir = ext_root.join("hub-ext");
+        let _ = std::fs::create_dir_all(&ext_dir);
+        let _ = std::fs::create_dir_all(&store);
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{
+              "manifest_version": 3,
+              "name": "Hub Ext",
+              "version": "1.2.3",
+              "description": "p8 test extension",
+              "permissions": ["storage", "tabs", "action"],
+              "host_permissions": ["*://*/*"],
+              "background": { "scripts": ["bg.js"] },
+              "action": { "default_title": "Hub" },
+              "messages": { "greet": { "message": "Hello from i18n" } },
+              "content_scripts": [
+                { "matches": ["*://*/*"], "js": ["cs.js"], "run_at": "document_start" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_dir.join("bg.js"),
+            r#"
+var seenInstalled = false;
+chrome.runtime.onInstalled.addListener(function(d) { seenInstalled = true; });
+chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
+  if (msg && msg.type === 'ping') {
+    chrome.storage.local.set({ pings: msg.n }, function() {});
+    chrome.action.setBadgeText({ text: 'P' + msg.n });
+    chrome.tabs.query({ active: true }, function(tabs) {
+      sendResponse({ pong: msg.n + 1, url: tabs.length ? tabs[0].url : 'none', installed: seenInstalled });
+    });
+    return true;
+  }
+  if (msg && msg.type === 'get') {
+    chrome.storage.local.get(['pings'], function(r) { sendResponse(r); });
+    return true;
+  }
+});
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_dir.join("cs.js"),
+            r#"
+console.log('cs:' + chrome.runtime.id);
+console.log('manifest:' + chrome.runtime.getManifest().name + ':' + chrome.runtime.getManifest().version);
+console.log('i18n:' + chrome.i18n.getMessage('greet'));
+console.log('before-page-script:' + (typeof window.__page_marker));
+chrome.runtime.sendMessage({ type: 'ping', n: 41 }, function(resp) {
+  console.log('pong:' + (resp ? resp.pong : 'none') + ':' + (resp ? resp.url : '') + ':' + (resp ? resp.installed : ''));
+});
+chrome.runtime.sendMessage({ type: 'get' }, function(resp) { console.log('stored:' + (resp && resp.pings)); });
+chrome.action.getBadgeText({}, function(t) { console.log('badge:' + t); });
+chrome.permissions.contains({ permissions: ['storage'], origins: [] }, function(ok) { console.log('hasStorage:' + ok); });
+chrome.permissions.contains({ permissions: ['webRequest'], origins: [] }, function(ok) { console.log('hasWebReq:' + ok); });
+chrome.permissions.getAll(function(p) { console.log('allPerms:' + p.permissions.join(',')); });
+"#,
+        )
+        .unwrap();
+        std::env::set_var("PRISM_EXTENSIONS_DIR", &ext_root);
+        std::env::set_var("PRISM_EXT_STORAGE_DIR", &store);
+        let page = base.join("page.html");
+        std::fs::write(&page, r#"<!doctype html><html><head><script>window.__page_marker = 1;</script></head><body><p>ext</p></body></html>"#).unwrap();
+        let o = Opts {
+            width: 400.0, height: 300.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts: true, gui: false, scale: 1.0,
+        };
+        let page = load_page(page.to_str().unwrap(), &o).expect("load ext page");
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        let has = |pat: &str| logs.iter().any(|l| l.starts_with(pat));
+        assert!(has("cs:hub-ext"), "logs={logs:?}");
+        assert!(has("manifest:Hub Ext:1.2.3"), "logs={logs:?}");
+        assert!(has("i18n:Hello from i18n"), "logs={logs:?}");
+        assert!(has("before-page-script:undefined"), "logs={logs:?}");
+        assert!(has("pong:42:"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l.starts_with("pong:42:") && l.contains("page.html") && l.ends_with(":true")), "logs={logs:?}");
+        assert!(has("stored:41"), "logs={logs:?}");
+        assert!(has("badge:P41"), "logs={logs:?}");
+        assert!(has("hasStorage:true"), "logs={logs:?}");
+        assert!(has("hasWebReq:false"), "logs={logs:?}");
+        assert!(has("allPerms:storage,tabs,action"), "logs={logs:?}");
+        assert_eq!(crate::extwe::badge_text("hub-ext"), "P41");
+        assert!(crate::extwe::background_running("hub-ext"));
+        let saved = std::fs::read_to_string(crate::extwe::storage_dir().join("hub-ext.json")).unwrap_or_default();
+        assert!(saved.contains("\"pings\": 41") || saved.contains("\"pings\":41"), "saved={saved}");
+        std::env::remove_var("PRISM_EXTENSIONS_DIR");
+        std::env::remove_var("PRISM_EXT_STORAGE_DIR");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

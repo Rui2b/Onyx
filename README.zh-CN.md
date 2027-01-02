@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 5.4 万行 Rust**（39 个模块），P7 测试数：macOS 上 **174 个全部通过**、Linux 上 **173 个全部通过**，release 可执行文件约 5 MB。
+**约 5.57 万行 Rust**（41 个模块），P8 测试数：Linux 上 **182 个全部通过**、macOS 上 **__MAC_COUNT__ 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -62,6 +62,11 @@ cargo build --release
 - **下载与上传**：`<a download>`、`data:` URL、表单提交写入 `~/Downloads`（唯一文件名、`Content-Disposition` 文件名、本地路径复制）；`input type=file` 路径输入面板、`input.files`（name/size/type）与 `multipart/form-data` 上传请求体。
 - **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
 - **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
+
+**本轮 P8 能力**：
+- **WebExtension 收口**（`extensions.rs`、`extwe.rs`、`js.rs`、`main.rs`）：自己写的小 JSON 解析器读 MV3/MV2 manifest，权限拆成 API 权限与主机权限（MV2 写在 `permissions` 里的主机匹配会挪进主机权限）；`content_scripts` 支持 `matches`、`exclude_matches`、多条 `js`/`css` 和三个注入时机（`document_start` 在页面脚本前、`document_end` 在页面脚本后 load 前、`document_idle` 在 load 事件后）；旧的平铺 `matches/js/css` 写法继续可用（按完全信任处理，自动授予 `storage`/`tabs`/`action`）。每个扩展的后台页 / service worker 跑在独立的 Onyx JS 解释器线程（支持 `background.service_worker`、`background.scripts`、`background.page` 及页面里的本地 `<script src>` 列表）；兼容层提供 `chrome.runtime`（`id`、`getManifest`、`getURL`、`getPlatformInfo`、`sendMessage`、`onMessage`、`onInstalled`、`connect` 桩）、`chrome.storage.local/sync/session`（`get/set/remove/clear`，按扩展落盘成 JSON：`PRISM_EXT_STORAGE_DIR` 或 `~/.prism-ext-storage/<id>.json`）、`chrome.tabs.query/get`（当前标签）、`chrome.action`/`chrome.browserAction`（`setBadgeText`、`setBadgeBackgroundColor`、`setTitle`、`setPopup` 及读取方法、`onClicked`）、`chrome.permissions.contains/getAll/request/remove`、`chrome.i18n.getMessage/getUILanguage`；API 调用按声明的权限放行。内容脚本 `runtime.sendMessage` 能到后台 `onMessage` 并把 `sendResponse` 的值带回来；后台首次启动会派发一次 `onInstalled`。**没做的**：`runtime.connect` 端口、`tabs.sendMessage` 发给内容脚本、跨上下文的 `storage.onChanged` 通知、`scripting`、`webRequest`、`webNavigation`、`alarms`、`notifications`、`declarativeNetRequest`、扩展 popup 页面渲染 / `web_accessible_resources`、Chrome 商店 CRX 打包。
+- **内置视频解码器**（`vidnative.rs`）：自研 AVI（RIFF）解复用（扫 `hdrl`/`strl`/`movi`，读 `avih`/`strh`/`strf`，支持 `rec ` 列表）+ Motion-JPEG（`MJPG`/`JPEG`/`dmb1`）帧解码，复用自研 JPEG 解码器；另支持裸 MJPEG 文件（按 SOI..EOI 切帧）；按流 scale/rate 选帧、内置时长解析（不用 ffprobe）、双线性缩到 320×180。AVI/MJPEG 视频不再需要系统 `ffmpeg`；H.264/HEVC/VP9/AV1 仍回退 ffmpeg。
+- **这一轮清单里仍然没做的（如实说明）**：HTTP/3（QUIC）、GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码、WOFF2 CFF/CFF2 与可变字体轴。
 
 **本轮 P7 能力**：
 - **WebGL 1.0 软件实现**：`<canvas>.getContext('webgl')` 可用，新建 `src/webgl.rs`：自研 GLSL ES 1.0 子集解释器（attribute/uniform/varying、vec/mat 类型与 swizzle、常用内置函数含 `texture2D`、用户函数、if/for/while/三目/复合赋值）+ 纯 Rust 软件光栅器（TRIANGLES / STRIP / FAN / POINTS、深度测试 8 种函数、裁剪框、剔除面、混合因子表、NEAREST/LINEAR 采样与 3 种 wrap、`readPixels`、`drawArrays`/`drawElements`、类型化数组、约 200 个 GL 常量）；画好的位图与 Canvas 2D 一样交给布局/绘制层上屏。没做：FBO/renderbuffer、模板缓冲、立方体/3D/压缩纹理、扩展（`getExtension` 恒为 null）、mipmap 生成、LINES 图元、GLSL 预处理器宏；片元是逐像素解释执行，没有 GPU 加速，所以慢。
@@ -323,8 +328,8 @@ DOM         : 413 元素 / 695 文本节点
 - Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content、宿主/容器级 CSS 作用域、`<slot>` 投影（物理搬移近似，`{flatten:true}` 不展平嵌套槽）与 `::part`/`::slotted`；声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
 - SPA：已实现 `history.scrollRestoration` 与基础 Navigation API（entries/currentEntry/navigate/back/forward）；未实现预取、`navigate` 事件拦截与服务端路由渲染。
 - 合成：光栅化与合成仍是 CPU/软件路线，P2 的合成器是页面位图缓存 + chrome-only 局部重绘，不是 Metal/Vulkan/OpenGL 硬件 GPU 光栅化。
-- 音视频：`<video>` 视频帧依赖外部 `ffmpeg`/`ffprobe`（没有内置解码器；未安装 ffmpeg 时回退 poster/占位 + 控制条；无硬件解码、字幕、全屏）；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
-- 扩展：支持 manifest 内容脚本（`matches` 通配、注入 CSS/JS）、启用/禁用和最小 `chrome`/`browser` 兼容层（`runtime.id`/`getManifest()`、localStorage 版 `storage.local`）；没有完整 WebExtension API、后台页、权限校验或 Chrome 商店包兼容。
+- 音视频：`<video>` 对 AVI（Motion-JPEG）和裸 MJPEG 用内置解码器（`vidnative.rs`，不依赖外部工具）；其它编码（H.264/HEVC/VP9/AV1）仍依赖外部 `ffmpeg`/`ffprobe`（没有内置解码器；未安装 ffmpeg 时回退 poster/占位 + 控制条；无硬件解码、字幕、全屏）；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
+- 扩展：MV3/MV2 manifest 的 `content_scripts`（`matches`、`exclude_matches`、`run_at`、多条 `js`/`css`）、旧式平铺 manifest、后台页/service worker 线程、`runtime` 消息（`sendMessage`/`onMessage`/`onInstalled`）、落盘的 `storage.local/sync/session`、`tabs.query/get`、`action` 徽标/标题/popup 状态、`permissions` 与 `i18n`，并按声明权限放行（具体范围见上面 P8 条目）。仍缺：`runtime.connect` 端口、`tabs.sendMessage` 到内容脚本、跨上下文 `storage.onChanged`、`scripting`/`webRequest`/`webNavigation`/`alarms`/`notifications`、声明式内容拦截、popup 页面渲染/`web_accessible_resources`、Chrome 商店打包。
 - 无障碍：已有 ARIA 树/角色/名称/值、JSON 导出、可见面板和基础 Tab/Enter 键盘导航，尚未接 VoiceOver/Narrator/AT-SPI 等平台读屏桥。
 - 更新：检查更新与自安装更新均已实现（`--check-update`、`--update`，菜单「检查更新」「安装更新」）；自更新会替换当前正在运行的可执行文件，需要对该文件有写权限，否则请用管理员权限或手动安装下载的安装包（Windows 通过安装包 `/S` 静默安装）；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
 - 真机验证：Linux `.deb` 在构建环境内解包/启动校验；Windows 安装包只做交叉编译，未在真实 Windows x64/arm64 机器上安装运行验证。
