@@ -173,6 +173,8 @@ struct Node {
     parent: Option<usize>,
     children: Vec<usize>,
     states: [u32; 2],
+    dom_id: Option<usize>,
+    interactive: bool,
 }
 
 struct Shared {
@@ -183,6 +185,12 @@ struct Shared {
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static REGISTERED: Mutex<usize> = Mutex::new(0);
+static PENDING_ACTIONS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// GUI 会话每帧调用：取出读屏器通过 AT-SPI DoAction 触发的 DOM 节点 id。
+pub fn drain_actions() -> Vec<usize> {
+    PENDING_ACTIONS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+}
 static STARTED: AtomicBool = AtomicBool::new(false);
 struct VtWrap(ObjectPathVTable);
 unsafe impl Send for VtWrap {}
@@ -289,6 +297,8 @@ fn flatten(n: &A11yNode, parent: Option<usize>, out: &mut Vec<Node>) -> usize {
         parent,
         children: Vec::new(),
         states,
+        dom_id: Some(n.node),
+        interactive: is_interactive(&n.role),
     });
     let mut kids = Vec::new();
     for c in &n.children {
@@ -309,6 +319,8 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
         parent: None,
         children: vec![1],
         states: [0; 2],
+        dom_id: None,
+        interactive: false,
     });
     out[0].states[0] |= 1 << (8 % 32); // enabled
     out[0].states[0] |= 1 << (24 % 32); // sensitive
@@ -323,6 +335,8 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
         parent: Some(0),
         children: Vec::new(),
         states: [0; 2],
+        dom_id: None,
+        interactive: false,
     });
     out[1].states[0] |= 1 << 8;
     out[1].states[0] |= 1 << 30;
@@ -658,12 +672,20 @@ unsafe fn put_u32_array(lib: &Lib, iter: *mut MessageIter, items: &[u32]) {
     close_cont(lib, iter, &mut arr);
 }
 
-fn ifaces() -> Vec<&'static str> {
-    vec![
+fn ifaces(interactive: bool) -> Vec<&'static str> {
+    let mut v = vec![
         "org.a11y.atspi.Accessible",
         "org.freedesktop.DBus.Properties",
         "org.freedesktop.DBus.Introspectable",
-    ]
+    ];
+    if interactive {
+        v.push("org.a11y.atspi.Action");
+    }
+    v
+}
+
+fn action_name(node: &Node) -> &'static str {
+    if node.role == 88 { "jump" } else if node.role == 79 { "activate" } else { "click" }
 }
 
 const INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
@@ -684,6 +706,15 @@ const INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS
     <method name="GetState"><arg direction="out" type="au"/></method>
     <method name="GetAttributes"><arg direction="out" type="a{ss}"/></method>
     <method name="GetInterfaces"><arg direction="out" type="as"/></method>
+  </interface>
+  <interface name="org.a11y.atspi.Action">
+    <property name="NActions" type="u" access="read"/>
+    <method name="GetActions"><arg direction="out" type="a(sss)"/></method>
+    <method name="DoAction"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="GetActionName"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetLocalizedActionName"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetActionDescription"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetKeyBinding"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
   </interface>
   <interface name="org.freedesktop.DBus.Properties">
     <method name="Get"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="out" type="v"/></method>
@@ -808,7 +839,12 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                     }
                     "Interfaces" => {
                         let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("as"));
-                        put_str_array(&lib, &mut v, &ifaces());
+                        put_str_array(&lib, &mut v, &ifaces(node.interactive));
+                        close_cont(&lib, &mut it, &mut v);
+                    }
+                    "NActions" => {
+                        let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("u"));
+                        put_u32(&mut v, if node.interactive { 1 } else { 0 });
                         close_cont(&lib, &mut it, &mut v);
                     }
                     "ChildCount" => {
@@ -855,7 +891,7 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                 let mut de = open_cont(&lib, &mut arr, DBUS_TYPE_STRUCT, None);
                 put_str(&mut de, DBUS_TYPE_STRING, "Interfaces");
                 let mut v = open_cont(&lib, &mut de, DBUS_TYPE_VARIANT, Some("as"));
-                put_str_array(&lib, &mut v, &ifaces());
+                put_str_array(&lib, &mut v, &ifaces(node.interactive));
                 close_cont(&lib, &mut de, &mut v);
                 close_cont(&lib, &mut arr, &mut de);
                 // Parent
@@ -941,7 +977,60 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                     let reply = (lib.new_method_return)(msg);
                     let mut it = MessageIter::new();
                     (lib.iter_init_append)(reply, &mut it);
-                    put_str_array(&lib, &mut it, &ifaces());
+                    put_str_array(&lib, &mut it, &ifaces(node.interactive));
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                _ => {}
+            }
+        }
+        if iface == "org.a11y.atspi.Action" && node.interactive {
+            match member.as_str() {
+                "GetActions" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let mut arr = open_cont(&lib, &mut it, DBUS_TYPE_ARRAY, Some("(sss)"));
+                    let mut st = open_cont(&lib, &mut arr, DBUS_TYPE_STRUCT, None);
+                    put_str(&mut st, DBUS_TYPE_STRING, action_name(node));
+                    put_str(&mut st, DBUS_TYPE_STRING, &node.name);
+                    put_str(&mut st, DBUS_TYPE_STRING, "");
+                    close_cont(&lib, &mut arr, &mut st);
+                    close_cont(&lib, &mut it, &mut arr);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "DoAction" => {
+                    let i = read_i32_arg(&lib, msg).unwrap_or(-1);
+                    let ok = i == 0;
+                    if ok {
+                        if let Some(d) = node.dom_id {
+                            if let Ok(mut q) = PENDING_ACTIONS.lock() {
+                                q.push(d);
+                            }
+                        }
+                    }
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let bv: c_int = if ok { 1 } else { 0 };
+                    put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetActionName" | "GetLocalizedActionName" | "GetActionDescription" | "GetKeyBinding" => {
+                    let i = read_i32_arg(&lib, msg).unwrap_or(-1);
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let txt = if i != 0 {
+                        ""
+                    } else if member == "GetActionName" || member == "GetLocalizedActionName" {
+                        action_name(node)
+                    } else {
+                        ""
+                    };
+                    put_str(&mut it, DBUS_TYPE_STRING, txt);
                     send_reply(&lib, conn, reply);
                     return DBUS_HANDLER_RESULT_HANDLED;
                 }

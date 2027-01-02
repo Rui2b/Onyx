@@ -3099,7 +3099,16 @@ impl Session {
     /// 真正画一帧：页面 → 合成画布（标签栏 / 地址栏 / 滚动条 / 提示）
     pub fn render(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
-        crate::a11y_atspi::publish(&self.tabs[self.active].page.doc);
+        {
+            crate::a11y_atspi::publish(&self.tabs[self.active].page.doc);
+            // P11：读屏器通过 AT-SPI DoAction 触发的控件，在当前帧里真正激活
+            let acts = crate::a11y_atspi::drain_actions();
+            for dom in acts {
+                if self.tabs[self.active].page.doc.is_element(dom) {
+                    let _ = self.activate_a11y_node(dom);
+                }
+            }
+        }
         if !self.dirty {
             return Ok(());
         }
