@@ -260,7 +260,7 @@ cargo build --release
 cargo test --release
 ```
 
-Test counts for P3: 139 passed on Linux; on macOS the same suite plus the macOS-only checks (count updated in the Chinese README and Release notes after the native build). The P2 showcase screenshot and ffmpeg video tests are environment-gated and return early without writing files when their optional prerequisites are absent.
+Test counts for P3: 140 passed on macOS (aarch64) and 139 on Linux. The P2 showcase screenshot and ffmpeg video tests are environment-gated and return early without writing files when their optional prerequisites are absent.
 
 Mac packaging commands:
 
