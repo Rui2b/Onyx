@@ -1,10 +1,13 @@
 //! P2 密码管理：本地保存/自动填充登录凭据。
 //!
-//! 文件默认 `~/.prism-passwords`（可用 `PRISM_PASSWORD_FILE` 覆盖），每行一条：
-//! `host \t hex(username) \t hex(password)`。值用十六进制转义避免分隔符/换行问题；
+//! 文件默认 `~/.prism-passwords`（可用 `PRISM_PASSWORD_FILE` 覆盖）。P3 起凭据用
+//! AES-256-GCM 加密（密钥文件 `~/.prism-key`，可用 `PRISM_KEY_FILE` 覆盖，权限 0600）：
+//! `host \t enc:v1 \t <nonce_hex>:<cipher_hex>`；旧版 `host \t hex(user) \t hex(pass)` 仍可读。
 //! Unix 上文件权限设为 0600。无痕模式下不落盘。
 
 use crate::dom::Doc;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,18 +17,99 @@ pub struct Credential {
     pub password: String,
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn password_file() -> PathBuf {
     if let Some(p) = std::env::var_os("PRISM_PASSWORD_FILE") {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
     }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".prism-passwords")
+    home_dir().join(".prism-passwords")
+}
+
+pub fn key_file() -> PathBuf {
+    if let Some(p) = std::env::var_os("PRISM_KEY_FILE") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    home_dir().join(".prism-key")
+}
+
+fn bytes_hex(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len() * 2);
+    for x in b {
+        out.push_str(&format!("{x:02x}"));
+    }
+    out
+}
+
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 { return None; }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+/// 读取（或首次生成）本机 32 字节加密密钥。文件权限 0600。
+fn load_or_create_key() -> Option<[u8; 32]> {
+    let path = key_file();
+    if let Ok(data) = std::fs::read(&path) {
+        if data.len() == 32 {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&data);
+            return Some(k);
+        }
+    }
+    let rng = SystemRandom::new();
+    let mut k = [0u8; 32];
+    rng.fill(&mut k).ok()?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(&path, k).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(k)
+}
+
+fn encrypt_payload(key: &[u8; 32], plaintext: &[u8]) -> Option<String> {
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut nonce_bytes).ok()?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let k = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?);
+    let mut in_out = plaintext.to_vec();
+    k.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out).ok()?;
+    Some(format!("{}:{}", bytes_hex(&nonce_bytes), bytes_hex(&in_out)))
+}
+
+fn decrypt_payload(key: &[u8; 32], encoded: &str) -> Option<Vec<u8>> {
+    let (nonce_hex, ct_hex) = encoded.split_once(':')?;
+    let nonce_vec = hex_bytes(nonce_hex)?;
+    let mut ct = hex_bytes(ct_hex)?;
+    let nonce_arr: [u8; NONCE_LEN] = nonce_vec.try_into().ok()?;
+    let nonce = Nonce::assume_unique_for_key(nonce_arr);
+    let k = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?);
+    let plain = k.open_in_place(nonce, Aad::empty(), &mut ct).ok()?;
+    Some(plain.to_vec())
 }
 
 fn hex_encode(s: &str) -> String {
@@ -58,25 +142,44 @@ pub fn normalize_host(host: &str) -> String {
 pub fn load_all() -> Vec<Credential> {
     let text = std::fs::read_to_string(password_file()).unwrap_or_default();
     let mut out = Vec::new();
+    let mut key: Option<[u8; 32]> = None;
     for line in text.lines() {
         let mut parts = line.splitn(3, '\t');
         let (Some(h), Some(u), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         if h.is_empty() || p.is_empty() { continue; }
-        out.push(Credential {
-            host: h.to_string(),
-            username: hex_decode(u),
-            password: hex_decode(p),
-        });
+        if u == "enc:v1" {
+            let k = *key.get_or_insert_with(|| load_or_create_key().unwrap_or([0u8; 32]));
+            if let Some(plain) = decrypt_payload(&k, p) {
+                let mut it = plain.splitn(2, |b| *b == 0);
+                let user = String::from_utf8_lossy(it.next().unwrap_or(&[])).to_string();
+                let pass = String::from_utf8_lossy(it.next().unwrap_or(&[])).to_string();
+                out.push(Credential { host: h.to_string(), username: user, password: pass });
+            } else {
+                eprintln!("[passwords] 无法解密 {} 的凭据（密钥不匹配或文件损坏）", h);
+            }
+        } else {
+            // 旧格式兼容：hex(username) / hex(password)
+            out.push(Credential {
+                host: h.to_string(),
+                username: hex_decode(u),
+                password: hex_decode(p),
+            });
+        }
     }
     out
 }
 
 fn save_all(list: &[Credential]) {
+    let Some(key) = load_or_create_key() else { return };
     let mut body = String::new();
     for c in list {
-        body.push_str(&format!("{}\t{}\t{}\n", c.host, hex_encode(&c.username), hex_encode(&c.password)));
+        let mut plain = c.username.as_bytes().to_vec();
+        plain.push(0);
+        plain.extend_from_slice(c.password.as_bytes());
+        let Some(enc) = encrypt_payload(&key, &plain) else { continue };
+        body.push_str(&format!("{}\tenc:v1\t{}\n", c.host, enc));
     }
     let path = password_file();
     if let Some(dir) = path.parent() {
@@ -246,17 +349,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("prism_pw_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("pw.txt");
+        let keyfile = dir.join("key.bin");
         std::env::set_var("PRISM_PASSWORD_FILE", &file);
+        std::env::set_var("PRISM_KEY_FILE", &keyfile);
         let _ = std::fs::remove_file(&file);
         assert!(save_credential("Example.com", "alice", "s3cret"));
         assert!(save_credential("www.example.com", "bob", "pw2"));
         let list = credentials_for("example.com");
         assert_eq!(list.len(), 2, "list={list:?}");
         assert!(list.iter().any(|c| c.username == "alice" && c.password == "s3cret"));
+        // P3：落盘内容应为 AES-GCM 密文，不含明文用户名/密码
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("\tenc:v1\t"), "raw={raw}");
+        assert!(!raw.contains("alice") && !raw.contains("s3cret") && !raw.contains("bob"), "密文泄露明文: {raw}");
+        let key_len = std::fs::metadata(&keyfile).unwrap().len();
+        assert_eq!(key_len, 32);
         assert!(credential_roundtrip_hex_utf8("中文密码"));
         assert!(delete_credential("example.com", "alice"));
         assert_eq!(credentials_for("example.com").len(), 1);
         std::env::remove_var("PRISM_PASSWORD_FILE");
+        std::env::remove_var("PRISM_KEY_FILE");
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -272,7 +384,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("prism_pw_dom_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("pw.txt");
+        let keyfile = dir.join("key.bin");
         std::env::set_var("PRISM_PASSWORD_FILE", &file);
+        std::env::set_var("PRISM_KEY_FILE", &keyfile);
         let _ = std::fs::remove_file(&file);
         save_credential("example.com", "alice", "secret");
         let mut doc = crate::html::parse(
@@ -288,6 +402,7 @@ mod tests {
         assert!(vals.contains(&"alice".to_string()));
         assert!(vals.contains(&"secret".to_string()));
         std::env::remove_var("PRISM_PASSWORD_FILE");
+        std::env::remove_var("PRISM_KEY_FILE");
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -16,6 +16,8 @@ pub struct Extension {
     pub css: Option<String>,
     pub enabled: bool,
     pub description: String,
+    pub version: String,
+    pub permissions: Vec<String>,
 }
 
 pub fn extensions_dir() -> PathBuf {
@@ -136,9 +138,11 @@ pub fn discover() -> Vec<Extension> {
         let js = json_string_field(&text, "js");
         let css = json_string_field(&text, "css");
         let description = json_string_field(&text, "description").unwrap_or_default();
+        let version = json_string_field(&text, "version").unwrap_or_else(|| "0.0.0".into());
+        let permissions = json_array_field(&text, "permissions");
         if matches.is_empty() && js.is_none() && css.is_none() { continue; }
         let enabled = !disabled.iter().any(|d| d == &id);
-        out.push(Extension { id, dir, name, matches, js, css, enabled, description });
+        out.push(Extension { id, dir, name, matches, js, css, enabled, description, version, permissions });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -182,7 +186,91 @@ pub fn matches_url(ext: &Extension, url: &str) -> bool {
 pub struct Injection {
     pub id: String,
     pub css: String,
+    /// P3：注入脚本前执行的兼容 API 前导（chrome.runtime/storage.local）。
+    pub preamble: String,
     pub js: String,
+}
+
+fn js_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// P3：为内容脚本提供基础 `chrome.*` / `browser.*` 兼容层。
+/// 当前实现 runtime.id/getManifest 与 storage.local（按扩展前缀存 localStorage）。
+pub fn compat_preamble(ext: &Extension) -> String {
+    let id = js_quote(&ext.id);
+    let name = js_quote(&ext.name);
+    let version = js_quote(&ext.version);
+    format!(r#"(function(){{
+  var prefix = "__prism_ext_{id}__";
+  var enc = JSON.stringify;
+  var storage = {{
+    get: function(keys, cb) {{
+      var out = {{}};
+      var list = null;
+      if (typeof keys === 'undefined' || keys === null) {{
+        list = [];
+        for (var i=0;i<localStorage.length;i++) {{
+          var k = localStorage.key(i);
+          if (k && k.indexOf(prefix) === 0) list.push(k.slice(prefix.length));
+        }}
+      }} else if (typeof keys === 'string') {{ list = [keys]; }}
+      else if (Array.isArray(keys)) {{ list = keys; }}
+      else if (typeof keys === 'object') {{
+        list = Object.keys(keys);
+        for (var j=0;j<list.length;j++) out[list[j]] = keys[list[j]];
+      }}
+      for (var n=0;n<(list||[]).length;n++) {{
+        var key = list[n];
+        var raw = localStorage.getItem(prefix + key);
+        if (raw !== null) {{ try {{ out[key] = JSON.parse(raw); }} catch(e) {{ out[key] = raw; }} }}
+      }}
+      if (typeof cb === 'function') cb(out);
+      return Promise.resolve(out);
+    }},
+    set: function(obj, cb) {{
+      if (obj) for (var k in obj) if (Object.prototype.hasOwnProperty.call(obj,k)) localStorage.setItem(prefix+k, enc(obj[k]));
+      if (typeof cb === 'function') cb();
+      return Promise.resolve();
+    }},
+    remove: function(keys, cb) {{
+      var list = Array.isArray(keys) ? keys : [keys];
+      for (var i=0;i<list.length;i++) localStorage.removeItem(prefix+list[i]);
+      if (typeof cb === 'function') cb();
+      return Promise.resolve();
+    }},
+    clear: function(cb) {{
+      var del = [];
+      for (var i=0;i<localStorage.length;i++) {{
+        var k = localStorage.key(i);
+        if (k && k.indexOf(prefix) === 0) del.push(k);
+      }}
+      for (var j=0;j<del.length;j++) localStorage.removeItem(del[j]);
+      if (typeof cb === 'function') cb();
+      return Promise.resolve();
+    }}
+  }};
+  var runtime = {{
+    id: {id},
+    getManifest: function() {{ return {{ name: {name}, version: {version} }}; }},
+    sendMessage: function(msg, cb) {{ if (typeof cb === 'function') cb(undefined); return Promise.resolve(undefined); }},
+    onMessage: {{ addListener: function(){{}} }}
+  }};
+  if (typeof globalThis.chrome === 'undefined') globalThis.chrome = {{ runtime: runtime, storage: {{ local: storage }} }};
+  if (typeof globalThis.browser === 'undefined') globalThis.browser = globalThis.chrome;
+}})();
+"#)
 }
 
 pub fn injections_for(url: &str) -> Vec<Injection> {
@@ -204,7 +292,7 @@ pub fn injections_for(url: &str) -> Vec<Injection> {
             }
         }
         if !css.trim().is_empty() || !js.trim().is_empty() {
-            out.push(Injection { id: ext.id, css, js });
+            out.push(Injection { id: ext.id.clone(), css, preamble: compat_preamble(&ext), js });
         }
     }
     out
@@ -273,6 +361,7 @@ mod tests {
         assert_eq!(inj.len(), 1);
         assert!(inj[0].css.contains("color: red"));
         assert!(inj[0].js.contains("ext-loaded"));
+        assert!(inj[0].preamble.contains("getManifest") && inj[0].preamble.contains("storage"));
         set_enabled("demo-ext", false);
         assert!(injections_for("https://example.com/page").is_empty());
         set_enabled("demo-ext", true);

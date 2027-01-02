@@ -21,6 +21,7 @@ mod media;
 mod net;
 mod paint;
 mod passwords;
+mod update;
 mod pkg;
 mod png;
 mod style;
@@ -98,7 +99,8 @@ fn usage() {
          --no-scripts       不执行页面 JavaScript\n  \
          --gui              开一个真实窗口显示（需 X11 / Win32），可点击交互\n  \
          --private          以无痕模式启动（不写 Cookie / 会话 / 密码 / localStorage）\n  \
-         --a11y             打印无障碍树 JSON（角色/名称/值/状态/子节点）\n\
+         --a11y             打印无障碍树 JSON（角色/名称/值/状态/子节点）\n  \
+         --check-update     检查 GitHub Release 是否有新版本\n\
          \n\
          分发（引擎自己打包自己，不借助 dpkg-deb / xar / tar）:\n  \
          --make-deb <out.deb>     生成 Debian 安装包\n  \
@@ -330,6 +332,14 @@ fn main() {
     // 分发命令：不带 URL，直接用引擎自己生成的打包器
     if args[0].starts_with("--make-") || args[0] == "--inspect-pkg" {
         dist_cli(&args);
+        return;
+    }
+    if args[0] == "--check-update" {
+        let r = update::check_now();
+        println!("{}", update::format_result(&r));
+        if matches!(r, update::CheckResult::UpdateAvailable { .. }) {
+            std::process::exit(2);
+        }
         return;
     }
     let target = args[0].clone();
@@ -1318,14 +1328,15 @@ impl Page {
 
     /// 推进页面 JS 事件循环：执行到期的定时器，返回执行数量
     pub fn js_tick_timers(&mut self, now: Instant) -> usize {
-        if self.js.as_ref().map(|s| !s.has_timers()).unwrap_or(true) {
+        if self.js.as_ref().map(|s| !s.has_pending_work()).unwrap_or(true) {
             return 0;
         }
         let Some(state) = self.js.take() else { return 0 };
         let mut host = DocHost { doc: &mut self.doc, logs: Vec::new(), errors: Vec::new() };
         let (ran, next_state) = {
             let mut it = js::Interp::with_state(&mut host, state);
-            let n = it.flush_due_timers(now, 256);
+            let ws_n = it.flush_ws_events();
+            let n = it.flush_due_timers(now, 256) + ws_n;
             it.flush_mutations();
             (n, it.take_state())
         };
@@ -1689,6 +1700,9 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
             for inj in &injections {
                 if inj.js.trim().is_empty() { continue; }
                 it.set_current_script(Some(crate::extensions::script_url(&inj.id)));
+                if !inj.preamble.is_empty() {
+                    it.run_script(&inj.preamble);
+                }
                 it.run_script(&inj.js);
             }
             // 解析/脚本执行完毕 → 派发 DOMContentLoaded / load，再跑 0ms 定时器

@@ -3,8 +3,9 @@
 //! - 状态（播放/暂停/时间/时长/循环）由全局注册表按 `data-prism-media-uid` 保存；
 //! - 音频通过系统现有播放器播放本地文件：macOS `afplay`，Linux `ffplay`/`paplay`/`aplay`，
 //!   Windows PowerShell SoundPlayer 或 `ffplay`；没有可用播放器时仍正确推进时间状态（静音）；
-//! - `<video>` 渲染 poster（若加载到）或占位画面 + 播放/暂停/进度控制条；H.264/VP9/AV1
-//!   视频码流解码不在本轮能力内；
+//! - `<video>` 渲染 poster（若加载到）或占位画面 + 播放/暂停/进度控制条；
+//! - P3：检测到系统 `ffmpeg/ffprobe` 时解码 H.264/VP9/AV1 等视频帧并绘制到视频区域
+//!   （按 250ms 节流抽帧）；未安装 ffmpeg 或 macOS 无 ffmpeg 时回退到 poster/占位画面；
 
 use crate::png::Bitmap;
 use std::collections::HashMap;
@@ -30,6 +31,8 @@ pub struct MediaEntry {
     pub muted: bool,
     pub volume: f64,
     pub error: Option<String>,
+    pub frame: Option<Bitmap>,
+    pub last_frame_at: Option<Instant>,
     child: Option<Child>,
 }
 
@@ -44,7 +47,53 @@ fn with_registry<T>(f: impl FnOnce(&mut HashMap<String, MediaEntry>) -> T) -> T 
 /// 解析本地文件里的 WAV 时长（秒）；非 WAV 或读不到返回 0。
 pub fn probe_duration(path: &Path) -> f64 {
     let Ok(bytes) = std::fs::read(path) else { return 0.0 };
-    wav_duration(&bytes).unwrap_or(0.0)
+    if let Some(d) = wav_duration(&bytes) {
+        return d;
+    }
+    // P3：非 WAV 用系统 ffprobe 读取容器时长
+    if let Some(ffprobe) = find_command(&["ffprobe", "ffprobe.exe"]) {
+        if let Ok(out) = Command::new(ffprobe)
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(txt) = String::from_utf8(out.stdout) {
+                    if let Ok(d) = txt.trim().parse::<f64>() {
+                        if d.is_finite() && d > 0.0 {
+                            return d;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+/// P3：用系统 ffmpeg 在时间点 t 解一帧为 320x180 RGBA 位图。
+pub fn decode_video_frame(path: &Path, t: f64) -> Option<Bitmap> {
+    let ffmpeg = find_command(&["ffmpeg", "ffmpeg.exe"])?;
+    if !path.exists() {
+        return None;
+    }
+    let ts = format!("{:.3}", t.max(0.0));
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-ss", &ts, "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "scale=320:180", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let need = 320usize * 180usize * 4;
+    if !out.status.success() || out.stdout.len() < need {
+        return None;
+    }
+    Some(Bitmap { w: 320, h: 180, data: out.stdout[..need].to_vec() })
 }
 
 pub fn wav_duration(bytes: &[u8]) -> Option<f64> {
@@ -180,6 +229,8 @@ pub fn register(tag: &str, src: &str, path: Option<PathBuf>) -> String {
         muted: false,
         volume: 1.0,
         error: None,
+        frame: None,
+        last_frame_at: None,
         child: None,
     };
     entry.looped = false;
@@ -214,6 +265,8 @@ pub fn set_src(uid: &str, src: &str, path: Option<PathBuf>) {
             e.paused = true;
             e.ended = false;
             e.error = None;
+            e.frame = None;
+            e.last_frame_at = None;
         }
     });
 }
@@ -265,7 +318,34 @@ pub fn play(uid: &str) -> Result<(), String> {
             }
         }
     });
+    let _ = refresh_video_frame(uid, true);
     Ok(())
+}
+
+/// P3：解码/刷新 `<video>` 当前帧（默认节流 250ms；force 忽略节流）。
+pub fn refresh_video_frame(uid: &str, force: bool) -> bool {
+    let req = with_registry(|m| {
+        let e = m.get(uid)?;
+        if e.tag != "video" { return None; }
+        let path = e.path.clone()?;
+        if !force {
+            if let Some(at) = e.last_frame_at {
+                if at.elapsed().as_millis() < 250 { return None; }
+            }
+        }
+        Some((path, now_time(e), e.playing))
+    });
+    let Some((path, t, playing)) = req else { return false };
+    let _ = playing;
+    let Some(bmp) = decode_video_frame(&path, t) else { return false };
+    with_registry(|m| {
+        if let Some(e) = m.get_mut(uid) {
+            e.frame = Some(bmp);
+            e.last_frame_at = Some(Instant::now());
+            return true;
+        }
+        false
+    })
 }
 
 pub fn pause(uid: &str) {
@@ -298,6 +378,7 @@ pub fn seek(uid: &str, t: f64) {
             let t = t.max(0.0);
             e.base_time = if max > 0.0 { t.min(max) } else { t };
             e.ended = false;
+            e.last_frame_at = None;
             if e.playing {
                 if let Some(st) = e.started.as_mut() {
                     *st = Instant::now();
@@ -305,6 +386,7 @@ pub fn seek(uid: &str, t: f64) {
             }
         }
     });
+    let _ = refresh_video_frame(uid, true);
 }
 
 pub fn set_looped(uid: &str, v: bool) {
@@ -364,9 +446,14 @@ pub fn tick_all() -> bool {
     let now = Instant::now();
     let mut changed = false;
     let mut restart: Vec<String> = Vec::new();
+    let mut video_refresh: Vec<String> = Vec::new();
     with_registry(|m| {
         for e in m.values_mut() {
             if !e.playing { continue; }
+            if e.tag == "video" {
+                let due = e.last_frame_at.map(|t| t.elapsed().as_millis() >= 250).unwrap_or(true);
+                if due { video_refresh.push(e.uid.clone()); }
+            }
             let mut ended = false;
             if let Some(child) = e.child.as_mut() {
                 match child.try_wait() {
@@ -404,19 +491,26 @@ pub fn tick_all() -> bool {
     for uid in restart {
         let _ = play(&uid);
     }
+    for uid in video_refresh {
+        if refresh_video_frame(&uid, false) {
+            changed = true;
+        }
+    }
     changed
 }
 
 /// 简单控制条位图：视频 320x180（若有 poster 先当底图），音频 320x36。
 pub fn render_frame(uid: &str, poster: Option<&Bitmap>) -> Bitmap {
-    let (tag, playing, paused, time, duration, muted) = with_registry(|m| {
+    let (tag, playing, paused, time, duration, muted, decoded) = with_registry(|m| {
         let Some(e) = m.get(uid) else {
-            return ("video".to_string(), false, true, 0.0, 0.0, false);
+            return ("video".to_string(), false, true, 0.0, 0.0, false, None);
         };
-        (e.tag.clone(), e.playing, e.paused, now_time(e), e.duration, e.muted)
+        (e.tag.clone(), e.playing, e.paused, now_time(e), e.duration, e.muted, e.frame.clone())
     });
     let (w, h) = if tag == "audio" { (320usize, 36usize) } else { (320usize, 180usize) };
-    let mut b = if let Some(p) = poster {
+    let mut b = if tag == "video" && decoded.is_some() {
+        decoded.unwrap()
+    } else if let Some(p) = poster {
         let mut out = Bitmap::new(w, h, [20, 20, 24, 255]);
         for y in 0..h {
             for x in 0..w {
@@ -440,11 +534,14 @@ pub fn render_frame(uid: &str, poster: Option<&Bitmap>) -> Bitmap {
         out
     };
     if tag == "video" {
-        // 中央播放/暂停图标
+        // 中央播放/暂停图标（有真实解码帧且正在播放时不遮挡画面）
         let cx = (w / 2) as i32;
         let cy = (h / 2) as i32;
-        blend_rect(&mut b, cx - 28, cy - 24, 56, 48, [0, 0, 0, 140]);
-        if playing && !paused {
+        let decoded_frame = b.data.len() == 320 * 180 * 4 && !paused;
+        if !decoded_frame { blend_rect(&mut b, cx - 28, cy - 24, 56, 48, [0, 0, 0, 140]); }
+        if decoded_frame {
+            // 不加中央图标
+        } else if playing && !paused {
             blend_rect(&mut b, cx - 10, cy - 14, 7, 28, [255, 255, 255, 255]);
             blend_rect(&mut b, cx + 3, cy - 14, 7, 28, [255, 255, 255, 255]);
         } else {
@@ -591,6 +688,46 @@ mod tests {
         let _ = ended;
         let _ = has_child;
         stop_all();
+        release_page(&[uid]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_ffmpeg_video_frame_decode_and_render() {
+        let dir = std::env::temp_dir().join(format!("prism_media_p3_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mp4 = dir.join("red.mp4");
+        let ffmpeg = find_command(&["ffmpeg"]);
+        let ffprobe = find_command(&["ffprobe"]);
+        if ffmpeg.is_none() || ffprobe.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let status = Command::new(ffmpeg.unwrap())
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.6", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&mp4)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !status.map(|s| s.success()).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let dur = probe_duration(&mp4);
+        assert!(dur > 0.4 && dur < 1.0, "ffprobe duration={dur}");
+        let uid = register("video", "red.mp4", Some(mp4.clone()));
+        assert!(refresh_video_frame(&uid, true), "应解码出第一帧");
+        let frame = render_frame(&uid, None);
+        assert_eq!((frame.w, frame.h), (320, 180));
+        // 左上角应接近红色（避开底部控制条和中央图标）
+        let idx = (10 * 320 + 10) * 4;
+        assert!(frame.data[idx] > 180 && frame.data[idx + 1] < 80 && frame.data[idx + 2] < 80,
+            "decoded pixel={:?}", &frame.data[idx..idx + 4]);
+        play(&uid).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        tick_all();
+        pause(&uid);
         release_page(&[uid]);
         let _ = std::fs::remove_dir_all(&dir);
     }

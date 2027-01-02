@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 2.7 万行 Rust**（30 个模块），macOS 上 **133 个测试全部通过**、Linux 上 **132 个测试全部通过**，release 可执行文件约 5 MB。
+**约 2.8 万行 Rust**（31 个模块），Linux 上 **139 个测试全部通过**（macOS 同套测试在真机构建时复核），release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -63,11 +63,19 @@ cargo build --release
 - **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
 - **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
 
+**本轮 P3 能力**：
+- **网络与 JS**：自研 RFC 6455 WebSocket 客户端（`ws://`/`wss://` 握手校验、客户端掩码帧、文本/二进制/关闭/ping-pong、分片重组、后台读线程），JS 暴露 `WebSocket`（常量、`readyState`、`send`/`close`、`onopen`/`onmessage`/`onclose`/`onerror`、`addEventListener`）；Navigation API 基础（`navigation.entries()`/`currentEntry`/`navigate(url,{history,state})`/`back`/`forward`/`canGoBack`/`canGoForward`）与可写 `history.scrollRestoration`。
+- **CSS 媒体偏好**：`prefers-color-scheme: light`、`prefers-reduced-motion: no-preference`、`hover`、`pointer`、`orientation`、`color-gamut`、`scripting`、`display-mode` 与原有宽高查询组合求值。
+- **密码加密**：凭据改用 AES-256-GCM 加密落盘（每条随机 nonce，机器密钥 `~/.prism-key` / `PRISM_KEY_FILE`，权限 0600）；旧版十六进制记录仍可读取，下次保存自动改成密文。
+- **扩展兼容层**：内容脚本可用 `chrome`/`browser` 的 `runtime.id`、`runtime.getManifest()` 与基于 localStorage 的 `storage.local.get/set/remove/clear`。
+- **视频解码**：检测到系统 `ffmpeg`/`ffprobe` 时解码视频帧（H.264/VP9/AV1 等取决于本机 ffmpeg 编译的编码器，320×180 RGBA，250ms 节流抽帧，ffprobe 读容器时长）；未安装 ffmpeg 时回退到 poster/占位控制条。
+- **更新检查**：`prism --check-update` 与主菜单可见的“检查更新”，读取 GitHub Release 元数据（`PRISM_UPDATE_URL` 可覆盖，private 仓库需 `PRISM_UPDATE_TOKEN`），匹配当前平台安装包名；只检查提示，不替换运行中的二进制。
+
 **本轮 P2 能力**：
 - **合成与局部重绘**：页面位图缓存 + 仅 chrome 变化时复用页面位图的局部重绘（打开/关闭菜单、面板、地址栏输入等不再重跑样式/布局/光栅化；`PRISM_COMPOSITOR=1` 可打印 hits/partials/misses）。仍是软件光栅，窗口后端把成品帧交给系统合成器，不是硬件 GPU 光栅化。
 - **后台标签休眠**：非活动标签 30 秒后休眠（`PRISM_SLEEP_MS` 可覆盖），释放 DOM/JS/图片只留地址/历史/滚动；切回时按原地址重载并恢复滚动位置与历史栈。
 - **无痕模式**：工具栏新增可见的无痕按钮（帽檐眼镜图标，当前状态高亮，地址栏显示“无痕”徽标），也支持 `--private`；无痕下使用独立内存 Cookie 罐、不写 `~/.prism-session.json`、不保存密码与 localStorage，退出无痕时清空内存罐。
-- **密码管理**：登录表单自动填充在页面脚本执行前完成；提交表单保存用户名/密码到 `~/.prism-passwords`（`PRISM_PASSWORD_FILE` 可覆盖，Unix 0600，十六进制编码）；主菜单“密码管理”面板可查看/删除条目。
+- **密码管理**：登录表单自动填充在页面脚本执行前完成；提交表单保存用户名/密码到 `~/.prism-passwords`（`PRISM_PASSWORD_FILE` 可覆盖，Unix 0600；P3 起 AES-256-GCM 加密）；主菜单“密码管理”面板可查看/删除条目。
 - **轻量扩展**：`~/.prism-extensions/<id>/manifest.json` 支持 `name`、`matches`（glob）、`js`、`css`；匹配页面的 CSS 在样式计算前注入、JS 在页面脚本之后 load 事件之前执行；“扩展管理”面板可启用/禁用（`PRISM_EXTENSIONS_DIR` 可覆盖目录）。
 - **音视频**：`<audio>`/`<video>` 由引擎自绘原生控制条（播放/暂停按钮、进度条、poster 底图；无 poster 的 video 有渐变占位和中央播放键）；WAV 时长自研探测；音频走系统播放器（macOS `afplay`，Linux `ffplay`/`paplay`/`aplay`，Windows PowerShell `SoundPlayer`/`ffplay`），没有播放器时仍推进时间线并静音；JS 提供 `play`/`pause`/`load`/`canPlayType` 与 `currentTime`/`duration`/`paused`/`ended`/`muted`/`loop`/`volume`/`readyState`/`error`。
 - **无障碍**：自研无障碍树（角色/可访问名称/值/选中/禁用/展开/标题层级），`--a11y` 输出 JSON，“无障碍树”面板可视化；无表单焦点时 Tab/Shift+Tab 在链接/按钮/输入框间移动并绘制焦点环，Enter 激活链接/按钮/表单，`aria-label`/`aria-labelledby`/`label`/`alt` 等名称计算可用。
@@ -288,20 +296,22 @@ DOM         : 413 元素 / 695 文本节点
 - **`.pkg` 缺 `Bom` 文件**：macOS 的 `Installer.app` 会读 Apple 私有的二进制索引 `Bom`，这里不生成（格式没有公开规范，只能在 macOS 上用 `bomutils` 之类补）。所以这个 `.pkg` 目前适合 `xar -tf` / `pkgutil --expand` 检查结构，**真机双击安装还差一个 BOM 生成器**——这条写在「没做的」里，不装作能装。
 
 **没做的（会降级，不会崩）**
-- CSS：没有 `mask` / `backdrop-filter` / `column-span`；媒体查询只认 `width` 系列，没有 `orientation`/`prefers-*`；`background` 渐变只支持最简的线性/径向；多列只按顶层块分栏，不把单个块（或文本行）劈到下一栏，也没有 `break-inside`。
+- CSS：没有 `mask` / `backdrop-filter` / `column-span` / `subgrid`；媒体查询已支持宽高、`orientation` 与常见 `prefers-*`/指针特性（`prefers-color-scheme` 固定返回 light），但未覆盖所有特性；`background` 渐变只支持最简的线性/径向；多列只按顶层块分栏，不把单个块（或文本行）劈到下一栏，也没有 `break-inside`。
   - `filter` 支持 `brightness() / contrast() / saturate() / grayscale() / sepia() / invert() / opacity() / hue-rotate() / blur() / drop-shadow()`（可串联，走离屏图层：色彩按 CSS Filter Effects 矩阵逐像素算，`blur` 是可分离盒式模糊，`drop-shadow` 用图层 alpha 平移+染色+模糊后垫在内容下面；不支持 `url()` 引用 SVG 滤镜）。
   - 3D：`transform` 支持 `translateZ/translate3d/scaleZ/scale3d/rotateX/rotateY/rotateZ/rotate3d/perspective/matrix3d`，以及 `perspective` 属性（沿祖先链传给 3D 子元素）；z=0 平面合成 3×3 齐次矩阵后逐像素求逆投影采样。
 - 布局：没有 `grid` 的 `subgrid`。（`flex order`、`grid` 的 `min-content`/`max-content` 轨道、`table-layout: fixed` 已支持。）
-- 图片：AVIF / HEIF / JPEG XL 未支持（都需要新的解码器：AV1/HEVC/JPEG XL 码流解析 + 变换/滤波，属于多轮工程量）；WebP 动图已支持；JPEG 不支持 CMYK / 12 位精度；SVG 没有滤镜与 `mask`。
+- 图片：Linux/Windows 未内置 AVIF / HEIF / JPEG XL 解码器（macOS 上这三类 MIME 会交给系统 ImageIO，能否解取决于 macOS 版本）；WebP 动图已支持；JPEG 不支持 CMYK / 12 位精度；SVG 没有滤镜与 `mask`。
 - 字体：WOFF1/WOFF2 支持 TrueType 轮廓；WOFF2 的 CFF/CFF2 集合与可变字体轴尚未解释。
 - Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content 与宿主/容器级 CSS 作用域，但 `<slot>` 的完整投影（当前渲染 fallback 子节点）、`::part`/`::slotted` 与声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
-- SPA：未实现 `history.scrollRestoration`、Navigation API 与预取；`pushState` 更新 URL/历史并派发 popstate/hashchange，不做服务端路由渲染。
+- SPA：已实现 `history.scrollRestoration` 与基础 Navigation API（entries/currentEntry/navigate/back/forward）；未实现预取、`navigate` 事件拦截与服务端路由渲染。
 - 合成：光栅化与合成仍是 CPU/软件路线，P2 的合成器是页面位图缓存 + chrome-only 局部重绘，不是 Metal/Vulkan/OpenGL 硬件 GPU 光栅化。
-- 音视频：未实现 H.264/VP9/AV1 视频码流解码，`<video>` 只能显示 poster（若有）、自绘控制条与进度，不能解视频帧；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
-- 扩展：只支持 manifest 内容脚本（`matches` 通配、注入 CSS/JS）和启用/禁用，没有 `chrome.*`/`browser.*` WebExtension API、后台页或 Chrome 商店包兼容。
+- 音视频：`<video>` 视频帧依赖外部 `ffmpeg`/`ffprobe`（没有内置解码器；未安装 ffmpeg 时回退 poster/占位 + 控制条；无硬件解码、字幕、全屏）；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
+- 扩展：支持 manifest 内容脚本（`matches` 通配、注入 CSS/JS）、启用/禁用和最小 `chrome`/`browser` 兼容层（`runtime.id`/`getManifest()`、localStorage 版 `storage.local`）；没有完整 WebExtension API、后台页、权限校验或 Chrome 商店包兼容。
 - 无障碍：已有 ARIA 树/角色/名称/值、JSON 导出、可见面板和基础 Tab/Enter 键盘导航，尚未接 VoiceOver/Narrator/AT-SPI 等平台读屏桥。
+- 更新：只做检查与提示，不自动下载/替换运行中的二进制；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
+- 真机验证：Linux `.deb` 在构建环境内解包/启动校验；Windows 安装包只做交叉编译，未在真实 Windows x64/arm64 机器上安装运行验证。
 - DPI：Windows 初始缩放与 Linux `Xft.dpi`/工具包环境变量已接入，尚未实现逐显示器热插拔/实时 DPI 变更。
-- JS：`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
+- JS：WebSocket 与 Timer 由帧循环轮询；仍没有 ES Modules、Web Worker、Service Worker、EventSource 与真正的 HTTP/2/HTTP/3；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
 - Canvas：没有 WebGL（2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText）。
 - **`.pkg` 的 `Bom` 索引**：`Installer.app` 需要它，Linux 侧生成不了；在 macOS 上用 `mkbom` 对定版二进制生成后 `--make-pkg <out.pkg> --bom <bom>` 即可打出能双击装的 flat package（不带 `--bom` 的包只能被 `xar`/`pkgutil` 展开）。
 - 压缩只支持 gzip/deflate（不支持 brotli）。

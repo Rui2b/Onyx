@@ -555,7 +555,7 @@ fn hit_rect(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
 }
 
-const MENU_ITEMS: [&str; 11] = ["新标签页", "书签管理", "密码管理", "扩展管理", "页面查找", "设置", "保存页面", "下载列表", "刷新页面", "无痕模式", "无障碍树"];
+const MENU_ITEMS: [&str; 12] = ["新标签页", "书签管理", "密码管理", "扩展管理", "页面查找", "设置", "保存页面", "下载列表", "刷新页面", "无痕模式", "无障碍树", "检查更新"];
 
 fn menu_rect(w: f32) -> Rect {
     rect(w - SB_W - 212.0, TAB_H + 4.0, 208.0, MENU_ITEMS.len() as f32 * 30.0 + 8.0)
@@ -1934,6 +1934,11 @@ impl Session {
                 self.show_passwords = false;
                 self.show_extensions = false;
                 self.show_settings = false;
+            }
+            11 => {
+                let res = crate::update::check_now();
+                let msg = crate::update::format_result(&res);
+                self.notice(msg);
             }
             _ => {}
         }
@@ -4089,7 +4094,7 @@ mod p2_session_tests {
             ext.join("manifest.json"),
             r#"{"name":"Hello Ext","matches":["*"],"js":"c.js","css":"s.css"}"#,
         ).unwrap();
-        std::fs::write(ext.join("c.js"), "document.body.setAttribute('data-ext-injected','yes');").unwrap();
+        std::fs::write(ext.join("c.js"), "document.body.setAttribute('data-ext-injected','yes'); chrome.storage.local.set({k:'v'}, function(){ chrome.storage.local.get('k', function(r){ document.body.setAttribute('data-ext-api', chrome.runtime.id + ':' + r.k); }); });").unwrap();
         std::fs::write(ext.join("s.css"), "body { color: rgb(1, 2, 3) }").unwrap();
         let page_file = dir.join("page.html");
         std::fs::write(&page_file, "<html><head><title>ext</title></head><body><p>hello</p></body></html>").unwrap();
@@ -4100,6 +4105,7 @@ mod p2_session_tests {
         std::env::remove_var("PRISM_EXTENSIONS_DIR");
         let body = page.doc.find_tag("body").unwrap();
         assert_eq!(page.doc.attr(body, "data-ext-injected"), Some("yes"), "内容脚本应已执行");
+        assert_eq!(page.doc.attr(body, "data-ext-api"), Some("hello:v"), "chrome.runtime/storage.local 兼容层应可用");
         let styles = crate::elements_with_tag(&page.doc, "style");
         assert!(styles.iter().any(|id| page.doc.attr(*id, "data-prism-extension") == Some("hello")), "扩展 CSS 应注入 style 节点");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4130,7 +4136,9 @@ mod p2_session_tests {
         wav.extend(std::iter::repeat(0u8).take(data_len as usize));
         std::fs::write(dir.join("demo.wav"), &wav).unwrap();
         let pw_file = dir.join("pw.txt");
+        let key_file = dir.join("pw.key");
         std::env::set_var("PRISM_PASSWORD_FILE", &pw_file);
+        std::env::set_var("PRISM_KEY_FILE", &key_file);
         crate::net::set_private_mode(false);
         crate::passwords::save_credential("example.com", "alice", "s3cret");
         crate::passwords::save_credential("mail.example.org", "bob", "hunter2");
@@ -4180,6 +4188,7 @@ mod p2_session_tests {
         crate::media::release_page(&[uid]);
         crate::net::set_private_mode(false);
         std::env::remove_var("PRISM_PASSWORD_FILE");
+        std::env::remove_var("PRISM_KEY_FILE");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4229,6 +4238,129 @@ mod p2_session_tests {
         let v = page.doc.find_tag("video").unwrap();
         assert!(page.doc.attr(v, "data-prism-media-uid").is_some(), "video 也应注册 uid");
         crate::media::release_page(&[uid]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod p3_session_tests {
+    use super::*;
+    use crate::Opts;
+    use std::io::{Read, Write};
+
+    fn opts(scripts: bool) -> Opts {
+        Opts {
+            width: 800.0, height: 600.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts, gui: false, scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn p3_navigation_api_and_scroll_restoration() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("prism_p3_nav_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let page_file = dir.join("nav.html");
+        std::fs::write(&page_file, r#"<html><head><title>nav</title></head><body>
+        <script>
+          history.replaceState({a:1}, '', 'start.html');
+          history.scrollRestoration = 'manual';
+          var p = navigation.navigate('next.html', {history:'push', state:{b:2}});
+          document.body.setAttribute('data-len', String(history.length));
+          document.body.setAttribute('data-cur', navigation.currentEntry.url);
+          document.body.setAttribute('data-back', String(navigation.canGoBack));
+          document.body.setAttribute('data-entries', String(navigation.entries().length));
+          document.body.setAttribute('data-sr', history.scrollRestoration);
+        </script></body></html>"#).unwrap();
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let page = crate::load_page(&target, &o).unwrap();
+        let body = page.doc.find_tag("body").unwrap();
+        assert_eq!(page.doc.attr(body, "data-len"), Some("2"));
+        assert_eq!(page.doc.attr(body, "data-entries"), Some("2"));
+        assert_eq!(page.doc.attr(body, "data-back"), Some("true"));
+        assert!(page.doc.attr(body, "data-cur").unwrap_or("").ends_with("next.html"));
+        assert_eq!(page.doc.attr(body, "data-sr"), Some("manual"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_websocket_handshake_message_and_api() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if s.read(&mut b).unwrap_or(0) == 0 { return; }
+                req.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&req);
+            let key = text.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("sec-websocket-key") { Some(v.trim().to_string()) } else { None }
+            }).unwrap_or_default();
+            let accept = crate::net::base64_encode(&crate::pkg::sha1(
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+            let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            s.write_all(resp.as_bytes()).unwrap();
+            // 读一帧掩码文本
+            let mut h = [0u8; 2];
+            if s.read_exact(&mut h).is_err() { return; }
+            let mut len = (h[1] & 0x7f) as usize;
+            let mut masked = h[1] & 0x80 != 0;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).unwrap();
+                len = u16::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0u8; 4];
+            if masked { s.read_exact(&mut mask).unwrap(); }
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).unwrap();
+            if masked { for (i, x) in payload.iter_mut().enumerate() { *x ^= mask[i % 4]; } }
+            let msg = format!("echo:{}", String::from_utf8_lossy(&payload));
+            let data = msg.as_bytes();
+            let mut frame = vec![0x81u8];
+            if data.len() < 126 { frame.push(data.len() as u8); }
+            else { frame.push(126); frame.extend_from_slice(&(data.len() as u16).to_be_bytes()); }
+            frame.extend_from_slice(data);
+            let _ = s.write_all(&frame);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = s.write_all(&[0x88, 0x02, 0x03, 0xe8]); // close 1000
+            let _ = s.flush();
+        });
+        let dir = std::env::temp_dir().join(format!("prism_p3_ws_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let page_file = dir.join("ws.html");
+        std::fs::write(&page_file, format!(r#"<html><body>
+        <script>
+          var ws = new WebSocket('ws://127.0.0.1:{port}/echo');
+          document.body.setAttribute('data-ws0', String(ws.readyState));
+          ws.onopen = function(e) {{ document.body.setAttribute('data-open', String(ws.readyState)); ws.send('ping'); }};
+          ws.onmessage = function(e) {{ document.body.setAttribute('data-msg', e.data); }};
+          ws.onclose = function(e) {{ document.body.setAttribute('data-close', String(ws.readyState) + ':' + e.code); }};
+        </script></body></html>"#)).unwrap();
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let mut page = crate::load_page(&target, &o).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let n = page.js_tick_timers(std::time::Instant::now());
+            let got = page.doc.find_tag("body").and_then(|b| page.doc.attr(b, "data-close").map(|s| s.to_string()));
+            if got.is_some() || std::time::Instant::now() > deadline { let _ = n; break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let body = page.doc.find_tag("body").unwrap();
+        assert_eq!(page.doc.attr(body, "data-ws0"), Some("0"));
+        assert_eq!(page.doc.attr(body, "data-open"), Some("1"));
+        assert_eq!(page.doc.attr(body, "data-msg"), Some("echo:ping"));
+        assert_eq!(page.doc.attr(body, "data-close"), Some("3:1000"));
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

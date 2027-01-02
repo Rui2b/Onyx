@@ -3,6 +3,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 
 use crate::deflate::inflate;
 use crate::url::Url;
@@ -138,6 +140,23 @@ fn load_system_roots(store: &mut rustls::RootCertStore) -> usize {
     0
 }
 
+/// 标准 base64 编码（自研，无依赖）。
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 /// 标准 base64 解码（自研，无依赖）。
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
@@ -176,6 +195,272 @@ fn open_stream(url: &Url) -> Result<Stream, String> {
     }
 }
 
+
+
+// ---------------------------------------------------------------- WebSocket（P3）
+// 自研 RFC 6455 客户端：HTTP Upgrade 握手、客户端掩码帧、文本/二进制/关闭/心跳。
+// 便于 JS 层直接使用；网络读超时轮询，避免阻塞页面主线程。
+
+#[derive(Clone, Debug)]
+pub enum WsEvent {
+    Open,
+    Text(String),
+    Binary(Vec<u8>),
+    Closed { code: u16, clean: bool },
+    Error(String),
+}
+
+enum WsOut {
+    Text(String),
+    Binary(Vec<u8>),
+    Close,
+}
+
+/// 线程安全 WebSocket 句柄：写消息经通道交给读线程统一发送。
+#[derive(Clone)]
+pub struct WsHandle {
+    tx: Sender<WsOut>,
+    events: Arc<Mutex<Vec<WsEvent>>>,
+}
+
+impl WsHandle {
+    pub fn poll(&self) -> Vec<WsEvent> {
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+    pub fn send_text(&self, text: String) {
+        let _ = self.tx.send(WsOut::Text(text));
+    }
+    pub fn send_binary(&self, data: Vec<u8>) {
+        let _ = self.tx.send(WsOut::Binary(data));
+    }
+    pub fn close(&self) {
+        let _ = self.tx.send(WsOut::Close);
+    }
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    let rng = ring::rand::SystemRandom::new();
+    use ring::rand::SecureRandom;
+    let mut out = vec![0u8; n];
+    let _ = rng.fill(&mut out);
+    out
+}
+
+fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len < 126 {
+        out.push(0x80 | len as u8);
+    } else if len <= 0xffff {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mask = random_bytes(4);
+    out.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    out
+}
+
+fn set_stream_timeout(stream: &Stream, d: Option<Duration>) {
+    match stream {
+        Stream::Plain(s) => { let _ = s.set_read_timeout(d); }
+        #[cfg(feature = "tls")]
+        Stream::Tls(t) => { let _ = t.sock.set_read_timeout(d); }
+    }
+}
+
+struct WsParser {
+    buf: Vec<u8>,
+    frag_opcode: Option<u8>,
+    frag_data: Vec<u8>,
+}
+
+impl WsParser {
+    fn new(initial: Vec<u8>) -> Self {
+        Self { buf: initial, frag_opcode: None, frag_data: Vec::new() }
+    }
+    /// 尝试从缓冲区解析一帧；返回 (opcode, payload) 或 None（数据不够）。
+    fn next_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        if self.buf.len() < 2 { return None; }
+        let b0 = self.buf[0];
+        let b1 = self.buf[1];
+        let fin = b0 & 0x80 != 0;
+        let opcode = b0 & 0x0f;
+        let masked = b1 & 0x80 != 0;
+        let mut len = (b1 & 0x7f) as usize;
+        let mut pos = 2usize;
+        if len == 126 {
+            if self.buf.len() < 4 { return None; }
+            len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+            pos = 4;
+        } else if len == 127 {
+            if self.buf.len() < 10 { return None; }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&self.buf[2..10]);
+            len = u64::from_be_bytes(arr) as usize;
+            pos = 10;
+        }
+        let mask = if masked {
+            if self.buf.len() < pos + 4 { return None; }
+            let m = [self.buf[pos], self.buf[pos + 1], self.buf[pos + 2], self.buf[pos + 3]];
+            pos += 4;
+            Some(m)
+        } else { None };
+        if self.buf.len() < pos + len { return None; }
+        let mut payload = self.buf[pos..pos + len].to_vec();
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() { *b ^= m[i % 4]; }
+        }
+        self.buf.drain(..pos + len);
+        // 处理分片
+        if opcode == 0 {
+            if self.frag_opcode.is_some() {
+                self.frag_data.extend_from_slice(&payload);
+                if fin {
+                    let op = self.frag_opcode.take().unwrap_or(1);
+                    let data = std::mem::take(&mut self.frag_data);
+                    return Some((op, data));
+                }
+            }
+            return None;
+        }
+        if !fin && (opcode == 1 || opcode == 2) {
+            self.frag_opcode = Some(opcode);
+            self.frag_data = payload;
+            return None;
+        }
+        Some((opcode, payload))
+    }
+}
+
+fn ws_write_all(stream: &mut Stream, data: &[u8]) -> std::io::Result<()> {
+    stream.write_all(data)?;
+    stream.flush()
+}
+
+/// 建立 WebSocket 连接（`ws://` 或 `wss://`），握手完成后后台线程负责收发。
+pub fn ws_connect(raw_url: &str) -> Result<WsHandle, String> {
+    let trimmed = raw_url.trim();
+    let mapped = if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        return Err(format!("WebSocket 地址必须以 ws:// 或 wss:// 开头：{raw_url}"));
+    };
+    let url = Url::parse(&mapped)?;
+    let mut stream = open_stream(&url)?;
+    let key = base64_encode(&random_bytes(16));
+    let host_header = url.host_header();
+    let target = url.request_target();
+    let req = format!(
+        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: Prism-1.0\r\n\r\n"
+    );
+    ws_write_all(&mut stream, req.as_bytes()).map_err(|e| format!("WebSocket 发送握手失败: {e}"))?;
+    // 读响应头，允许逐字节读取以保留超出的帧数据
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 1];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => return Err("WebSocket 握手时连接被关闭".into()),
+            Ok(_) => {
+                raw.push(tmp[0]);
+                if raw.len() > 65536 { return Err("WebSocket 握手响应头过大".into()); }
+                if raw.ends_with(b"\r\n\r\n") { break; }
+            }
+            Err(e) => return Err(format!("WebSocket 读握手响应失败: {e}")),
+        }
+    }
+    let head = String::from_utf8_lossy(&raw);
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 101 ") {
+        return Err(format!("WebSocket 握手被拒绝：{status_line}"));
+    }
+    let expected = base64_encode(&crate::pkg::sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+    let mut accept = String::new();
+    for line in head.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
+                accept = v.trim().to_string();
+            }
+        }
+    }
+    if !accept.is_empty() && accept != expected {
+        return Err("WebSocket 握手校验失败：Sec-WebSocket-Accept 不匹配".into());
+    }
+    set_stream_timeout(&stream, Some(Duration::from_millis(150)));
+    let (tx, rx) = mpsc::channel::<WsOut>();
+    let events: Arc<Mutex<Vec<WsEvent>>> = Arc::new(Mutex::new(vec![WsEvent::Open]));
+    let events_bg = events.clone();
+    std::thread::spawn(move || {
+        let mut parser = WsParser::new(Vec::new());
+        let mut closed_sent = false;
+        let mut read_buf = [0u8; 4096];
+        loop {
+            // 发送队列里的消息
+            while let Ok(msg) = rx.try_recv() {
+                let is_close = matches!(msg, WsOut::Close);
+                let frame = match msg {
+                    WsOut::Text(s) => encode_client_frame(1, s.as_bytes()),
+                    WsOut::Binary(v) => encode_client_frame(2, &v),
+                    WsOut::Close => encode_client_frame(8, &1000u16.to_be_bytes()),
+                };
+                if let Err(e) = ws_write_all(&mut stream, &frame) {
+                    if is_close { return; }
+                    events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Error(e.to_string()));
+                    break;
+                }
+                if is_close {
+                    events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Closed { code: 1000, clean: true });
+                    return;
+                }
+            }
+            // 尝试解析已有缓冲
+            while let Some((op, payload)) = parser.next_frame() {
+                match op {
+                    1 => events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Text(String::from_utf8_lossy(&payload).to_string())),
+                    2 => events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Binary(payload)),
+                    8 => {
+                        let code = if payload.len() >= 2 { u16::from_be_bytes([payload[0], payload[1]]) } else { 1000 };
+                        let _ = ws_write_all(&mut stream, &encode_client_frame(8, &code.to_be_bytes()));
+                        events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Closed { code, clean: true });
+                        return;
+                    }
+                    9 => { let _ = ws_write_all(&mut stream, &encode_client_frame(10, &payload)); }
+                    10 => {}
+                    _ => {}
+                }
+            }
+            match stream.read(&mut read_buf) {
+                Ok(0) => {
+                    if !closed_sent {
+                        events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Closed { code: 1006, clean: false });
+                        closed_sent = true;
+                    }
+                    return;
+                }
+                Ok(n) => parser.buf.extend_from_slice(&read_buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    if !closed_sent {
+                        events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Error(e.to_string()));
+                        events_bg.lock().unwrap_or_else(|e| e.into_inner()).push(WsEvent::Closed { code: 1006, clean: false });
+                        closed_sent = true;
+                    }
+                    return;
+                }
+            }
+        }
+    });
+    Ok(WsHandle { tx, events })
+}
 
 // ---------------------------------------------------------------- Cookie 罐
 // 浏览器级持久 Cookie：按域名/路径/Secure 匹配，~/.prism-cookies 落盘。
@@ -413,6 +698,20 @@ pub fn post_multipart(url: &Url, content_type: &str, body: &[u8]) -> Result<Resp
 /// 抓取资源；`want` 用于给 Accept 头（css/image 等）。
 pub fn fetch_with(url: &Url, max_redirects: usize, want: Option<&str>) -> Result<Response, String> {
     fetch_request(url, "GET", None, want, &[], None, true, max_redirects)
+}
+
+/// P3：带 JSON Accept 头/可选 Bearer token 的 GET（用于更新检查 API）。
+pub fn fetch_github_json(url: &str, token: Option<&str>) -> Result<Response, String> {
+    let u = Url::parse(url)?;
+    let mut headers = vec![
+        ("Accept".to_string(), "application/vnd.github+json".to_string()),
+        ("User-Agent".to_string(), "Prism-1.0".to_string()),
+        ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
+    ];
+    if let Some(t) = token.filter(|t| !t.trim().is_empty()) {
+        headers.push(("Authorization".to_string(), format!("Bearer {}", t.trim())));
+    }
+    fetch_request(&u, "GET", None, None, &headers, None, false, 5)
 }
 
 /// JS fetch：带页面 origin 的 CORS 请求。

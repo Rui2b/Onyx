@@ -1061,6 +1061,31 @@ fn media_matches_inner(cond: &str, viewport_width: f32, viewport_height: Option<
             let name = name.trim();
             let raw = value.trim();
             let r = raw.trim();
+            // P3：偏好/设备媒体特性（Prism 为浅色、允许动画、桌面指针模型）
+            let handled = match name {
+                "prefers-color-scheme" => { ok &= r == "light"; true }
+                "prefers-reduced-motion" => { ok &= r == "no-preference"; true }
+                "prefers-contrast" => { ok &= r == "no-preference"; true }
+                "hover" => { ok &= r == "hover"; true }
+                "any-hover" => { ok &= r == "hover"; true }
+                "pointer" | "any-pointer" => { ok &= r == "fine"; true }
+                "orientation" => {
+                    let landscape = match viewport_height {
+                        Some(vh) if vh > 0.0 => viewport_width >= vh,
+                        _ => true,
+                    };
+                    ok &= (r == "landscape" && landscape) || (r == "portrait" && !landscape);
+                    true
+                }
+                "color-gamut" => { ok &= r == "srgb"; true }
+                "scripting" => { ok &= r == "enabled"; true }
+                "display-mode" => { ok &= r == "browser"; true }
+                _ => false,
+            };
+            if handled {
+                rest = &after[end + 1..];
+                continue;
+            }
             let val: f32 = if let Some(v) = r.strip_suffix("px") {
                 v.trim().parse().unwrap_or(f32::NAN)
             } else if let Some(v) = r.strip_suffix("rem").or_else(|| r.strip_suffix("em")) {
@@ -1177,6 +1202,20 @@ mod tests {
         assert_eq!(sheet.fonts[0].family, "Mono X");
         assert_eq!(sheet.fonts[0].src, "x.woff2");
         assert_eq!(sheet.fonts[0].weight, 700);
+    }
+
+    #[test]
+    fn p3_media_preferences() {
+        assert!(media_matches("(prefers-color-scheme: light)", 1280.0));
+        assert!(!media_matches("(prefers-color-scheme: dark)", 1280.0));
+        assert!(media_matches("(prefers-reduced-motion: no-preference)", 1280.0));
+        assert!(!media_matches("(prefers-reduced-motion: reduce)", 1280.0));
+        assert!(media_matches("(hover: hover) and (pointer: fine)", 1280.0));
+        assert!(media_matches_viewport("(orientation: landscape)", 1280.0, 900.0));
+        assert!(!media_matches_viewport("(orientation: portrait)", 1280.0, 900.0));
+        assert!(media_matches_viewport("(orientation: portrait)", 390.0, 844.0));
+        assert!(media_matches("(prefers-color-scheme: dark), (min-width: 1000px)", 1280.0));
+        assert!(media_matches("(min-width: 600px) and (prefers-color-scheme: light)", 1280.0));
     }
 
     #[test]

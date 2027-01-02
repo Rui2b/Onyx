@@ -2083,6 +2083,15 @@ pub struct JsState {
     custom_elements: HashMap<String, Value>,
     custom_instances: HashMap<usize, Value>,
     shadows: HashMap<usize, (usize, bool)>,
+    /// P3：WebSocket 连接与事件监听
+    ws: HashMap<u64, WsJs>,
+    ws_listeners: HashMap<u64, HashMap<String, Vec<Value>>>,
+    next_ws_id: u64,
+}
+
+struct WsJs {
+    handle: crate::net::WsHandle,
+    obj: Value,
 }
 
 #[derive(Clone)]
@@ -2101,6 +2110,8 @@ struct MutationObsState {
 impl JsState {
     pub fn take_spa_url(&mut self) -> Option<String> { self.spa_url.take() }
     pub fn has_timers(&self) -> bool { !self.timers.is_empty() }
+    /// 页面是否还有需要主循环轮询的异步工作（定时器或 WebSocket）
+    pub fn has_pending_work(&self) -> bool { !self.timers.is_empty() || !self.ws.is_empty() }
     pub fn next_timer_due(&self) -> Option<std::time::Instant> { self.timers.iter().map(|t| t.due).min() }
     fn empty() -> Self {
         JsState {
@@ -2137,6 +2148,9 @@ impl JsState {
             custom_elements: HashMap::new(),
             custom_instances: HashMap::new(),
             shadows: HashMap::new(),
+            ws: HashMap::new(),
+            ws_listeners: HashMap::new(),
+            next_ws_id: 1,
         }
     }
 }
@@ -2326,6 +2340,34 @@ impl<'h> Interp<'h> {
         if let Some(Value::Obj(w)) = self.globals.get("window") {
             w.borrow_mut().props.insert("history".into(), history);
         }
+        // P3：Navigation API 基础能力（entries/currentEntry/navigate/back/forward）
+        let n_entries = self.native("navigation.entries", 0);
+        let n_nav = self.native("navigation.navigate", 2);
+        let n_back = self.native("navigation.back", 0);
+        let n_forward = self.native("navigation.forward", 0);
+        let navigation = self.make_obj_with(ObjKind::Plain, vec![
+            ("currentEntry", Value::Null),
+            ("entries", n_entries),
+            ("navigate", n_nav),
+            ("back", n_back),
+            ("forward", n_forward),
+            ("canGoBack", Value::Bool(false)),
+            ("canGoForward", Value::Bool(false)),
+        ]);
+        self.globals.declare("navigation", navigation.clone());
+        if let Some(Value::Obj(w)) = self.globals.get("window") {
+            w.borrow_mut().props.insert("navigation".into(), navigation);
+        }
+        // P3：WebSocket 构造器与常量
+        let ws_ctor = self.native("ws.ctor", 1);
+        if let Value::Func(f) = &ws_ctor {
+            let mut p = f.props.borrow_mut();
+            p.insert("CONNECTING".into(), Value::Num(0.0));
+            p.insert("OPEN".into(), Value::Num(1.0));
+            p.insert("CLOSING".into(), Value::Num(2.0));
+            p.insert("CLOSED".into(), Value::Num(3.0));
+        }
+        self.globals.declare("WebSocket", ws_ctor);
         let w_add = self.native("window.addEventListener", 2);
         let w_remove = self.native("window.removeEventListener", 2);
         let w_dispatch = self.native("window.dispatchEvent", 1);
@@ -6440,6 +6482,126 @@ impl<'h> Interp<'h> {
             "history.back" => { self.history_go(-1); Ok(Value::Undef) }
             "history.forward" => { self.history_go(1); Ok(Value::Undef) }
             "history.go" => { let d = Self::arg(&args, 0).to_num() as i64; self.history_go(d); Ok(Value::Undef) }
+            "navigation.entries" => {
+                self.ensure_history();
+                let snapshot: Vec<(String, Value)> = self.history_entries.clone();
+                let items: Vec<Value> = snapshot.iter().enumerate().map(|(i, (u, _st))| {
+                    self.make_obj_with(ObjKind::Plain, vec![
+                        ("url", Value::str(u.clone())),
+                        ("index", Value::Num(i as f64)),
+                        ("id", Value::str(format!("entry-{i}"))),
+                        ("key", Value::str(format!("key-{i}"))),
+                        ("sameDocument", Value::Bool(true)),
+                    ])
+                }).collect();
+                Ok(array_of(items))
+            }
+            "navigation.navigate" => {
+                let rel = Self::arg(&args, 0).to_js_string();
+                let (replace, state) = match args.get(1) {
+                    Some(Value::Obj(o)) => {
+                        let b = o.borrow();
+                        let hist = b.props.get("history").map(|v| v.to_js_string()).unwrap_or_default();
+                        (hist == "replace", b.props.get("state").cloned().unwrap_or(Value::Null))
+                    }
+                    _ => (false, Value::Null),
+                };
+                self.history_apply(replace, state, Some(rel));
+                self.dispatch_with(0, "popstate", &[0], vec![("state", Value::Null)]);
+                self.drain_microtasks();
+                let entry = self.globals.get("navigation")
+                    .and_then(|v| if let Value::Obj(o) = v { o.borrow().props.get("currentEntry").cloned() } else { None })
+                    .unwrap_or(Value::Null);
+                Ok(self.make_promise(entry))
+            }
+            "navigation.back" => { self.history_go(-1); Ok(self.make_promise(Value::Undef)) }
+            "navigation.forward" => { self.history_go(1); Ok(self.make_promise(Value::Undef)) }
+            "ws.ctor" => {
+                let url = Self::arg(&args, 0).to_js_string();
+                let handle = match crate::net::ws_connect(&url) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let err = self.make_obj_with(ObjKind::Plain, vec![
+                            ("type", Value::str("error")),
+                            ("message", Value::str(e.clone())),
+                            ("url", Value::str(url.clone())),
+                        ]);
+                        self.state.errors.push(format!("WebSocket: {e}"));
+                        return Ok(err);
+                    }
+                };
+                let id = self.state.next_ws_id;
+                self.state.next_ws_id += 1;
+                let send_fn = self.native("ws.send", 1);
+                let close_fn = self.native("ws.close", 0);
+                let add_fn = self.native("ws.addEventListener", 2);
+                let rem_fn = self.native("ws.removeEventListener", 2);
+                let obj = self.make_obj_with(ObjKind::Plain, vec![
+                    ("url", Value::str(url)),
+                    ("readyState", Value::Num(0.0)),
+                    ("CONNECTING", Value::Num(0.0)),
+                    ("OPEN", Value::Num(1.0)),
+                    ("CLOSING", Value::Num(2.0)),
+                    ("CLOSED", Value::Num(3.0)),
+                    ("onopen", Value::Null),
+                    ("onmessage", Value::Null),
+                    ("onclose", Value::Null),
+                    ("onerror", Value::Null),
+                    ("send", send_fn),
+                    ("close", close_fn),
+                    ("addEventListener", add_fn),
+                    ("removeEventListener", rem_fn),
+                    ("__wsid", Value::Num(id as f64)),
+                ]);
+                self.state.ws.insert(id, WsJs { handle, obj: obj.clone() });
+                Ok(obj)
+            }
+            "ws.send" => {
+                let id = self.this_ws_id();
+                if let Some(id) = id {
+                    let data = Self::arg(&args, 0).to_js_string();
+                    if let Some(w) = self.state.ws.get(&id) {
+                        w.handle.send_text(data);
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "ws.close" => {
+                let id = self.this_ws_id();
+                if let Some(id) = id {
+                    if let Some(w) = self.state.ws.get(&id) {
+                        if let Some(Value::Obj(o)) = Some(w.obj.clone()) {
+                            o.borrow_mut().props.insert("readyState".into(), Value::Num(2.0));
+                        }
+                        w.handle.close();
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "ws.addEventListener" => {
+                let id = self.this_ws_id();
+                if let Some(id) = id {
+                    let ty = Self::arg(&args, 0).to_js_string();
+                    if let Some(f) = args.get(1).cloned() {
+                        self.state.ws_listeners.entry(id).or_default().entry(ty).or_default().push(f);
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "ws.removeEventListener" => {
+                let id = self.this_ws_id();
+                if let Some(id) = id {
+                    let ty = Self::arg(&args, 0).to_js_string();
+                    if let Some(f) = args.get(1).cloned() {
+                        if let Some(m) = self.state.ws_listeners.get_mut(&id) {
+                            if let Some(list) = m.get_mut(&ty) {
+                                list.retain(|x| !std::ptr::eq(x as *const _, &f as *const _));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undef)
+            }
             "Event.ctor" | "CustomEvent.ctor" => {
                 let ty = Self::arg(&args, 0).to_js_string();
                 let (detail, bubbles, cancelable) = match args.get(1) {
@@ -8167,6 +8329,71 @@ impl<'h> Interp<'h> {
 
     // ------------------------------------------------------------ P1 运行时支撑
 
+    fn this_ws_id(&self) -> Option<u64> {
+        if let Some(Value::Obj(o)) = &self.this_val {
+            if let Some(Value::Num(n)) = o.borrow().props.get("__wsid") {
+                if *n >= 0.0 { return Some(*n as u64); }
+            }
+        }
+        None
+    }
+
+    /// P3：轮询所有 WebSocket 的连接/消息/关闭事件并派发到 on* 与 addEventListener。
+    pub fn flush_ws_events(&mut self) -> usize {
+        let ids: Vec<u64> = self.state.ws.keys().copied().collect();
+        let mut handled = 0usize;
+        for id in ids {
+            let Some((handle, obj)) = self.state.ws.get(&id).map(|w| (w.handle.clone(), w.obj.clone())) else { continue };
+            let evs = handle.poll();
+            for ev in evs {
+                handled += 1;
+                let (ty, mut extra): (&str, Vec<(&str, Value)>) = match ev {
+                    crate::net::WsEvent::Open => ("open", Vec::new()),
+                    crate::net::WsEvent::Text(s) => ("message", vec![("data", Value::str(s))]),
+                    crate::net::WsEvent::Binary(b) => ("message", vec![("data", Value::str(String::from_utf8_lossy(&b).to_string()))]),
+                    crate::net::WsEvent::Error(e) => ("error", vec![("message", Value::str(e))]),
+                    crate::net::WsEvent::Closed { code, clean } => ("close", vec![("code", Value::Num(code as f64)), ("wasClean", Value::Bool(clean))]),
+                };
+                let state_num = match ty {
+                    "open" | "message" => 1.0,
+                    "close" | "error" => 3.0,
+                    _ => 1.0,
+                };
+                if let Value::Obj(o) = &obj {
+                    o.borrow_mut().props.insert("readyState".into(), Value::Num(state_num));
+                }
+                extra.push(("type", Value::str(ty)));
+                extra.push(("target", obj.clone()));
+                extra.push(("currentTarget", obj.clone()));
+                extra.push(("srcElement", obj.clone()));
+                let event = self.make_obj_with(ObjKind::Plain, extra);
+                let mut callbacks: Vec<Value> = Vec::new();
+                if let Value::Obj(o) = &obj {
+                    let prop = format!("on{ty}");
+                    if let Some(f @ Value::Func(_)) = o.borrow().props.get(&prop).cloned() {
+                        callbacks.push(f);
+                    }
+                }
+                if let Some(m) = self.state.ws_listeners.get(&id) {
+                    if let Some(list) = m.get(ty) {
+                        callbacks.extend(list.iter().cloned());
+                    }
+                }
+                for f in callbacks {
+                    if let Err(e) = self.call_value(f, vec![event.clone()]) {
+                        self.state.errors.push(e);
+                    }
+                }
+                self.drain_microtasks();
+                if ty == "close" {
+                    self.state.ws.remove(&id);
+                    self.state.ws_listeners.remove(&id);
+                }
+            }
+        }
+        handled
+    }
+
     fn ensure_history(&mut self) {
         if self.history_inited { return; }
         self.history_inited = true;
@@ -8185,6 +8412,23 @@ impl<'h> Interp<'h> {
             let mut b = h.borrow_mut();
             b.props.insert("state".into(), state);
             b.props.insert("length".into(), Value::Num(len));
+            let idx = self.history_idx.min(self.history_entries.len().saturating_sub(1));
+            let cur = self.history_entries.get(idx).cloned();
+            drop(b);
+            if let (Some(Value::Obj(n)), Some((u, st))) = (self.globals.get("navigation"), cur.clone()) {
+                let entry = self.make_obj_with(ObjKind::Plain, vec![
+                    ("url", Value::str(u)),
+                    ("index", Value::Num(idx as f64)),
+                    ("id", Value::str(format!("entry-{idx}"))),
+                    ("key", Value::str(format!("key-{idx}"))),
+                    ("sameDocument", Value::Bool(true)),
+                    ("__state", st),
+                ]);
+                let mut nb = n.borrow_mut();
+                nb.props.insert("currentEntry".into(), entry);
+                nb.props.insert("canGoBack".into(), Value::Bool(idx > 0));
+                nb.props.insert("canGoForward".into(), Value::Bool(idx + 1 < self.history_entries.len()));
+            }
         }
     }
 
