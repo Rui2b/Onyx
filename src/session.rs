@@ -1320,9 +1320,8 @@ impl Session {
     }
 
     fn measure_str(&mut self, style: &ComputedStyle, text: &str) -> f32 {
-        let bold = style.font_weight >= 600;
         let italic = style.font_style == crate::style::FontStyle::Italic;
-        self.fonts.text_width(style.family, style.font_size, text, bold, italic)
+        self.fonts.text_width_w(style.family, style.font_size, text, style.font_weight, italic)
     }
 
     fn dispatch_event(&mut self, node: NodeId, event: &str, extra: Vec<(&str, js::Value)>) -> bool {

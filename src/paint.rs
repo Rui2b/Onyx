@@ -318,7 +318,7 @@ impl<'a> Painter<'a> {
     }
 
     pub fn draw_text(&mut self, x: f32, baseline: f32, text: &str, style: &ComputedStyle) {
-        let bold = style.is_bold();
+        let weight = style.font_weight;
         let italic = style.font_style == FontStyle::Italic;
         let s = self.scale;
         // Retina 下按 device px 字号真正重新光栅化，而不是把小图放大
@@ -328,7 +328,7 @@ impl<'a> Painter<'a> {
         let stroke_w = style.text_stroke_width * s;
         let stroke_col = style.text_stroke_color;
         for ch in text.chars() {
-            if let Some(g) = self.fonts.glyph(style.family, font_size, ch, bold, italic) {
+            if let Some(g) = self.fonts.glyph_w(style.family, font_size, ch, weight, italic) {
                 let gx = (pen + g.left).round() as i32;
                 let gy = (base_y - g.top).round() as i32;
                 if stroke_w > 0.3 && stroke_col.a > 0 {
@@ -345,7 +345,7 @@ impl<'a> Painter<'a> {
         }
         if style.underline && !text.trim().is_empty() {
             let t = (style.font_size / 12.0).max(1.0);
-            let w = self.fonts.text_width(style.family, style.font_size * s, text, bold, italic) / s;
+            let w = self.fonts.text_width_w(style.family, style.font_size * s, text, weight, italic) / s;
             self.fill_rect(
                 Rect { x, y: baseline + style.font_size * 0.12, w, h: t },
                 style.color,
@@ -774,8 +774,8 @@ impl<'a> Painter<'a> {
 
         // 列表标记
         if let Some(m) = &b.marker {
-            let bold = b.style.is_bold();
-            let w = self.fonts.text_width(b.style.family, b.style.font_size, m, bold, false);
+            let weight = b.style.font_weight;
+            let w = self.fonts.text_width_w(b.style.family, b.style.font_size, m, weight, false);
             let size = b.style.font_size;
             let baseline = b.rect.y + size * 0.95;
             let x = b.rect.x - w - size * 0.45;

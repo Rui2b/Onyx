@@ -21,6 +21,7 @@ mod layout;
 mod extensions;
 mod extwe;
 mod vidnative;
+mod varfont;
 mod media;
 mod net;
 mod paint;

@@ -38,6 +38,12 @@ pub struct Face {
     italic: bool,
     /// CFF/OpenType 轮廓（.otf 或 CID-keyed 字体），有它就不用 glyf
     cff: Option<crate::cff::CffFont>,
+    /// P9：可变字体（CFF2 轮廓 / fvar 轴 / avar 映射 / gvar 轮廓增量 / HVAR 宽度增量）
+    cff2: Option<crate::cff::Cff2Font>,
+    fvar: Option<crate::varfont::Fvar>,
+    avar: Option<crate::varfont::Avar>,
+    gvar: Option<crate::varfont::Gvar>,
+    hvar: Option<crate::varfont::Hvar>,
 }
 
 impl Face {
@@ -107,9 +113,18 @@ impl Face {
         let cff = find(b"CFF ").and_then(|(o, l)| {
             crate::cff::CffFont::parse(&data[o..(o + l).min(data.len())])
         });
-        if cff.is_none() && find(b"glyf").is_none() {
+        let cff2 = find(b"CFF2").and_then(|(o, l)| {
+            crate::cff::Cff2Font::parse(&data[o..(o + l).min(data.len())])
+        });
+        if cff.is_none() && cff2.is_none() && find(b"glyf").is_none() {
             return None;
         }
+        let fvar = find(b"fvar").and_then(|(o, l)| crate::varfont::Fvar::parse(&data[o..(o + l).min(data.len())]));
+        let avar = find(b"avar").and_then(|(o, l)| crate::varfont::Avar::parse(&data[o..(o + l).min(data.len())]));
+        let gvar = find(b"gvar").and_then(|(o, l)| {
+            crate::varfont::Gvar::parse(&data[o..(o + l).min(data.len())], u16at(&data, maxp_off + 4) as usize)
+        });
+        let hvar = find(b"HVAR").and_then(|(o, l)| crate::varfont::Hvar::parse(&data[o..(o + l).min(data.len())]));
 
         let mut upem = u16at(&data, head_off + 18);
         if upem == 0 {
@@ -143,13 +158,19 @@ impl Face {
             }
         }
 
-        let upem_final = match &cff {
-            Some(c) => c.units_per_em(),
-            None => upem as f32,
+        let upem_final = match (&cff, &cff2) {
+            (_, Some(_)) => upem as f32,
+            (Some(c), None) => c.units_per_em(),
+            (None, None) => upem as f32,
         };
         Some(Face {
             data,
             cff,
+            cff2,
+            fvar,
+            avar,
+            gvar,
+            hvar,
             upem: upem_final,
             ascender,
             descender,
@@ -190,6 +211,41 @@ impl Face {
         }
     }
 
+    /// 该字体是否有 `wght` 轴（可变粗细）。
+    pub fn varies_weight(&self) -> bool {
+        self.fvar.as_ref().and_then(|f| f.axis(b"wght")).is_some()
+    }
+
+    /// 给定 CSS 字重 → 归一化轴坐标（未声明 wght 轴则返回空）。
+    pub fn weight_coords(&self, weight: u16) -> Vec<f32> {
+        let Some(f) = &self.fvar else { return Vec::new() };
+        let Some(ai) = f.axis_index(b"wght") else { return Vec::new() };
+        let ax = &f.axes[ai];
+        let w = (weight as f32).clamp(ax.min.min(ax.max), ax.max.max(ax.min));
+        let mut c = f.normalize(&[(ai, w)]);
+        if let Some(a) = &self.avar {
+            a.apply(&mut c);
+        }
+        c
+    }
+
+    /// 含 HVAR 宽度增量的水平前进宽度（设计单位）。
+    pub fn advance_units_at(&self, gid: u16, coords: &[f32]) -> f32 {
+        let mut base = if gid < self.num_hmetrics {
+            u16at(&self.data, self.hmtx_off + gid as usize * 4) as f32
+        } else if self.num_hmetrics > 0 {
+            u16at(&self.data, self.hmtx_off + (self.num_hmetrics as usize - 1) * 4) as f32
+        } else {
+            0.0
+        };
+        if !coords.is_empty() {
+            if let Some(h) = &self.hvar {
+                base += h.advance_delta(gid, coords);
+            }
+        }
+        base.max(0.0)
+    }
+
     pub fn has_glyph(&self, ch: char) -> bool {
         self.glyph_id(ch).is_some()
     }
@@ -220,6 +276,14 @@ impl Face {
 
     /// 取字形轮廓（字体单位），复合字形会递归展开。
     fn raw_rings(&self, gid: u16, depth: u32) -> Vec<Vec<(f32, f32)>> {
+        self.raw_rings_at(gid, depth, None)
+    }
+
+    /// P9：带可变字体轴坐标（归一化）的字形轮廓。coords 为空时同 `raw_rings`。
+    pub(crate) fn raw_rings_at(&self, gid: u16, depth: u32, coords: Option<&[f32]>) -> Vec<Vec<(f32, f32)>> {
+        if let Some(c2) = &self.cff2 {
+            return c2.rings_at(gid, coords.unwrap_or(&[]));
+        }
         if let Some(cff) = &self.cff {
             return cff.rings(gid);
         }
@@ -233,13 +297,22 @@ impl Face {
         }
         let nc = i16at(&self.data, start);
         if nc >= 0 {
-            self.simple_rings(start, nc as usize)
+            let deltas = match (coords, &self.gvar) {
+                (Some(c), Some(g)) if !c.is_empty() && nc > 0 => {
+                    let last = u16at(&self.data, start + 10 + (nc as usize - 1) * 2) as usize;
+                    let npoints = last + 1;
+                    let d = g.apply(gid as usize, c, npoints);
+                    if d.iter().any(|&(x, y)| x != 0.0 || y != 0.0) { Some(d) } else { None }
+                }
+                _ => None,
+            };
+            self.simple_rings(start, nc as usize, deltas.as_deref())
         } else {
-            self.composite_rings(start, depth)
+            self.composite_rings(start, depth, coords)
         }
     }
 
-    fn simple_rings(&self, off: usize, nc: usize) -> Vec<Vec<(f32, f32)>> {
+    fn simple_rings(&self, off: usize, nc: usize, deltas: Option<&[(f32, f32)]>) -> Vec<Vec<(f32, f32)>> {
         let mut p = off + 10;
         let mut end_pts = Vec::with_capacity(nc);
         for _ in 0..nc {
@@ -295,6 +368,14 @@ impl Face {
             }
             ys[i] = v as f32;
         }
+        if let Some(ds) = deltas {
+            for i in 0..npoints {
+                if let Some(&(dx, dy)) = ds.get(i) {
+                    xs[i] += dx;
+                    ys[i] += dy;
+                }
+            }
+        }
         // 组装轮廓并展平二次曲线
         let mut rings = Vec::new();
         let mut start_i = 0usize;
@@ -314,7 +395,7 @@ impl Face {
         rings
     }
 
-    fn composite_rings(&self, off: usize, depth: u32) -> Vec<Vec<(f32, f32)>> {
+    fn composite_rings(&self, off: usize, depth: u32, coords: Option<&[f32]>) -> Vec<Vec<(f32, f32)>> {
         let mut p = off + 10;
         let mut out = Vec::new();
         loop {
@@ -367,7 +448,7 @@ impl Face {
                 d = f2(i16at(&self.data, p + 6));
                 p += 8;
             }
-            for ring in self.raw_rings(gid, depth + 1) {
+            for ring in self.raw_rings_at(gid, depth + 1, coords) {
                 let mapped = ring
                     .iter()
                     .map(|&(x, y)| (a * x + c * y + dx, b * x + d * y + dy))
@@ -654,8 +735,8 @@ fn slot(family: Family, bold: bool, italic: bool) -> usize {
 
 pub struct Fonts {
     faces: std::sync::Arc<Vec<Option<Face>>>,
-    glyphs: HashMap<(usize, i32, char), Rc<Glyph>>,
-    advances: HashMap<(usize, i32, char), f32>,
+    glyphs: HashMap<(usize, i32, u16, char), Rc<Glyph>>,
+    advances: HashMap<(usize, i32, u16, char), f32>,
     pub loaded: Vec<String>,
 }
 
@@ -955,8 +1036,16 @@ impl Fonts {
     }
 
     pub fn advance(&mut self, family: Family, size: f32, ch: char, bold: bool, italic: bool) -> f32 {
+        let weight: u16 = if bold { 700 } else { 400 };
+        self.advance_w(family, size, ch, weight, italic)
+    }
+
+    /// P9：按数值字重取前进宽度（可变字体按 wght 轴取值）。
+    pub fn advance_w(&mut self, family: Family, size: f32, ch: char, weight: u16, italic: bool) -> f32 {
+        let bold = weight >= 600;
         let q = quantize(size);
-        let key = (slot(family, bold, italic), q, ch);
+        let wkey = weight.clamp(100, 1000);
+        let key = (slot(family, bold, italic), q, wkey, ch);
         if let Some(v) = self.advances.get(&key) {
             return *v;
         }
@@ -964,7 +1053,8 @@ impl Fonts {
         let v = match self.resolve(family, bold, italic, ch) {
             Some((fi, gid)) => {
                 let face = self.faces[fi].as_ref().unwrap();
-                let w = face.advance_units(gid) as f32 / face.upem * px;
+                let coords = face.weight_coords(weight);
+                let w = face.advance_units_at(gid, &coords) / face.upem * px;
                 // 空白字符给一个可用的固定宽度
                 if w <= 0.0 {
                     px * 0.35
@@ -979,9 +1069,15 @@ impl Fonts {
     }
 
     pub fn text_width(&mut self, family: Family, size: f32, s: &str, bold: bool, italic: bool) -> f32 {
+        let weight: u16 = if bold { 700 } else { 400 };
+        self.text_width_w(family, size, s, weight, italic)
+    }
+
+    /// P9：按数值字重测量文本宽度。
+    pub fn text_width_w(&mut self, family: Family, size: f32, s: &str, weight: u16, italic: bool) -> f32 {
         let mut w = 0.0;
         for ch in s.chars() {
-            w += self.advance(family, size, ch, bold, italic);
+            w += self.advance_w(family, size, ch, weight, italic);
         }
         w
     }
@@ -1009,14 +1105,29 @@ impl Fonts {
         bold: bool,
         italic: bool,
     ) -> Option<Rc<Glyph>> {
+        let weight: u16 = if bold { 700 } else { 400 };
+        self.glyph_w(family, size, ch, weight, italic)
+    }
+
+    /// P9：按数值字重取字形（可变字体按 wght 轴实例化轮廓）。
+    pub fn glyph_w(
+        &mut self,
+        family: Family,
+        size: f32,
+        ch: char,
+        weight: u16,
+        italic: bool,
+    ) -> Option<Rc<Glyph>> {
+        let bold = weight >= 600;
         let q = quantize(size);
         let adv_slot = slot(family, bold, italic);
-        let key = (adv_slot, q, ch);
+        let wkey = weight.clamp(100, 1000);
+        let key = (adv_slot, q, wkey, ch);
         if let Some(g) = self.glyphs.get(&key) {
             return Some(g.clone());
         }
         let px = q as f32 / 4.0;
-        let advance = self.advance(family, size, ch, bold, italic);
+        let advance = self.advance_w(family, size, ch, weight, italic);
         let (fi, gid) = match self.resolve(family, bold, italic, ch) {
             Some(v) => v,
             None => {
@@ -1027,7 +1138,8 @@ impl Fonts {
         };
         let face = self.faces[fi].as_ref()?;
         let scale = px / face.upem;
-        let rings_units = face.raw_rings(gid, 0);
+        let coords = face.weight_coords(weight);
+        let rings_units = face.raw_rings_at(gid, 0, if coords.is_empty() { None } else { Some(&coords) });
         if rings_units.is_empty() {
             let g = Rc::new(Glyph::empty(advance));
             self.glyphs.insert(key, g.clone());
@@ -1074,7 +1186,7 @@ impl Fonts {
             .map(|r| r.iter().map(|&(x, y)| (x - x0, y - y0)).collect())
             .collect();
         let cov = rasterize(&shifted, w, h);
-        let synth_bold = bold && face.weight() < 600;
+        let synth_bold = bold && face.weight() < 600 && !face.varies_weight();
         let g = Rc::new(Glyph { w, h, left: x0, top: -y0, advance, synth_bold, cov });
         self.glyphs.insert(key, g.clone());
         Some(g)

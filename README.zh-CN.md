@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 5.57 万行 Rust**（41 个模块），P8 测试数：Linux 上 **182 个全部通过**、macOS 上 **__MAC_COUNT__ 个全部通过**，release 可执行文件约 5 MB。
+**约 5.7 万行 Rust**（42 个模块），P9 测试数：Linux 上 **187 个全部通过**、macOS 上 **188 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -62,6 +62,10 @@ cargo build --release
 - **下载与上传**：`<a download>`、`data:` URL、表单提交写入 `~/Downloads`（唯一文件名、`Content-Disposition` 文件名、本地路径复制）；`input type=file` 路径输入面板、`input.files`（name/size/type）与 `multipart/form-data` 上传请求体。
 - **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
 - **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
+
+**本轮 P9 字体能力**：
+- **可变字体与 WOFF2 CFF/CFF2**（新建 `varfont.rs`，扩展 `cff.rs`、`font.rs`、`paint.rs`、`layout.rs`、`session.rs`）：从零实现 OpenType 可变字体数据：`fvar`（轴与归一化）、`avar` 分段映射、ItemVariationStore / VarData 区域标量（短字/长字、DeltaSetIndexMap）、`HVAR` 字宽增量、`gvar` 字形增量（packed 点号与增量、共享/内嵌 peak 元组、中间区域、共享/私有 point numbers）以及 CFF2 的 VariationStore。`cff.rs` 新增 CFF2 读取（`Cff2Font`：32 位 CHARSTRING 索引、Top DICT 里的 vstore、FDArray/FDSelect），Type 2 解释器支持 CFF2 的 `vsindex` 与 `blend`（默认值与内联 delta 按区域标量加权）。`font.rs` 解析 `fvar`/`avar`/`gvar`/`HVAR`/`CFF2`，把 `gvar` 增量应用到 `glyf` 轮廓（简单与复合字形），按请求字重渲染 CFF2 轮廓，通过 HVAR 调整字宽；绘制/排版/测量路径改为传真实数值 `font-weight`（不再只是粗体开关），因此 `font-weight: 400..700` 对 `glyf` 与 CFF2 可变字体连续插值，WOFF2 包装的可变字体同样生效；字体本身带 `wght` 轴时不再做合成加粗。没有变体表的字体行为与之前完全一致。测试夹具 `tests/fixtures/{varbold.ttf,varbold.woff2,cff2.otf,cff2.woff2,cff.otf,cff.woff2}` 由 fontTools 生成，验证 TTF/WOFF2 与 CFF2/OTF 在字重 400 和 700 下的字形边界。
+- **这一轮清单里仍然没做的（如实说明）**：HTTP/3（QUIC）、GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、平台读屏桥（VoiceOver/Narrator/AT-SPI）、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。
 
 **本轮 P8 能力**：
 - **WebExtension 收口**（`extensions.rs`、`extwe.rs`、`js.rs`、`main.rs`）：自己写的小 JSON 解析器读 MV3/MV2 manifest，权限拆成 API 权限与主机权限（MV2 写在 `permissions` 里的主机匹配会挪进主机权限）；`content_scripts` 支持 `matches`、`exclude_matches`、多条 `js`/`css` 和三个注入时机（`document_start` 在页面脚本前、`document_end` 在页面脚本后 load 前、`document_idle` 在 load 事件后）；旧的平铺 `matches/js/css` 写法继续可用（按完全信任处理，自动授予 `storage`/`tabs`/`action`）。每个扩展的后台页 / service worker 跑在独立的 Onyx JS 解释器线程（支持 `background.service_worker`、`background.scripts`、`background.page` 及页面里的本地 `<script src>` 列表）；兼容层提供 `chrome.runtime`（`id`、`getManifest`、`getURL`、`getPlatformInfo`、`sendMessage`、`onMessage`、`onInstalled`、`connect` 桩）、`chrome.storage.local/sync/session`（`get/set/remove/clear`，按扩展落盘成 JSON：`PRISM_EXT_STORAGE_DIR` 或 `~/.prism-ext-storage/<id>.json`）、`chrome.tabs.query/get`（当前标签）、`chrome.action`/`chrome.browserAction`（`setBadgeText`、`setBadgeBackgroundColor`、`setTitle`、`setPopup` 及读取方法、`onClicked`）、`chrome.permissions.contains/getAll/request/remove`、`chrome.i18n.getMessage/getUILanguage`；API 调用按声明的权限放行。内容脚本 `runtime.sendMessage` 能到后台 `onMessage` 并把 `sendResponse` 的值带回来；后台首次启动会派发一次 `onInstalled`。**没做的**：`runtime.connect` 端口、`tabs.sendMessage` 发给内容脚本、跨上下文的 `storage.onChanged` 通知、`scripting`、`webRequest`、`webNavigation`、`alarms`、`notifications`、`declarativeNetRequest`、扩展 popup 页面渲染 / `web_accessible_resources`、Chrome 商店 CRX 打包。
@@ -324,7 +328,7 @@ DOM         : 413 元素 / 695 文本节点
   - 3D：`transform` 支持 `translateZ/translate3d/scaleZ/scale3d/rotateX/rotateY/rotateZ/rotate3d/perspective/matrix3d`，以及 `perspective` 属性（沿祖先链传给 3D 子元素）；z=0 平面合成 3×3 齐次矩阵后逐像素求逆投影采样。
 - 布局：没有 `grid` 的 `subgrid`。（`flex order`、`grid` 的 `min-content`/`max-content` 轨道、`table-layout: fixed` 已支持。）
 - 图片：Linux/Windows 未内置 AVIF / HEIF / JPEG XL 解码器（macOS 走系统 ImageIO；Linux/Windows 可借助系统 ffmpeg/ffprobe 兜底，未安装 ffmpeg 时仍不支持）；WebP 动图已支持；JPEG 不支持 CMYK / 12 位精度；SVG 没有滤镜与 `mask`。
-- 字体：WOFF1/WOFF2 支持 TrueType 轮廓；WOFF2 的 CFF/CFF2 集合与可变字体轴尚未解释。
+- 字体：WOFF1/WOFF2 支持 TrueType 与 CFF/CFF2 轮廓，也支持 OpenType 可变字体（`fvar`/`avar`/`gvar`/`HVAR` 与 CFF2 `blend`），由数值 `font-weight` 驱动；尚未解释的变体度量（如 `HVAR`/`MVAR`/`OS/2` 的字形侧边距或光学尺寸）以及轴归一化之外的命名实例。
 - Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content、宿主/容器级 CSS 作用域、`<slot>` 投影（物理搬移近似，`{flatten:true}` 不展平嵌套槽）与 `::part`/`::slotted`；声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
 - SPA：已实现 `history.scrollRestoration` 与基础 Navigation API（entries/currentEntry/navigate/back/forward）；未实现预取、`navigate` 事件拦截与服务端路由渲染。
 - 合成：光栅化与合成仍是 CPU/软件路线，P2 的合成器是页面位图缓存 + chrome-only 局部重绘，不是 Metal/Vulkan/OpenGL 硬件 GPU 光栅化。

@@ -77,7 +77,7 @@ impl Dict {
         while i < d.len() {
             let b = d[i];
             match b {
-                0..=21 => {
+                0..=27 => {
                     i += 1;
                     let mut op = b as usize;
                     if b == 12 {
@@ -290,6 +290,9 @@ impl CffFont {
             default_w: privd.default_w,
             depth: 0,
             done: false,
+            cff2: false,
+            vsindex: 0,
+            var: None,
         };
         it.run();
         it.finish_ring();
@@ -302,6 +305,194 @@ impl CffFont {
         } else {
             1000.0
         }
+    }
+
+    pub fn num_glyphs(&self) -> usize {
+        self.charstrings.len()
+    }
+}
+
+/// 读 CFF2 的 INDEX（count 为 u32）。
+fn read_index_cff2(d: &[u8], pos: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    let count = u32at(d, pos) as usize;
+    if count == 0 {
+        return Some((Vec::new(), pos + 4));
+    }
+    if count > 100_000 {
+        return None;
+    }
+    let off_size = u8at(d, pos + 4) as usize;
+    if off_size == 0 || off_size > 4 {
+        return None;
+    }
+    let off_base = pos + 5;
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let p = off_base + i * off_size;
+        let mut v = 0usize;
+        for k in 0..off_size {
+            v = (v << 8) | u8at(d, p + k) as usize;
+        }
+        offsets.push(v);
+    }
+    let data_base = off_base + (count + 1) * off_size - 1;
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let a = data_base + offsets[i];
+        let b = data_base + offsets[i + 1];
+        if b < a || b > d.len() {
+            return None;
+        }
+        items.push((a, b));
+    }
+    Some((items, data_base + offsets[count]))
+}
+
+/// CFF2（OpenType 变体轮廓）字体：结构同 CFF1 但 INDEX 用 u32 计数、没有宽度、
+/// 字形轮廓可通过 `blend`/`vsindex` 随轴坐标变化。
+#[derive(Clone)]
+pub struct Cff2Font {
+    data: std::sync::Arc<Vec<u8>>,
+    charstrings: Vec<(usize, usize)>,
+    gsubrs: Vec<(usize, usize)>,
+    fds: Vec<Priv>,
+    fd_select: Vec<u8>,
+    /// CFF2 的 VariationStore（ItemVariationStore + 每 vsindex 的 region 列表已在 VarData 里）
+    vstore: Option<crate::varfont::ItemVarStore>,
+}
+
+impl Cff2Font {
+    pub fn parse(data: &[u8]) -> Option<Cff2Font> {
+        if data.len() < 5 || u8at(data, 0) != 2 {
+            return None;
+        }
+        let hdr_size = u8at(data, 2) as usize;
+        let top_len = u16at(data, 3) as usize;
+        if hdr_size + top_len > data.len() {
+            return None;
+        }
+        let top = Dict::parse(&data[hdr_size..hdr_size + top_len]);
+        let (gsubrs, _) = read_index_cff2(data, hdr_size + top_len)?;
+        let cs_off = *top.get(17)?.first()? as usize;
+        let (charstrings, _) = read_index_cff2(data, cs_off)?;
+
+        let mut cff = Cff2Font {
+            data: std::sync::Arc::new(data.to_vec()),
+            charstrings,
+            gsubrs,
+            fds: vec![Priv::default()],
+            fd_select: Vec::new(),
+            vstore: None,
+        };
+        let mut fds = Vec::new();
+        if let Some(&off) = top.get(1236).and_then(|v| v.first()) {
+            if let Some((items, _)) = read_index_cff2(data, off as usize) {
+                for (a, b) in items {
+                    let d = Dict::parse(&data[a..b]);
+                    fds.push(cff.priv_from_dict_cff2(&d));
+                }
+            }
+        }
+        if !fds.is_empty() {
+            cff.fds = fds;
+        }
+        if let Some(&off) = top.get(1237).and_then(|v| v.first()) {
+            cff.fd_select = cff.parse_fd_select(off as usize);
+        }
+        if let Some(&off) = top.get(24).and_then(|v| v.first()) {
+            if off as usize + 2 < data.len() {
+                cff.vstore = crate::varfont::ItemVarStore::parse(data, off as usize + 2);
+            }
+        }
+        Some(cff)
+    }
+
+    fn priv_from_dict_cff2(&self, d: &Dict) -> Priv {
+        let mut p = Priv::default();
+        if let Some(v) = d.get(18) {
+            if v.len() >= 2 {
+                let size = v[0] as usize;
+                let off = v[1] as usize;
+                if off + size <= self.data.len() {
+                    let pd = Dict::parse(&self.data[off..off + size]);
+                    if let Some(s) = pd.get(19).and_then(|v| v.first()) {
+                        if let Some((subrs, _)) = read_index_cff2(&self.data, off + *s as usize) {
+                            p.subrs = subrs;
+                        }
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    fn parse_fd_select(&self, off: usize) -> Vec<u8> {
+        let n = self.charstrings.len();
+        let fmt = u8at(&self.data, off);
+        let mut out = vec![0u8; n];
+        match fmt {
+            0 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = u8at(&self.data, off + 1 + i);
+                }
+            }
+            3 => {
+                let nranges = u16at(&self.data, off + 1) as usize;
+                for i in 0..nranges {
+                    let p = off + 3 + i * 3;
+                    let first = u16at(&self.data, p) as usize;
+                    let fd = u8at(&self.data, p + 2);
+                    let next = if i + 1 < nranges {
+                        u16at(&self.data, off + 3 + (i + 1) * 3) as usize
+                    } else {
+                        n
+                    };
+                    for g in first..next.min(n) {
+                        out[g] = fd;
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// 在给定归一化轴坐标下的字形轮廓（charstring 单位）。
+    pub fn rings_at(&self, gid: u16, coords: &[f32]) -> Vec<Vec<(f32, f32)>> {
+        let gid = gid as usize;
+        let Some(&(a, b)) = self.charstrings.get(gid) else {
+            return Vec::new();
+        };
+        let fd = self.fd_select.get(gid).copied().unwrap_or(0) as usize;
+        let privd = self.fds.get(fd).cloned().unwrap_or_default();
+        let var = self.vstore.as_ref().map(|st| crate::varfont::Cff2Var {
+            store: st.clone(),
+            coords: coords.to_vec(),
+        });
+        let mut it = Interp {
+            prog: &self.data[a..b],
+            pos: 0,
+            gsubrs: &self.gsubrs,
+            lsubrs: &privd.subrs,
+            data: &self.data,
+            stack: Vec::new(),
+            x: 0.0,
+            y: 0.0,
+            rings: Vec::new(),
+            cur: Vec::new(),
+            stems: 0,
+            width_done: true,
+            nominal: 0.0,
+            default_w: 0.0,
+            depth: 0,
+            done: false,
+            cff2: true,
+            vsindex: 0,
+            var: var.as_ref(),
+        };
+        it.run();
+        it.finish_ring();
+        it.rings
     }
 
     pub fn num_glyphs(&self) -> usize {
@@ -326,6 +517,10 @@ struct Interp<'a> {
     default_w: f32,
     depth: u32,
     done: bool,
+    /// CFF2 模式：不处理宽度、endchar 可省略
+    cff2: bool,
+    vsindex: usize,
+    var: Option<&'a crate::varfont::Cff2Var>,
 }
 
 impl<'a> Interp<'a> {
@@ -381,7 +576,7 @@ impl<'a> Interp<'a> {
     }
 
     fn take_width(&mut self, expected_even: bool) {
-        if self.width_done {
+        if self.width_done || self.cff2 {
             return;
         }
         self.width_done = true;
@@ -393,7 +588,7 @@ impl<'a> Interp<'a> {
     }
 
     fn take_width_count(&mut self, n: usize) {
-        if self.width_done {
+        if self.width_done || self.cff2 {
             return;
         }
         self.width_done = true;
@@ -401,6 +596,37 @@ impl<'a> Interp<'a> {
             let w = self.stack.remove(0) + self.nominal;
             let _ = w;
         }
+    }
+
+    /// CFF2 `blend`：栈底→顶依次为 n 个默认值、n 组每组 k 个 delta、n。
+    fn blend(&mut self) {
+        let n = self.stack.pop().unwrap_or(0.0) as i32;
+        if n <= 0 {
+            return;
+        }
+        let n = n as usize;
+        let Some(var) = self.var else {
+            self.stack.clear();
+            return;
+        };
+        let scalars = var.scalars_for(self.vsindex);
+        let k = scalars.len();
+        let need = n + n * k;
+        if n > 256 || self.stack.len() < need {
+            self.stack.clear();
+            return;
+        }
+        let start = self.stack.len() - need;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut v = self.stack[start + i];
+            for j in 0..k {
+                v += self.stack[start + n + i * k + j] * scalars[j];
+            }
+            out.push(v);
+        }
+        self.stack.truncate(start);
+        self.stack.extend(out);
     }
 
     fn run(&mut self) {
@@ -587,6 +813,16 @@ impl<'a> Interp<'a> {
                         horiz_first = !horiz_first;
                     }
                 }
+                15 => {
+                    // vsindex
+                    if let Some(v) = self.stack.pop() {
+                        self.vsindex = v.max(0.0) as usize;
+                    }
+                }
+                16 => {
+                    // blend
+                    self.blend();
+                }
                 10 | 29 => {
                     let (subrs, base) = if b == 10 {
                         (self.lsubrs, 10)
@@ -640,6 +876,9 @@ impl<'a> Interp<'a> {
             default_w: self.default_w,
             depth: self.depth + 1,
             done: false,
+            cff2: self.cff2,
+            vsindex: self.vsindex,
+            var: self.var,
         };
         it.run();
         self.stack = it.stack;
@@ -649,6 +888,7 @@ impl<'a> Interp<'a> {
         self.cur = it.cur;
         self.stems = it.stems;
         self.width_done = it.width_done;
+        self.vsindex = it.vsindex;
         self.depth = it.depth - 1;
         self.pos = save_pos;
         let _ = sub;

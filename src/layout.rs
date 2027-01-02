@@ -1993,11 +1993,11 @@ fn finish_line(
                     if new_len == 0 {
                         cur.pop();
                     } else {
-                        let adv = fonts.text_width(
+                        let adv = fonts.text_width_w(
                             last.style.family,
                             last.style.font_size,
                             &t.clone()[new_len..],
-                            last.style.is_bold(),
+                            last.style.font_weight,
                             last.style.font_style == FontStyle::Italic,
                         );
                         last.width -= adv;
@@ -2200,11 +2200,11 @@ fn layout_lines(
                 cur_w = indent;
                 continue;
             }
-            let width = ctx.fonts.text_width(
+            let width = ctx.fonts.text_width_w(
                 item.style.family,
                 item.style.font_size,
                 &w,
-                item.style.is_bold(),
+                item.style.font_weight,
                 item.style.font_style == FontStyle::Italic,
             );
             if cur_w + width > indent + line_avail + 0.5 && !cur.is_empty() && w != " " {
@@ -2463,7 +2463,7 @@ fn max_content_width(b: &LayoutBox, ctx: &mut LayoutCtx) -> f32 {
         Kind::Text => {
             let s = &b.style;
             ctx.fonts
-                .text_width(s.family, s.font_size, &b.text, s.is_bold(), s.font_style == FontStyle::Italic)
+                .text_width_w(s.family, s.font_size, &b.text, s.font_weight, s.font_style == FontStyle::Italic)
                 + extra
         }
         Kind::Image => b
@@ -2539,20 +2539,20 @@ fn min_content_width(b: &LayoutBox, ctx: &mut LayoutCtx) -> f32 {
             let s = &b.style;
             let mut w = 0.0f32;
             for word in b.text.split_whitespace() {
-                w = w.max(ctx.fonts.text_width(
+                w = w.max(ctx.fonts.text_width_w(
                     s.family,
                     s.font_size,
                     word,
-                    s.is_bold(),
+                    s.font_weight,
                     s.font_style == FontStyle::Italic,
                 ));
             }
             if w <= 0.0 {
-                w = ctx.fonts.text_width(
+                w = ctx.fonts.text_width_w(
                     s.family,
                     s.font_size,
                     &b.text,
-                    s.is_bold(),
+                    s.font_weight,
                     s.font_style == FontStyle::Italic,
                 );
             }
