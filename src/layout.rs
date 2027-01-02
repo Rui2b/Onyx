@@ -218,6 +218,21 @@ impl LayoutBox {
                 }
             }
         }
+        if tag == "audio" || tag == "video" {
+            // P2：媒体元素由引擎绘制原生控制条（video 可叠加 poster 封面），点击由会话层切换播放
+            let uid = doc.attr(id, "data-prism-media-uid").unwrap_or("");
+            let poster = images.get(&id).cloned();
+            let frame = crate::media::render_frame(uid, poster.as_deref());
+            let attr = |name: &str| {
+                doc.attr(id, name)
+                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+            };
+            let mut b = empty_box(Kind::Image, style, Some(id));
+            b.image = Some(std::rc::Rc::new(frame));
+            b.attr_w = attr("width").or_else(|| if tag == "audio" { Some(300.0) } else { Some(320.0) });
+            b.attr_h = attr("height").or_else(|| if tag == "audio" { Some(36.0) } else { Some(180.0) });
+            return Some(b);
+        }
         if tag == "img" || tag == "iframe" {
             let bmp = images.get(&id).cloned();
             let attr = |name: &str| {

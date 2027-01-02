@@ -68,6 +68,10 @@ struct Tab {
     hpos: usize,
     /// 页面加载完成的时刻：动画图片按「现在 - loaded_at」挑帧
     loaded_at: Instant,
+    /// P2：后台标签休眠状态（休眠时 page 换成空白页，释放 DOM/JS/图片）
+    sleeping: bool,
+    /// 最近一次成为活动标签/被操作的时刻（用于休眠判定）
+    last_active: Instant,
 }
 
 impl Tab {
@@ -80,12 +84,18 @@ impl Tab {
             hist: vec![target.to_string()],
             hpos: 0,
             loaded_at: Instant::now(),
+            sleeping: false,
+            last_active: Instant::now(),
         })
     }
 
     /// 只换页面，不动历史（后退/前进用）
     fn swap(&mut self, target: String, o: &Opts) -> Result<(), String> {
         let page = load_page(&target, o)?;
+        let old_uids = page_media_uids(&self.page);
+        if !old_uids.is_empty() {
+            crate::media::release_page(&old_uids);
+        }
         self.page = page;
         self.target = target;
         self.scroll = 0.0;
@@ -498,10 +508,11 @@ enum ChromeBtn {
     Find,
     Save,
     Downloads,
+    Private,
     Menu,
 }
 
-fn toolbar_button_rects(w: f32) -> [(ChromeBtn, Rect); 9] {
+fn toolbar_button_rects(w: f32) -> [(ChromeBtn, Rect); 10] {
     let y = TAB_STRIP_H + 4.0;
     let bw = 30.0;
     let bh = 28.0;
@@ -510,10 +521,11 @@ fn toolbar_button_rects(w: f32) -> [(ChromeBtn, Rect); 9] {
         (ChromeBtn::Forward, rect(38.0, y, bw, bh)),
         (ChromeBtn::Reload, rect(72.0, y, bw, bh)),
         (ChromeBtn::Home, rect(106.0, y, bw, bh)),
-        (ChromeBtn::Bookmark, rect(w - SB_W - 170.0, y, bw, bh)),
-        (ChromeBtn::Find, rect(w - SB_W - 136.0, y, bw, bh)),
-        (ChromeBtn::Save, rect(w - SB_W - 102.0, y, bw, bh)),
-        (ChromeBtn::Downloads, rect(w - SB_W - 68.0, y, bw, bh)),
+        (ChromeBtn::Bookmark, rect(w - SB_W - 204.0, y, bw, bh)),
+        (ChromeBtn::Find, rect(w - SB_W - 170.0, y, bw, bh)),
+        (ChromeBtn::Save, rect(w - SB_W - 136.0, y, bw, bh)),
+        (ChromeBtn::Downloads, rect(w - SB_W - 102.0, y, bw, bh)),
+        (ChromeBtn::Private, rect(w - SB_W - 68.0, y, bw, bh)),
         (ChromeBtn::Menu, rect(w - SB_W - 34.0, y, bw, bh)),
     ]
 }
@@ -527,7 +539,7 @@ fn chrome_button_at(w: f32, mx: f32, my: f32) -> Option<ChromeBtn> {
 
 fn addr_rect(w: f32) -> Rect {
     let x = 140.0;
-    let right = w - SB_W - 174.0;
+    let right = w - SB_W - 208.0;
     Rect { x, y: TAB_STRIP_H + 4.0, w: (right - x).max(60.0), h: 28.0 }
 }
 
@@ -543,7 +555,7 @@ fn hit_rect(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
 }
 
-const MENU_ITEMS: [&str; 7] = ["新标签页", "书签管理", "页面查找", "设置", "保存页面", "下载列表", "刷新页面"];
+const MENU_ITEMS: [&str; 11] = ["新标签页", "书签管理", "密码管理", "扩展管理", "页面查找", "设置", "保存页面", "下载列表", "刷新页面", "无痕模式", "无障碍树"];
 
 fn menu_rect(w: f32) -> Rect {
     rect(w - SB_W - 212.0, TAB_H + 4.0, 208.0, MENU_ITEMS.len() as f32 * 30.0 + 8.0)
@@ -684,6 +696,17 @@ fn draw_chrome_icon(p: &mut crate::paint::Painter, btn: ChromeBtn, r: Rect, c: C
             icon_arc(p, cx - 1.5, cy - 1.5, rr, 0.0, std::f32::consts::TAU - 0.35, th, c);
             icon_line(p, cx + 1.9, cy + 1.9, cx + 6.6, cy + 6.6, th + 0.3, c);
         }
+        ChromeBtn::Private => {
+            // 无痕图标：帽檐 + 礼帽 + 眼镜
+            icon_line(p, cx - 8.0, cy - 1.0, cx + 8.0, cy - 1.0, th, c);
+            icon_line(p, cx - 5.0, cy - 1.0, cx - 4.0, cy - 6.5, th, c);
+            icon_line(p, cx + 5.0, cy - 1.0, cx + 4.0, cy - 6.5, th, c);
+            icon_line(p, cx - 4.0, cy - 6.5, cx + 4.0, cy - 6.5, th, c);
+            // 眼镜
+            icon_arc(p, cx - 3.4, cy + 2.2, 2.5, 0.0, std::f32::consts::TAU, th * 0.85, c);
+            icon_arc(p, cx + 3.4, cy + 2.2, 2.5, 0.0, std::f32::consts::TAU, th * 0.85, c);
+            icon_line(p, cx - 1.0, cy + 2.0, cx + 1.0, cy + 2.0, th * 0.8, c);
+        }
         ChromeBtn::Menu => {
             for dy in [-4.5f32, 0.0, 4.5] {
                 icon_line(p, cx - 6.0, cy + dy, cx + 6.0, cy + dy, th, c);
@@ -704,6 +727,26 @@ fn draw_tab_plus(p: &mut crate::paint::Painter, r: Rect, c: Color) {
     let cy = r.y + r.h / 2.0;
     icon_line(p, cx - 5.0, cy, cx + 5.0, cy, 1.8, c);
     icon_line(p, cx, cy - 5.0, cx, cy + 5.0, 1.8, c);
+}
+
+/// 把无障碍树压平成「缩进 + 角色 + 名称/值/状态」文本行，用于面板展示。
+fn flatten_a11y(node: &crate::a11y::A11yNode, depth: usize, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit { return; }
+    let mut line = format!("{}{}", "  ".repeat(depth.min(6)), node.role);
+    if !node.name.is_empty() {
+        let nm: String = node.name.chars().take(48).collect();
+        line.push_str(&format!(" \"{}\"", nm.replace('\n', " ")));
+    }
+    if !node.value.is_empty() {
+        line.push_str(&format!(" = {}", node.value.chars().take(24).collect::<String>()));
+    }
+    if let Some(c) = node.checked { line.push_str(if c { " [x]" } else { " [ ]" }); }
+    if node.disabled { line.push_str(" (disabled)"); }
+    if let Some(l) = node.level { line.push_str(&format!(" h{l}")); }
+    out.push(line);
+    for c in &node.children {
+        flatten_a11y(c, depth + 1, out, limit);
+    }
 }
 
 /// 滑块高度：文档越长滑块越短，最少 26px
@@ -801,6 +844,43 @@ pub struct Session {
     last_saved_scroll: f32,
     /// 最近关闭的标签（Ctrl+Shift+T 重开）
     closed_tabs: Vec<String>,
+    // ---- P2 ----
+    /// 密码管理面板
+    show_passwords: bool,
+    passwords: Vec<crate::passwords::Credential>,
+    /// 扩展管理面板
+    show_extensions: bool,
+    extensions: Vec<crate::extensions::Extension>,
+    /// 无障碍树面板
+    show_a11y: bool,
+    /// 键盘无障碍焦点（Tab 循环链接/按钮/输入框，Enter 激活）
+    a11y_focus: Option<NodeId>,
+    /// 无痕/隐私模式镜像（与 net::is_private_mode 同步）
+    private_mode: bool,
+    /// 合成器缓存：上一次页面位图（不含 chrome/overlay），仅 chrome-only 重绘时复用
+    page_cache: Option<Bitmap>,
+    page_cache_tab: usize,
+    page_cache_scroll: f32,
+    /// 标记下一帧只重画 chrome/overlay，复用页面位图（局部重绘）
+    chrome_only: bool,
+    /// 合成器统计
+    comp_hits: u64,
+    comp_partials: u64,
+    comp_misses: u64,
+}
+
+/// 收集页面里所有音视频元素的媒体 uid（离开页面/关标签时释放，避免后台继续播放）。
+fn page_media_uids(page: &Page) -> Vec<String> {
+    let doc = &page.doc;
+    let mut v = Vec::new();
+    for tag in ["audio", "video"] {
+        for id in crate::elements_with_tag(doc, tag) {
+            if let Some(u) = doc.attr(id, "data-prism-media-uid") {
+                v.push(u.to_string());
+            }
+        }
+    }
+    v
 }
 
 fn dom_path_to(doc: &crate::dom::Doc, node: NodeId) -> Vec<NodeId> {
@@ -914,10 +994,11 @@ impl Session {
         let w = o.width.max(320.0);
         let h = o.height.max(240.0);
         let mut tabs = Vec::new();
-        tabs.push(Tab { target: target.clone(), page, scroll: o.scroll, hist: Vec::new(), hpos: 0, loaded_at: Instant::now() });
+        tabs.push(Tab { target: target.clone(), page, scroll: o.scroll, hist: Vec::new(), hpos: 0, loaded_at: Instant::now(), sleeping: false, last_active: Instant::now() });
         let mut restored_active = 0usize;
-        // 从内置起始页启动时恢复上次会话的标签页
-        if target.ends_with("prism-start.html") || target == "prism://start" {
+        let private_mode = crate::net::is_private_mode();
+        // 从内置起始页启动时恢复上次会话的标签页（无痕模式跳过）
+        if !private_mode && (target.ends_with("prism-start.html") || target == "prism://start") {
             if let Some(saved) = read_session_file() {
                 let mut restored: Vec<Tab> = Vec::new();
                 for (url, scroll) in &saved.tabs {
@@ -981,11 +1062,30 @@ impl Session {
             session_dirty: false,
             last_saved_scroll: init_scroll,
             closed_tabs: Vec::new(),
+            show_passwords: false,
+            passwords: crate::passwords::load_all(),
+            show_extensions: false,
+            extensions: crate::extensions::discover(),
+            show_a11y: false,
+            a11y_focus: None,
+            private_mode,
+            page_cache: None,
+            page_cache_tab: 0,
+            page_cache_scroll: 0.0,
+            chrome_only: false,
+            comp_hits: 0,
+            comp_partials: 0,
+            comp_misses: 0,
         }
     }
 
     /// 把当前所有标签页的地址与滚动位置写入 ~/.prism-session.json
     fn save_session_state(&mut self) {
+        // 无痕模式不落盘会话（不写 ~/.prism-session.json）
+        if self.private_mode {
+            self.session_dirty = false;
+            return;
+        }
         let mut items: Vec<(String, f32)> = Vec::new();
         for t in &self.tabs {
             if is_persistable_target(&t.target) {
@@ -1020,7 +1120,164 @@ impl Session {
     }
 
     fn mark_session_dirty(&mut self) {
-        self.session_dirty = true;
+        if !self.private_mode {
+            self.session_dirty = true;
+        }
+    }
+
+    /// P2 合成器：下一帧只重画 chrome/overlay，复用缓存的页面位图。
+    fn mark_chrome_only(&mut self) {
+        self.dirty = true;
+        self.chrome_only = true;
+    }
+
+    fn sleep_threshold_ms() -> u128 {
+        std::env::var("PRISM_SLEEP_MS")
+            .ok()
+            .and_then(|v| v.parse::<u128>().ok())
+            .unwrap_or(30_000)
+    }
+
+    /// P2 后台标签休眠：释放页面 DOM/JS/图片，只保留地址、历史与滚动位置。
+    fn sleep_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active || self.tabs[idx].sleeping {
+            return;
+        }
+        let uids: Vec<String> = {
+            let doc = &self.tabs[idx].page.doc;
+            let mut v = Vec::new();
+            for tag in ["audio", "video"] {
+                for id in crate::elements_with_tag(doc, tag) {
+                    if let Some(u) = doc.attr(id, "data-prism-media-uid") {
+                        v.push(u.to_string());
+                    }
+                }
+            }
+            v
+        };
+        if !uids.is_empty() {
+            crate::media::release_page(&uids);
+        }
+        self.tabs[idx].page = Page::blank();
+        self.tabs[idx].sleeping = true;
+    }
+
+    /// P2 唤醒休眠标签：按原地址重新加载，恢复滚动位置与历史栈。
+    fn wake_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || !self.tabs[idx].sleeping {
+            return;
+        }
+        let target = self.tabs[idx].target.clone();
+        let scroll = self.tabs[idx].scroll;
+        let hist = self.tabs[idx].hist.clone();
+        let hpos = self.tabs[idx].hpos;
+        let o = self.o.clone();
+        match Tab::open(&target, &o) {
+            Ok(mut nt) => {
+                nt.scroll = scroll;
+                if !hist.is_empty() {
+                    nt.hist = hist;
+                    nt.hpos = hpos;
+                }
+                nt.sleeping = false;
+                nt.last_active = Instant::now();
+                self.tabs[idx] = nt;
+            }
+            Err(e) => {
+                self.tabs[idx].sleeping = false;
+                self.notice(format!("唤醒标签失败: {e}"));
+            }
+        }
+    }
+
+    /// 切换活动标签（含唤醒休眠标签、刷新最近活动时间）
+    fn set_active_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active = idx;
+        self.wake_tab(idx);
+        self.tabs[idx].last_active = Instant::now();
+        self.addr = addr_label(&self.tabs[idx].target);
+        self.field_focus = None;
+        self.page_sel = None;
+        self.a11y_focus = None;
+        self.find_matches.clear();
+        self.find_idx = 0;
+        self.mark_session_dirty();
+        self.dirty = true;
+    }
+
+    /// P2 无痕模式开关：切到无痕时清 Cookie/本地存储并重载当前页（不恢复会话、不保存密码）。
+    fn toggle_private_mode(&mut self) -> Result<(), String> {
+        let on = !self.private_mode;
+        self.private_mode = on;
+        crate::net::set_private_mode(on);
+        if on {
+            self.session_dirty = false;
+            self.notice("已开启无痕模式：不保存 Cookie / 历史会话 / 密码 / localStorage".into());
+        } else {
+            self.notice("已关闭无痕模式".into());
+        }
+        // 重载当前页，让 JS storage / Cookie 罐按新模式重新初始化
+        self.reload_tab();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// P2 无障碍：Tab / Enter 激活当前 a11y 焦点
+    fn activate_a11y_node(&mut self, node: NodeId) -> Result<(), String> {
+        let tag = self.tabs[self.active].page.doc.tag(node).unwrap_or("").to_string();
+        match tag.as_str() {
+            "input" => {
+                let ty = self.tabs[self.active].page.doc.attr(node, "type").unwrap_or("text").to_ascii_lowercase();
+                match ty.as_str() {
+                    "submit" | "image" => { self.perform_submit(node)?; }
+                    "checkbox" | "radio" => {
+                        let checked = self.tabs[self.active].page.doc.attr(node, "checked").is_some();
+                        if checked { self.tabs[self.active].page.doc.remove_attr(node, "checked"); }
+                        else { self.tabs[self.active].page.doc.set_attr(node, "checked", "true"); }
+                        self.dispatch_event(node, "input", Vec::new());
+                        self.dispatch_event(node, "change", Vec::new());
+                    }
+                    "button" => { self.dispatch_event(node, "click", Vec::new()); }
+                    _ => { self.focus_field(node); }
+                }
+            }
+            "textarea" => { self.focus_field(node); }
+            "select" => {
+                self.dispatch_event(node, "click", Vec::new());
+            }
+            "button" => {
+                if crate::is_submit_control(&self.tabs[self.active].page.doc, node) {
+                    self.perform_submit(node)?;
+                } else {
+                    self.dispatch_event(node, "click", Vec::new());
+                }
+            }
+            "a" | "area" => {
+                if let Some(href) = self.tabs[self.active].page.doc.attr(node, "href").map(|s| s.to_string()) {
+                    let tab = &self.tabs[self.active];
+                    let link = if href.starts_with("http://") || href.starts_with("https://") {
+                        href
+                    } else if let Some(base) = &tab.page.base_url {
+                        base.resolve(&href).map(|u| u.display()).unwrap_or(href)
+                    } else if let Some(dir) = &tab.page.base_dir {
+                        dir.join(&href).to_string_lossy().to_string()
+                    } else { href };
+                    self.open_url(link.clone());
+                    self.notice(format!("导航 → {link}"));
+                }
+            }
+            "audio" | "video" => {
+                if let Some(uid) = self.tabs[self.active].page.doc.attr(node, "data-prism-media-uid").map(|s| s.to_string()) {
+                    crate::media::toggle(&uid);
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     /// 输入法组字内容（空串 = 组字结束）。只影响地址栏显示，不进 addr。
@@ -1641,16 +1898,43 @@ impl Session {
             1 => {
                 self.show_bookmarks = true;
                 self.bookmarks = read_bookmarks();
+                self.show_passwords = false;
+                self.show_extensions = false;
+                self.show_a11y = false;
             }
             2 => {
+                self.show_passwords = true;
+                self.show_bookmarks = false;
+                self.show_extensions = false;
+                self.show_a11y = false;
+                self.show_settings = false;
+                self.passwords = crate::passwords::load_all();
+            }
+            3 => {
+                self.show_extensions = true;
+                self.show_bookmarks = false;
+                self.show_passwords = false;
+                self.show_a11y = false;
+                self.show_settings = false;
+                self.extensions = crate::extensions::discover();
+            }
+            4 => {
                 self.find_open = true;
                 self.find_focus = true;
                 self.editing = false;
             }
-            3 => self.show_settings = true,
-            4 => self.perform_chrome(ChromeBtn::Save)?,
-            5 => self.show_downloads = !self.show_downloads,
-            6 => self.reload_tab(),
+            5 => self.show_settings = true,
+            6 => self.perform_chrome(ChromeBtn::Save)?,
+            7 => self.show_downloads = !self.show_downloads,
+            8 => self.reload_tab(),
+            9 => self.toggle_private_mode()?,
+            10 => {
+                self.show_a11y = !self.show_a11y;
+                self.show_bookmarks = false;
+                self.show_passwords = false;
+                self.show_extensions = false;
+                self.show_settings = false;
+            }
             _ => {}
         }
         self.dirty = true;
@@ -1658,6 +1942,21 @@ impl Session {
     }
 
     fn perform_submit(&mut self, control: NodeId) -> Result<(), String> {
+        // P2：提交登录表单前保存用户名/密码（无痕模式下 save_credential 自动跳过）
+        {
+            let doc = &self.tabs[self.active].page.doc;
+            let host = self.tabs[self.active].page.base_url.as_ref().map(|u| u.host.clone())
+                .or_else(|| {
+                    // 本地页面没有 host，用当前地址兜底
+                    Some(self.tabs[self.active].target.clone())
+                })
+                .unwrap_or_default();
+            if let Some((user, pass)) = crate::passwords::credentials_from_form(doc, control) {
+                if crate::passwords::save_credential(&host, &user, &pass) {
+                    self.notice("已保存登录密码（无痕模式下不保存）".into());
+                }
+            }
+        }
         // 先派发 submit 事件（可 preventDefault 阻止导航）
         let form = {
             let doc = &self.tabs[self.active].page.doc;
@@ -1710,14 +2009,8 @@ impl Session {
                 let idx = ((mx - 4.0) / tw) as usize;
                 if idx != self.active && idx < self.tabs.len() {
                     self.blur_field();
-                    self.active = idx;
-                    self.addr = addr_label(&self.tabs[self.active].target);
-                    self.field_focus = None;
-                    self.page_sel = None;
-                    self.find_matches.clear();
-                    self.find_idx = 0;
-                    self.mark_session_dirty();
-                    self.dirty = true;
+                    self.tabs[self.active].last_active = Instant::now();
+                    self.set_active_tab(idx);
                 }
             }
             return Ok(());
@@ -1784,6 +2077,71 @@ impl Session {
             } else {
                 self.show_bookmarks = false;
                 self.dirty = true;
+            }
+        }
+        if self.show_passwords {
+            let panel = bookmark_panel_rect(self.w, self.h);
+            if hit_rect(panel, mx, my) {
+                if hit_rect(bookmark_close_rect(panel), mx, my) {
+                    self.show_passwords = false;
+                    self.mark_chrome_only();
+                    return Ok(());
+                }
+                let max_rows = ((panel.h - 52.0) / 28.0).floor().max(1.0) as usize;
+                let list = self.passwords.clone();
+                for (i, c) in list.iter().take(max_rows).enumerate() {
+                    if hit_rect(bookmark_delete_rect(panel, i), mx, my) {
+                        crate::passwords::delete_credential(&c.host, &c.username);
+                        self.passwords = crate::passwords::load_all();
+                        self.notice(format!("已删除 {} 的密码", c.host));
+                        self.mark_chrome_only();
+                        return Ok(());
+                    }
+                }
+                return Ok(());
+            } else {
+                self.show_passwords = false;
+                self.mark_chrome_only();
+            }
+        }
+        if self.show_extensions {
+            let panel = bookmark_panel_rect(self.w, self.h);
+            if hit_rect(panel, mx, my) {
+                if hit_rect(bookmark_close_rect(panel), mx, my) {
+                    self.show_extensions = false;
+                    self.mark_chrome_only();
+                    return Ok(());
+                }
+                let max_rows = ((panel.h - 52.0) / 28.0).floor().max(1.0) as usize;
+                let exts = self.extensions.clone();
+                for (i, e) in exts.iter().take(max_rows).enumerate() {
+                    let row = bookmark_row_rect(panel, i);
+                    if hit_rect(row, mx, my) {
+                        crate::extensions::set_enabled(&e.id, !e.enabled);
+                        self.extensions = crate::extensions::discover();
+                        self.notice(format!("扩展 {} 已{}（刷新页面后生效）", e.name, if e.enabled { "禁用" } else { "启用" }));
+                        self.mark_chrome_only();
+                        return Ok(());
+                    }
+                }
+                return Ok(());
+            } else {
+                self.show_extensions = false;
+                self.mark_chrome_only();
+            }
+        }
+        if self.show_a11y {
+            let panel = bookmark_panel_rect(self.w, self.h);
+            if hit_rect(panel, mx, my) {
+                if hit_rect(bookmark_close_rect(panel), mx, my) {
+                    self.show_a11y = false;
+                    self.mark_chrome_only();
+                    return Ok(());
+                }
+                return Ok(());
+            } else {
+                self.show_a11y = false;
+                self.mark_chrome_only();
             }
         }
         if self.show_settings {
@@ -1869,6 +2227,7 @@ impl Session {
             return Ok(());
         }
         // 页面点击：先看是不是表单控件 / 链接，其余交给 JS 和文本选区
+        self.a11y_focus = None;
         let px = mx;
         let py = my - TAB_H + self.tabs[self.active].scroll;
         let (vw, vh) = ((self.w - SB_W).max(120.0), (self.h - TAB_H).max(80.0));
@@ -1894,6 +2253,14 @@ impl Session {
         let tag = self.tabs[self.active].page.doc.tag(target).unwrap_or("?").to_string();
         let ty = self.tabs[self.active].page.doc.attr(target, "type").unwrap_or("text").to_ascii_lowercase();
         if ty == "hidden" {
+            return Ok(());
+        }
+        if tag == "audio" || tag == "video" {
+            if let Some(uid) = self.tabs[self.active].page.doc.attr(target, "data-prism-media-uid").map(|s| s.to_string()) {
+                crate::media::toggle(&uid);
+                self.notice(format!("媒体：{}", if crate::media::info(&uid).map(|i| i.playing).unwrap_or(false) { "播放中" } else { "已暂停" }));
+                self.dirty = true;
+            }
             return Ok(());
         }
         // 先派发 click 事件（页面脚本可 preventDefault）
@@ -2030,6 +2397,7 @@ impl Session {
             Ok(t) => {
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
+                self.tabs[self.active].last_active = Instant::now();
                 self.mark_session_dirty();
                 self.dirty = true;
                 Ok(())
@@ -2047,6 +2415,10 @@ impl Session {
             return;
         }
         let removed = self.tabs.remove(idx);
+        let uids = page_media_uids(&removed.page);
+        if !uids.is_empty() {
+            crate::media::release_page(&uids);
+        }
         if is_persistable_target(&removed.target) {
             self.closed_tabs.push(removed.target.clone());
             if self.closed_tabs.len() > 16 { self.closed_tabs.remove(0); }
@@ -2060,6 +2432,10 @@ impl Session {
             self.active -= 1;
         } else if idx == self.active {
             self.active = self.active.min(self.tabs.len() - 1);
+            self.wake_tab(self.active);
+        }
+        if self.active < self.tabs.len() {
+            self.tabs[self.active].last_active = Instant::now();
         }
         self.dirty = true;
     }
@@ -2139,8 +2515,11 @@ impl Session {
                     self.bookmarks = read_bookmarks();
                     self.show_menu = false;
                     self.show_settings = false;
+                    self.show_passwords = false;
+                    self.show_extensions = false;
+                    self.show_a11y = false;
                 }
-                self.dirty = true;
+                self.mark_chrome_only();
             }
             ChromeBtn::Find => {
                 self.find_open = !self.find_open;
@@ -2153,11 +2532,17 @@ impl Session {
                 }
                 self.dirty = true;
             }
+            ChromeBtn::Private => {
+                self.toggle_private_mode()?;
+            }
             ChromeBtn::Menu => {
                 self.show_menu = !self.show_menu;
                 self.show_bookmarks = false;
                 self.show_settings = false;
-                self.dirty = true;
+                self.show_passwords = false;
+                self.show_extensions = false;
+                self.show_a11y = false;
+                self.mark_chrome_only();
             }
         }
         Ok(())
@@ -2195,7 +2580,7 @@ impl Session {
                     self.addr.clear();
                     self.find_focus = false;
                     self.page_sel = None;
-                    self.dirty = true;
+                    self.mark_chrome_only();
                     return Ok(());
                 }
                 Key::Char('f') => {
@@ -2257,26 +2642,17 @@ impl Session {
                 }
                 Key::Tab => {
                     let n = self.tabs.len();
-                    self.active = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
-                    self.field_focus = None;
-                    self.page_sel = None;
-                    self.addr = addr_label(&self.tabs[self.active].target);
-                    self.find_matches.clear();
-                    self.find_idx = 0;
-                    self.dirty = true;
+                    let next = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                    self.tabs[self.active].last_active = Instant::now();
+                    self.set_active_tab(next);
                     return Ok(());
                 }
                 Key::Char(c) if c >= '1' && c <= '9' => {
                     let idx = (c as u8 - b'1') as usize;
                     let idx = if idx == 8 { self.tabs.len() - 1 } else { idx };
                     if idx < self.tabs.len() {
-                        self.active = idx;
-                        self.field_focus = None;
-                        self.page_sel = None;
-                        self.addr = addr_label(&self.tabs[self.active].target);
-                        self.find_matches.clear();
-                        self.find_idx = 0;
-                        self.dirty = true;
+                        self.tabs[self.active].last_active = Instant::now();
+                        self.set_active_tab(idx);
                     }
                     return Ok(());
                 }
@@ -2384,8 +2760,9 @@ impl Session {
             self.dirty = true;
             return Ok(());
         }
-        // ---- 地址栏编辑 ----
+        // ---- 地址栏编辑（输入字符只改 chrome，走合成器局部重绘） ----
         if self.editing {
+            let keep_partial = !matches!(key, Key::Enter);
             match key {
                 Key::Enter => {
                     let t = self.addr.trim().to_string();
@@ -2433,6 +2810,9 @@ impl Session {
                     self.dirty = true;
                 }
                 _ => {}
+            }
+            if keep_partial && self.editing {
+                self.chrome_only = true;
             }
             return Ok(());
         }
@@ -2532,6 +2912,44 @@ impl Session {
             }
             return Ok(());
         }
+        // ---- P2 无障碍键盘导航：Tab 在链接/按钮/输入框间移动焦点，Enter 激活 ----
+        if key == Key::Tab && !ctrl && !alt {
+            let nodes = crate::a11y::focusables(&self.tabs[self.active].page.doc);
+            if !nodes.is_empty() {
+                let cur = self.a11y_focus.and_then(|c| nodes.iter().position(|n| *n == c));
+                let next = match (cur, shift) {
+                    (Some(i), true) => (i + nodes.len() - 1) % nodes.len(),
+                    (Some(i), false) => (i + 1) % nodes.len(),
+                    (None, true) => nodes.len() - 1,
+                    (None, false) => 0,
+                };
+                self.a11y_focus = Some(nodes[next]);
+                self.blur_field();
+                self.page_sel = None;
+                let doc = &self.tabs[self.active].page.doc;
+                let role = crate::a11y::role_of(doc, nodes[next]);
+                let name = crate::a11y::accessible_name(doc, nodes[next]);
+                self.notice(format!("焦点：{role} {}", if name.is_empty() { "(无名称)".into() } else { name }));
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if key == Key::Enter {
+            if let Some(node) = self.a11y_focus {
+                if self.tabs[self.active].page.doc.is_element(node) {
+                    self.activate_a11y_node(node)?;
+                } else {
+                    self.a11y_focus = None;
+                }
+                return Ok(());
+            }
+        }
+        if key == Key::Esc {
+            if self.a11y_focus.take().is_some() {
+                self.dirty = true;
+                return Ok(());
+            }
+        }
         // ---- 页面浏览快捷键 ----
         let page = self.viewport * 0.9;
         match key {
@@ -2614,6 +3032,26 @@ impl Session {
     /// 每帧调用一次：推进 JS 定时器 + 判断 hover/光标动画是否需要继续重绘
     pub fn tick(&mut self) {
         let now = Instant::now();
+        // P2：后台标签休眠判定 + 活动标签唤醒
+        let thr = Self::sleep_threshold_ms();
+        let mut to_sleep: Vec<usize> = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            if i != self.active && !t.sleeping && t.last_active.elapsed().as_millis() >= thr {
+                to_sleep.push(i);
+            }
+        }
+        for i in to_sleep {
+            self.sleep_tab(i);
+        }
+        if self.active < self.tabs.len() && self.tabs[self.active].sleeping {
+            self.wake_tab(self.active);
+            self.dirty = true;
+        }
+        // P2：音视频播放推进 / 结束检测
+        let media_changed = crate::media::tick_all();
+        if media_changed && self.last_frame.elapsed().as_millis() >= 30 {
+            self.dirty = true;
+        }
         if self.last_session_save.elapsed().as_millis() >= 800 {
             let scroll_now = self.tabs[self.active].scroll;
             if self.session_dirty || (scroll_now - self.last_saved_scroll).abs() > 1.0 {
@@ -2655,62 +3093,96 @@ impl Session {
         if !self.dirty {
             return Ok(());
         }
-        if self.tabs[self.active].page.refresh_styles() {
-            self.last_root = None;
-        }
         let (w, h) = (self.w, self.h);
         let vw = (w - SB_W).max(120.0);
         let vh = (h - TAB_H).max(80.0);
         self.viewport = vh;
-        let mut popts = self.o.clone();
-        popts.width = vw;
-        popts.height = vh;
-        popts.base_url = self.tabs[self.active].page.base_url.clone();
-        popts.base_dir = self.tabs[self.active].page.base_dir.clone();
-        popts.scroll = self.tabs[self.active].scroll;
-        let hover_ms = self.hover_at.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
-        let hovered = self.hovered.clone();
-        let anim_ms = self.tabs[self.active].loaded_at.elapsed().as_secs_f32() * 1000.0;
-        let mut pf = self.page_fonts.take().unwrap_or_else(crate::font::Fonts::load_default);
-        let res = render_page_session_cached(
-            &self.tabs[self.active].page.doc,
-            &self.tabs[self.active].page.sheets,
-            &popts,
-            &hovered,
-            hover_ms,
-            anim_ms,
-            &self.tabs[self.active].page.images,
-            &mut pf,
-        );
-        self.page_fonts = Some(pf);
-        let (r, _) = res?;
-        self.text_runs.clear();
-        collect_text_runs(&r.root, &mut self.text_runs);
-        self.recompute_find();
-        if std::env::var("PRISM_PROFILE").is_ok() {
-            eprintln!(
-                "[prof] style={:.1}ms layout={:.1}ms paint={:.1}ms boxes={} lines={}",
-                r.style_ms.as_secs_f64() * 1000.0,
-                r.layout_ms.as_secs_f64() * 1000.0,
-                r.paint_ms.as_secs_f64() * 1000.0,
-                r.boxes,
-                r.lines
+        let scroll = self.tabs[self.active].scroll;
+        let scale = if self.o.scale > 0.1 { self.o.scale } else { 1.0 };
+
+        // P2 合成器：chrome-only 更新且页面位图缓存有效时，跳过样式/布局/光栅化，只重做叠加层与外壳
+        let can_partial = self.chrome_only
+            && self.page_cache.is_some()
+            && self.page_cache_tab == self.active
+            && (self.page_cache_scroll - scroll).abs() < 0.5
+            && !self.tabs[self.active].sleeping
+            && self.last_root.is_some();
+        self.chrome_only = false;
+
+        let (page_bmp, doc_height_val) = if can_partial {
+            self.comp_partials += 1;
+            self.comp_hits += 1;
+            let b = self.page_cache.take().unwrap();
+            (b, self.doc_height)
+        } else {
+            self.comp_misses += 1;
+            if self.tabs[self.active].page.refresh_styles() {
+                self.last_root = None;
+            }
+            let mut popts = self.o.clone();
+            popts.width = vw;
+            popts.height = vh;
+            popts.base_url = self.tabs[self.active].page.base_url.clone();
+            popts.base_dir = self.tabs[self.active].page.base_dir.clone();
+            popts.scroll = scroll;
+            let hover_ms = self.hover_at.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
+            let hovered = self.hovered.clone();
+            let anim_ms = self.tabs[self.active].loaded_at.elapsed().as_secs_f32() * 1000.0;
+            let mut pf = self.page_fonts.take().unwrap_or_else(crate::font::Fonts::load_default);
+            let res = render_page_session_cached(
+                &self.tabs[self.active].page.doc,
+                &self.tabs[self.active].page.sheets,
+                &popts,
+                &hovered,
+                hover_ms,
+                anim_ms,
+                &self.tabs[self.active].page.images,
+                &mut pf,
             );
-        }
-        self.last_root = Some(r.root.clone());
-        self.last_frame = Instant::now();
-        self.doc_height = r.doc_height;
-        let max_scroll = (self.doc_height - vh).max(0.0);
-        if self.tabs[self.active].scroll > max_scroll {
-            self.tabs[self.active].scroll = 0.0;
+            self.page_fonts = Some(pf);
+            let (r, _) = res?;
+            self.text_runs.clear();
+            collect_text_runs(&r.root, &mut self.text_runs);
+            self.recompute_find();
+            if std::env::var("PRISM_PROFILE").is_ok() {
+                eprintln!(
+                    "[prof] style={:.1}ms layout={:.1}ms paint={:.1}ms boxes={} lines={}",
+                    r.style_ms.as_secs_f64() * 1000.0,
+                    r.layout_ms.as_secs_f64() * 1000.0,
+                    r.paint_ms.as_secs_f64() * 1000.0,
+                    r.boxes,
+                    r.lines
+                );
+            }
+            self.last_root = Some(r.root.clone());
+            self.last_frame = Instant::now();
+            self.doc_height = r.doc_height;
+            let max_scroll = (self.doc_height - vh).max(0.0);
+            if self.tabs[self.active].scroll > max_scroll {
+                self.tabs[self.active].scroll = 0.0;
+            }
+            (r.bmp, r.doc_height)
+        };
+        let _ = doc_height_val;
+        if std::env::var("PRISM_COMPOSITOR").is_ok() {
+            eprintln!(
+                "[compositor] {} hits={} partials={} misses={}",
+                if can_partial { "partial(chrome-only)" } else { "full" },
+                self.comp_hits,
+                self.comp_partials,
+                self.comp_misses
+            );
         }
 
         // Retina：合成画布按 device px 分配，chrome 也按 device px 画
-        let scale = if self.o.scale > 0.1 { self.o.scale } else { 1.0 };
         let (cw, ch) = ((w * scale).round() as usize, (h * scale).round() as usize);
         let mut comp = Bitmap::new(cw, ch, [244, 246, 249, 255]);
-        blit(&mut comp, &r.bmp, 0, (TAB_H * scale).round() as usize);
+        blit(&mut comp, &page_bmp, 0, (TAB_H * scale).round() as usize);
         let scroll = self.tabs[self.active].scroll;
+        // 缓存页面位图（不含 chrome/overlay），供后续局部重绘复用
+        self.page_cache = Some(page_bmp);
+        self.page_cache_tab = self.active;
+        self.page_cache_scroll = scroll;
         self.draw_overlays(&mut comp, scale, scroll);
 
         // 借用分离：画布和字体都是 self 的字段，先临时搬出来用完再放回
@@ -2723,6 +3195,13 @@ impl Session {
 
         self.canvas = Some(comp);
         self.dirty = false;
+        // P2：首次显示时启动带 autoplay 的本地音频/视频（headless 渲染不触发）
+        if !self.shown_once {
+            let auto: Vec<String> = crate::media_autoplay.lock().map(|mut g| g.drain(..).collect()).unwrap_or_default();
+            for uid in auto {
+                let _ = crate::media::play(&uid);
+            }
+        }
         if !self.shown_once {
             eprintln!(
                 "[gui] 窗口已就绪 {}×{}：Ctrl+T 新标签 / Ctrl+W 关标签 / Ctrl+Tab 切换 / \
@@ -2794,6 +3273,14 @@ impl Session {
                 }
             }
         }
+        // 4) 无障碍键盘焦点框（Tab 导航）
+        if self.field_focus.is_none() {
+            if let Some(node) = self.a11y_focus {
+                if let Some(fr) = self.last_root.as_ref().and_then(|root| find_box_rect(root, node)) {
+                    stroke_css_rect(comp, fr.x - 1.5, fr.y - 1.5, fr.w + 3.0, fr.h + 3.0, [255, 122, 20, 235], scale, scroll);
+                }
+            }
+        }
     }
 
     /// 画外壳：标签栏、地址栏、下载列表、提示、滚动条
@@ -2856,6 +3343,7 @@ impl Session {
             let active = match btn {
                 ChromeBtn::Bookmark => self.is_bookmarked(),
                 ChromeBtn::Find => self.find_open,
+                ChromeBtn::Private => self.private_mode,
                 ChromeBtn::Menu => self.show_menu,
                 ChromeBtn::Downloads => self.show_downloads,
                 ChromeBtn::Save => false,
@@ -2907,8 +3395,17 @@ impl Session {
         } else {
             addr_label(&t.target)
         };
-        let shown = clip_label(&text, ar.w - 16.0, 12.0);
+        let text_room = if self.private_mode { ar.w - 68.0 } else { ar.w - 16.0 };
+        let shown = clip_label(&text, text_room.max(20.0), 12.0);
         p.draw_text(ar.x + 8.0, ar.y + ar.h * 0.66, &shown, &st);
+        if self.private_mode {
+            let badge = rect(ar.x + ar.w - 50.0, ar.y + 4.0, 44.0, 20.0);
+            p.fill_round_rect(badge, 10.0, Color::rgba(92, 72, 170, 255));
+            let mut sb = ComputedStyle::initial();
+            sb.font_size = 10.5;
+            sb.color = Color::rgba(255, 255, 255, 255);
+            p.draw_text(badge.x + 10.0, badge.y + 14.0, "无痕", &sb);
+        }
 
         // 下载列表面板（Ctrl+J）
         if self.show_downloads {
@@ -3034,6 +3531,101 @@ impl Session {
             }
         }
 
+        // 密码管理面板
+        if self.show_passwords {
+            let panel = bookmark_panel_rect(w, h);
+            p.fill_round_rect(panel, 9.0, Color::rgba(250, 252, 255, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 14.0;
+            st.font_weight = 600;
+            st.color = Color::rgba(24, 34, 50, 255);
+            p.draw_text(panel.x + 14.0, panel.y + 26.0, "密码管理", &st);
+            let cr = bookmark_close_rect(panel);
+            p.fill_round_rect(cr, 6.0, Color::rgba(232, 237, 246, 255));
+            let mut stb = ComputedStyle::initial();
+            stb.font_size = 12.0;
+            stb.color = Color::rgba(52, 72, 104, 255);
+            p.draw_text(cr.x + 16.0, cr.y + 16.0, "关闭", &stb);
+            let max_rows = ((panel.h - 52.0) / 28.0).floor().max(1.0) as usize;
+            if self.passwords.is_empty() {
+                let mut st2 = ComputedStyle::initial();
+                st2.font_size = 12.0;
+                st2.color = Color::rgba(110, 120, 138, 255);
+                p.draw_text(panel.x + 16.0, panel.y + 64.0, "还没有保存的密码。提交登录表单时会自动保存。", &st2);
+            }
+            for (i, c) in self.passwords.iter().take(max_rows).enumerate() {
+                let row = bookmark_row_rect(panel, i);
+                p.fill_round_rect(row, 5.0, Color::rgba(241, 244, 250, 255));
+                let mut st2 = ComputedStyle::initial();
+                st2.font_size = 12.0;
+                st2.color = Color::rgba(34, 48, 70, 255);
+                let line = format!("{}  ·  {}", c.host, if c.username.is_empty() { "(无用户名)" } else { &c.username });
+                p.draw_text(row.x + 8.0, row.y + 17.5, &clip_label(&line, row.w - 42.0, 12.0), &st2);
+                draw_tab_close(p, bookmark_delete_rect(panel, i), Color::rgba(120, 80, 84, 255));
+            }
+        }
+
+        // 扩展管理面板
+        if self.show_extensions {
+            let panel = bookmark_panel_rect(w, h);
+            p.fill_round_rect(panel, 9.0, Color::rgba(250, 252, 255, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 14.0;
+            st.font_weight = 600;
+            st.color = Color::rgba(24, 34, 50, 255);
+            p.draw_text(panel.x + 14.0, panel.y + 26.0, "扩展管理（点行启用/禁用）", &st);
+            let cr = bookmark_close_rect(panel);
+            p.fill_round_rect(cr, 6.0, Color::rgba(232, 237, 246, 255));
+            let mut stb = ComputedStyle::initial();
+            stb.font_size = 12.0;
+            stb.color = Color::rgba(52, 72, 104, 255);
+            p.draw_text(cr.x + 16.0, cr.y + 16.0, "关闭", &stb);
+            let max_rows = ((panel.h - 52.0) / 28.0).floor().max(1.0) as usize;
+            if self.extensions.is_empty() {
+                let mut st2 = ComputedStyle::initial();
+                st2.font_size = 12.0;
+                st2.color = Color::rgba(110, 120, 138, 255);
+                p.draw_text(panel.x + 16.0, panel.y + 64.0, "没有安装扩展。把扩展放到 ~/.prism-extensions/<id>/manifest.json", &st2);
+            }
+            for (i, e) in self.extensions.iter().take(max_rows).enumerate() {
+                let row = bookmark_row_rect(panel, i);
+                p.fill_round_rect(row, 5.0, if e.enabled { Color::rgba(241, 244, 250, 255) } else { Color::rgba(232, 232, 236, 255) });
+                let mut st2 = ComputedStyle::initial();
+                st2.font_size = 12.0;
+                st2.color = Color::rgba(34, 48, 70, 255);
+                let line = format!("{}  [{}]  {}", e.name, if e.enabled { "启用" } else { "禁用" }, e.id);
+                p.draw_text(row.x + 8.0, row.y + 17.5, &clip_label(&line, row.w - 16.0, 12.0), &st2);
+            }
+        }
+
+        // 无障碍树面板
+        if self.show_a11y {
+            let panel = bookmark_panel_rect(w, h);
+            p.fill_round_rect(panel, 9.0, Color::rgba(250, 252, 255, 255));
+            let mut st = ComputedStyle::initial();
+            st.font_size = 14.0;
+            st.font_weight = 600;
+            st.color = Color::rgba(24, 34, 50, 255);
+            p.draw_text(panel.x + 14.0, panel.y + 26.0, "无障碍树（Tab 移动焦点，Enter 激活）", &st);
+            let cr = bookmark_close_rect(panel);
+            p.fill_round_rect(cr, 6.0, Color::rgba(232, 237, 246, 255));
+            let mut stb = ComputedStyle::initial();
+            stb.font_size = 12.0;
+            stb.color = Color::rgba(52, 72, 104, 255);
+            p.draw_text(cr.x + 16.0, cr.y + 16.0, "关闭", &stb);
+            let tree = crate::a11y::tree(&self.tabs[active].page.doc);
+            let mut lines = Vec::new();
+            flatten_a11y(&tree, 0, &mut lines, 18);
+            let mut st2 = ComputedStyle::initial();
+            st2.font_size = 11.0;
+            st2.color = Color::rgba(34, 48, 70, 255);
+            for (i, line) in lines.iter().enumerate() {
+                let y = panel.y + 48.0 + i as f32 * 16.0;
+                if y > panel.y + panel.h - 8.0 { break; }
+                p.draw_text(panel.x + 14.0, y, &clip_label(line, panel.w - 28.0, 11.0), &st2);
+            }
+        }
+
         // 设置面板
         if self.show_settings {
             let panel = settings_panel_rect(w, h);
@@ -3147,6 +3739,7 @@ impl Drop for Session {
         if self.session_dirty {
             self.save_session_state();
         }
+        crate::media::stop_all();
     }
 }
 
@@ -3321,5 +3914,309 @@ mod p1_session_tests {
         assert_eq!(percent_decode_bytes("hello%20world%21"), b"hello world!");
         assert_eq!(percent_decode_bytes("%E4%B8%AD%E6%96%87"), "中文".as_bytes());
         assert_eq!(percent_decode_bytes("a+b"), b"a+b");
+    }
+}
+
+#[cfg(test)]
+mod p2_session_tests {
+    use super::*;
+    use crate::Opts;
+
+    fn opts(scripts: bool) -> Opts {
+        Opts {
+            width: 800.0, height: 600.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts, gui: false, scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn background_tab_sleeps_and_wakes_preserving_state() {
+        let dir = std::env::temp_dir().join(format!("prism_p2_sleep_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("a.html");
+        let b = dir.join("b.html");
+        std::fs::write(&a, "<html><body><h1>A page</h1></body></html>").unwrap();
+        std::fs::write(&b, "<html><body><h1>B page</h1><p>hello b</p></body></html>").unwrap();
+        let o = opts(false);
+        let at = a.to_string_lossy().to_string();
+        let bt = b.to_string_lossy().to_string();
+        let page = crate::load_page(&at, &o).unwrap();
+        let mut s = Session::new(page, at, &o);
+        let mut tb = Tab::open(&bt, &o).unwrap();
+        tb.scroll = 123.0;
+        tb.hist = vec![bt.clone(), bt.clone()];
+        tb.hpos = 1;
+        tb.last_active = Instant::now() - std::time::Duration::from_secs(5);
+        s.tabs.push(tb);
+        std::env::set_var("PRISM_SLEEP_MS", "10");
+        s.tick();
+        std::env::remove_var("PRISM_SLEEP_MS");
+        assert!(s.tabs[1].sleeping, "后台标签超时后应休眠");
+        assert_eq!(s.tabs[1].page.source.len(), 0, "休眠后应持有空白 Page");
+        // 切到休眠标签：自动唤醒并恢复地址/滚动/历史
+        s.set_active_tab(1);
+        assert!(!s.tabs[1].sleeping, "切换标签应唤醒");
+        assert!(s.tabs[1].target.ends_with("b.html"));
+        assert!((s.tabs[1].scroll - 123.0).abs() < 0.1);
+        assert_eq!(s.tabs[1].hist.len(), 2);
+        assert_eq!(s.tabs[1].hpos, 1);
+        assert!(s.tabs[1].page.source.contains("hello b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_mode_blocks_cookie_and_session_writes() {
+        let dir = std::env::temp_dir().join(format!("prism_p2_priv_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cookie_file = dir.join("cookies.txt");
+        let sess_file = dir.join("session.json");
+        let page_file = dir.join("p.html");
+        std::fs::write(&page_file, "<html><body>private</body></html>").unwrap();
+        std::env::set_var("PRISM_COOKIE_FILE", &cookie_file);
+        std::env::set_var("PRISM_SESSION_FILE", &sess_file);
+
+        // 普通模式：Cookie 通过 document.cookie 写入持久罐
+        crate::net::set_private_mode(false);
+        crate::net::document_cookie_set("http://example.com/", "normal=1");
+        assert!(crate::net::document_cookie_get("http://example.com/").contains("normal=1"));
+        assert!(cookie_file.exists(), "普通模式 Cookie 应落盘");
+
+        // 无痕模式：独立内存罐，不读普通 Cookie、不落盘
+        crate::net::set_private_mode(true);
+        assert!(!crate::net::document_cookie_get("http://example.com/").contains("normal=1"));
+        crate::net::document_cookie_set("http://example.com/", "secret=2");
+        assert!(crate::net::document_cookie_get("http://example.com/").contains("secret=2"));
+        let disk = std::fs::read_to_string(&cookie_file).unwrap_or_default();
+        assert!(!disk.contains("secret=2"), "无痕 Cookie 不应写入磁盘");
+
+        let o = opts(false);
+        let target = page_file.to_string_lossy().to_string();
+        let page = crate::load_page(&target, &o).unwrap();
+        let mut s = Session::new(page, target, &o);
+        assert!(s.private_mode);
+        s.session_dirty = true;
+        s.save_session_state();
+        assert!(!sess_file.exists(), "无痕模式不应保存会话文件");
+
+        // 退出无痕：清空内存罐，普通 Cookie 恢复
+        crate::net::set_private_mode(false);
+        assert!(crate::net::document_cookie_get("http://example.com/").contains("normal=1"));
+        assert!(!crate::net::document_cookie_get("http://example.com/").contains("secret=2"));
+        std::env::remove_var("PRISM_COOKIE_FILE");
+        std::env::remove_var("PRISM_SESSION_FILE");
+        let _ = std::fs::remove_file(&cookie_file); // 测试不污染真实家目录（仅清理临时文件）
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compositor_reuses_page_cache_for_chrome_only_updates() {
+        let dir = std::env::temp_dir().join(format!("prism_p2_comp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("c.html");
+        std::fs::write(&f, "<html><body><h1>Compositor</h1><p>cached page bitmap</p></body></html>").unwrap();
+        let o = opts(false);
+        let target = f.to_string_lossy().to_string();
+        let page = crate::load_page(&target, &o).unwrap();
+        let mut s = Session::new(page, target, &o);
+        s.render().unwrap();
+        assert_eq!(s.comp_misses, 1);
+        assert_eq!(s.comp_partials, 0);
+        assert!(s.page_cache.is_some());
+        // 打开菜单：chrome-only，应复用页面位图
+        s.perform_chrome(ChromeBtn::Menu).unwrap();
+        assert!(s.chrome_only);
+        s.render().unwrap();
+        assert_eq!(s.comp_partials, 1, "菜单开关应走局部重绘");
+        assert_eq!(s.comp_misses, 1);
+        // 地址栏输入字符：同样只重画 chrome
+        s.on_key(Key::Char('l'), true, false, false).unwrap();
+        s.render().unwrap();
+        let before = s.comp_partials;
+        s.on_key(Key::Char('x'), false, false, false).unwrap();
+        s.render().unwrap();
+        assert_eq!(s.comp_partials, before + 1, "地址栏输入应走局部重绘");
+        // 页面滚动仍需整页重绘
+        let misses_before = s.comp_misses;
+        s.tabs[s.active].scroll = 40.0;
+        s.dirty = true;
+        s.render().unwrap();
+        assert_eq!(s.comp_misses, misses_before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a11y_tab_focus_enter_activates_link() {
+        let dir = std::env::temp_dir().join(format!("prism_p2_a11y_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("a.html");
+        let b = dir.join("b.html");
+        std::fs::write(&a, "<html><body><a href=\"b.html\">Go B</a><input aria-label=\"Name\"><button>Press</button></body></html>").unwrap();
+        std::fs::write(&b, "<html><body>Page B</body></html>").unwrap();
+        let o = opts(false);
+        let at = a.to_string_lossy().to_string();
+        let page = crate::load_page(&at, &o).unwrap();
+        let mut s = Session::new(page, at, &o);
+        // Tab 聚焦第一个可聚焦元素（链接），Enter 激活并导航到 b.html
+        s.on_key(Key::Tab, false, false, false).unwrap();
+        assert!(s.a11y_focus.is_some(), "Tab 应设置无障碍焦点");
+        let focused = s.a11y_focus.unwrap();
+        assert_eq!(s.tabs[s.active].page.doc.tag(focused), Some("a"));
+        s.render().unwrap();
+        s.on_key(Key::Enter, false, false, false).unwrap();
+        assert!(s.target().ends_with("b.html"), "Enter 应激活焦点链接，target={}", s.target());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extension_manifest_injects_css_and_js_into_loaded_page() {
+        let dir = std::env::temp_dir().join(format!("prism_p2_ext_{}", std::process::id()));
+        let ext = dir.join("exts").join("hello");
+        let _ = std::fs::create_dir_all(&ext);
+        std::fs::write(
+            ext.join("manifest.json"),
+            r#"{"name":"Hello Ext","matches":["*"],"js":"c.js","css":"s.css"}"#,
+        ).unwrap();
+        std::fs::write(ext.join("c.js"), "document.body.setAttribute('data-ext-injected','yes');").unwrap();
+        std::fs::write(ext.join("s.css"), "body { color: rgb(1, 2, 3) }").unwrap();
+        let page_file = dir.join("page.html");
+        std::fs::write(&page_file, "<html><head><title>ext</title></head><body><p>hello</p></body></html>").unwrap();
+        std::env::set_var("PRISM_EXTENSIONS_DIR", dir.join("exts"));
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let page = crate::load_page(&target, &o).unwrap();
+        std::env::remove_var("PRISM_EXTENSIONS_DIR");
+        let body = page.doc.find_tag("body").unwrap();
+        assert_eq!(page.doc.attr(body, "data-ext-injected"), Some("yes"), "内容脚本应已执行");
+        let styles = crate::elements_with_tag(&page.doc, "style");
+        assert!(styles.iter().any(|id| page.doc.attr(*id, "data-prism-extension") == Some("hello")), "扩展 CSS 应注入 style 节点");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_showcase_screenshots_if_requested() {
+        let Ok(out_dir) = std::env::var("PRISM_P2_SHOT_DIR") else { return };
+        let dir = std::env::temp_dir().join(format!("prism_p2_shot_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // 生成 0.5 秒 WAV 供 <audio> 控制条显示
+        let rate = 8000u32;
+        let data_len = 4000u32 * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend(std::iter::repeat(0u8).take(data_len as usize));
+        std::fs::write(dir.join("demo.wav"), &wav).unwrap();
+        let pw_file = dir.join("pw.txt");
+        std::env::set_var("PRISM_PASSWORD_FILE", &pw_file);
+        crate::net::set_private_mode(false);
+        crate::passwords::save_credential("example.com", "alice", "s3cret");
+        crate::passwords::save_credential("mail.example.org", "bob", "hunter2");
+        let html = r#"<!doctype html><html><head><title>Prism P2 自测</title>
+        <style>body{font-family:sans-serif;margin:24px;background:#f7f8fb;color:#18202c}
+        .card{background:#fff;border:1px solid #dfe5ef;border-radius:12px;padding:16px;margin:12px 0}
+        a{color:#2563eb} button{padding:6px 14px;border-radius:6px;border:1px solid #c9d3e3;background:#fff}</style>
+        </head><body>
+        <h1>Prism 1.0 · P2 功能自测</h1>
+        <div class="card"><h3>音视频控制条</h3>
+        <audio id="a" src="demo.wav" controls></audio><br><br>
+        <video id="v" width="320" height="180" controls></video></div>
+        <div class="card"><h3>无障碍 / Tab 焦点</h3>
+        <a href="b.html">可聚焦链接</a> &nbsp; <button>可聚焦按钮</button>
+        <form><label for="q">搜索</label> <input id="q" type="search" placeholder="keyword"></form></div>
+        <div class="card"><h3>无痕模式</h3><p>工具栏右侧有独立的无痕按钮（当前高亮，地址栏显示“无痕”徽标）。</p></div>
+        </body></html>"#;
+        let f = dir.join("p2.html");
+        std::fs::write(&f, html).unwrap();
+        crate::net::set_private_mode(true);
+        let mut o = opts(false);
+        o.width = 1100.0;
+        o.height = 760.0;
+        let target = f.to_string_lossy().to_string();
+        let page = crate::load_page(&target, &o).unwrap();
+        let mut s = Session::new(page, target, &o);
+        s.render().unwrap();
+        // 在页面音视频上点击播放，让控件显示播放中状态
+        let doc = &s.tabs[s.active].page.doc;
+        let a_node = doc.find_tag("audio").unwrap();
+        let uid = doc.attr(a_node, "data-prism-media-uid").unwrap().to_string();
+        crate::media::seek(&uid, 0.125);
+        let _ = crate::media::play(&uid);
+        crate::media::pause(&uid);
+        crate::media::seek(&uid, 0.2);
+        s.mark_chrome_only();
+        s.render().unwrap();
+        let shot = std::path::Path::new(&out_dir).join("prism-shot-p2.png");
+        std::fs::write(&shot, crate::png::encode(s.canvas().unwrap())).unwrap();
+        // 打开密码管理面板（无痕模式也可管理本地凭据列表）
+        s.show_passwords = true;
+        s.passwords = crate::passwords::load_all();
+        s.mark_chrome_only();
+        s.render().unwrap();
+        let shot2 = std::path::Path::new(&out_dir).join("prism-shot-p2-panel.png");
+        std::fs::write(&shot2, crate::png::encode(s.canvas().unwrap())).unwrap();
+        crate::media::release_page(&[uid]);
+        crate::net::set_private_mode(false);
+        std::env::remove_var("PRISM_PASSWORD_FILE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_element_loaded_with_wav_duration_and_js_control() {
+        let dir = std::env::temp_dir().join(format!("prism_p2_media_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rate = 8000u32;
+        let samples = 4000u32; // 0.5s
+        let data_len = samples * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend(std::iter::repeat(0u8).take(data_len as usize));
+        std::fs::write(dir.join("tone.wav"), &wav).unwrap();
+        let page_file = dir.join("m.html");
+        std::fs::write(&page_file, r#"<html><body>
+            <audio id="a" src="tone.wav" controls></audio>
+            <video id="v" width="320" height="180" controls></video>
+            <script>
+              var a = document.getElementById('a');
+              window.__dur = a.duration;
+              a.currentTime = 0.25;
+              window.__paused = a.paused;
+              window.__seeked = a.currentTime;
+            </script>
+        </body></html>"#).unwrap();
+        let o = opts(true);
+        let target = page_file.to_string_lossy().to_string();
+        let page = crate::load_page(&target, &o).unwrap();
+        let a = page.doc.find_tag("audio").unwrap();
+        let uid = page.doc.attr(a, "data-prism-media-uid").unwrap().to_string();
+        let info = crate::media::info(&uid).expect("audio 应已注册");
+        assert!((info.duration - 0.5).abs() < 0.05, "duration={}", info.duration);
+        assert!(info.paused);
+        assert!((info.current_time - 0.25).abs() < 0.05, "currentTime={}", info.current_time);
+        let v = page.doc.find_tag("video").unwrap();
+        assert!(page.doc.attr(v, "data-prism-media-uid").is_some(), "video 也应注册 uid");
+        crate::media::release_page(&[uid]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

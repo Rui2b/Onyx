@@ -193,6 +193,11 @@ struct Cookie {
 }
 
 fn cookie_file() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("PRISM_COOKIE_FILE") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
@@ -221,6 +226,9 @@ fn load_cookies() -> Vec<Cookie> {
 }
 
 fn save_cookies(list: &[Cookie]) {
+    if is_private_mode() {
+        return;
+    }
     let mut s = String::new();
     for c in list {
         s.push_str(&format!(
@@ -232,8 +240,39 @@ fn save_cookies(list: &[Cookie]) {
     let _ = std::fs::write(cookie_file(), s);
 }
 
+static PRIVATE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 当前是否处于无痕/隐私模式（由会话工具栏按钮或无头 `--private` 切换）。
+pub fn is_private_mode() -> bool {
+    PRIVATE_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 切换无痕模式：进入时使用独立的内存 Cookie 罐（不读不写 `~/.prism-cookies`），
+/// 退出时清空该内存罐，普通 Cookie 恢复可用。
+pub fn set_private_mode(on: bool) {
+    let was = PRIVATE_MODE.swap(on, std::sync::atomic::Ordering::SeqCst);
+    if on && !was {
+        if let Some(m) = private_jar_lock() {
+            m.lock().unwrap().clear();
+        }
+    } else if !on && was {
+        if let Some(m) = private_jar_lock() {
+            m.lock().unwrap().clear();
+        }
+    }
+}
+
+fn private_jar_lock() -> Option<&'static std::sync::Mutex<Vec<Cookie>>> {
+    static PJAR: std::sync::OnceLock<std::sync::Mutex<Vec<Cookie>>> = std::sync::OnceLock::new();
+    // OnceLock 无法判断是否已初始化，直接用 get_or_init 总是返回同一实例
+    Some(PJAR.get_or_init(|| std::sync::Mutex::new(Vec::new())))
+}
+
 fn jar() -> &'static std::sync::Mutex<Vec<Cookie>> {
     static JAR: std::sync::OnceLock<std::sync::Mutex<Vec<Cookie>>> = std::sync::OnceLock::new();
+    if is_private_mode() {
+        return private_jar_lock().unwrap();
+    }
     JAR.get_or_init(|| std::sync::Mutex::new(load_cookies()))
 }
 

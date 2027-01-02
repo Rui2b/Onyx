@@ -151,6 +151,35 @@ struct X11 {
     destroy_image: unsafe extern "C" fn(*mut c_void) -> c_int,
     destroy_window: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
     lookup_keysym: unsafe extern "C" fn(*mut c_void, c_int) -> c_ulong,
+    /// P2：X11 资源管理器字符串（解析 Xft.dpi）
+    resource_manager_string: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+}
+
+unsafe fn sym_ptr(lib: *mut c_void, name: &str) -> *mut c_void {
+    let Ok(cname) = CString::new(name) else { return std::ptr::null_mut() };
+    dlsym(lib, cname.as_ptr())
+}
+
+/// 解析 X11 的 `Xft.dpi: 144` 资源并换算为缩放比例（四舍五入到常见档位）。
+fn x11_dpi_scale(x: &X11, dpy: *mut c_void) -> Option<f32> {
+    unsafe {
+        let f = x.resource_manager_string?;
+        let s = f(dpy);
+        if s.is_null() { return None; }
+        let text = std::ffi::CStr::from_ptr(s).to_string_lossy();
+        for line in text.lines() {
+            let l = line.trim();
+            if let Some(rest) = l.strip_prefix("Xft.dpi:") {
+                if let Ok(dpi) = rest.trim().parse::<f32>() {
+                    if dpi >= 72.0 && dpi <= 480.0 {
+                        let raw = dpi / 96.0;
+                        return Some((raw * 4.0).round() / 4.0);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 unsafe fn sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, String> {
@@ -192,6 +221,7 @@ fn load_x11() -> Result<X11, String> {
             destroy_image: sym(lib, "XDestroyImage")?,
             destroy_window: sym(lib, "XDestroyWindow")?,
             lookup_keysym: sym(lib, "XLookupKeysym")?,
+            resource_manager_string: std::mem::transmute_copy(&sym_ptr(lib, "XResourceManagerString")),
         })
     }
 }
@@ -243,6 +273,12 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
         let depth = (x.default_depth)(dpy, screen);
 
         let mut sess = Session::new(page, target, o);
+        // P2：Linux DPI 细节：PRISM_SCALE 优先；否则看 GDK_SCALE / QT_SCALE_FACTOR，再否则解析 Xft.dpi
+        if std::env::var("PRISM_SCALE").is_err() && std::env::var("GDK_SCALE").is_err() && std::env::var("QT_SCALE_FACTOR").is_err() {
+            if let Some(s) = x11_dpi_scale(&x, dpy) {
+                sess.set_scale(s);
+            }
+        }
         let win_w = sess.w;
         let win_h = sess.h;
         let win = (x.create_simple_window)(

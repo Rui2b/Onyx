@@ -176,6 +176,8 @@ extern "system" {
     fn LoadIconW(instance: HINSTANCE, name: *const u16) -> HICON;
     fn SetProcessDPIAware() -> BOOL;
     fn GetConsoleWindow() -> HWND;
+    fn GetDC(hwnd: HWND) -> HDC;
+    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -196,6 +198,7 @@ extern "system" {
         rop: u32,
     ) -> i32;
     fn GetStockObject(obj: i32) -> HGDIOBJ;
+    fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -423,7 +426,17 @@ pub fn run_window(page: Page, target: String, o: &Opts) -> Result<(), String> {
         SetProcessDPIAware();
         let mut sess = Session::new(page, target, o);
         if std::env::var("PRISM_SCALE").is_err() {
-            sess.set_scale(1.0);
+            // P2：读取系统 DPI（GetDeviceCaps(LOGPIXELSX)/96）设置初始缩放，支持 125%/150%/200% 屏
+            let mut scale = 1.0f32;
+            let hdc = GetDC(std::ptr::null_mut());
+            if !hdc.is_null() {
+                let dpi = GetDeviceCaps(hdc, 88); // LOGPIXELSX
+                ReleaseDC(std::ptr::null_mut(), hdc);
+                if dpi >= 96 {
+                    scale = dpi as f32 / 96.0;
+                }
+            }
+            sess.set_scale(scale);
         }
 
         let hinstance = GetModuleHandleW(std::ptr::null());

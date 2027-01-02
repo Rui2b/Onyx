@@ -2,6 +2,7 @@
 //!
 //! 流水线：抓取 → HTML 解析 → CSS 层叠 → 布局 → 绘制 → PNG
 
+mod a11y;
 mod canvas;
 mod clipboard;
 mod css;
@@ -15,8 +16,11 @@ mod html;
 mod jpeg;
 mod cff;
 mod layout;
+mod extensions;
+mod media;
 mod net;
 mod paint;
+mod passwords;
 mod pkg;
 mod png;
 mod style;
@@ -88,7 +92,9 @@ fn usage() {
          --threads <n>      光栅化/编码线程数（默认自动取 CPU 核数）\n  \
          --click <x,y>      渲染后在该坐标点一次鼠标左键，再重新渲染\n  \
          --no-scripts       不执行页面 JavaScript\n  \
-         --gui              开一个真实窗口显示（需 X11 / Win32），可点击交互\n\
+         --gui              开一个真实窗口显示（需 X11 / Win32），可点击交互\n  \
+         --private          以无痕模式启动（不写 Cookie / 会话 / 密码 / localStorage）\n  \
+         --a11y             打印无障碍树 JSON（角色/名称/值/状态/子节点）\n\
          \n\
          分发（引擎自己打包自己，不借助 dpkg-deb / xar / tar）:\n  \
          --make-deb <out.deb>     生成 Debian 安装包\n  \
@@ -371,6 +377,8 @@ fn main() {
             "--no-images" => o.images = false,
             "--no-scripts" => o.scripts = false,
             "--gui" | "--window" => o.gui = true,
+            "--private" | "--incognito" => crate::net::set_private_mode(true),
+            "--a11y" => std::env::set_var("PRISM_A11Y", "1"),
             "--scale" | "--dpr" => {
                 i += 1;
                 o.scale = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(o.scale);
@@ -718,6 +726,22 @@ fn load_images(
                 i
             };
             node_key.push((id, idx));
+        }
+    }
+    // P2：<video poster="..."> 按视频节点 id 预加载封面图（作为媒体控件底图）
+    for id in elements_with_tag(doc, "video") {
+        if let Some(poster) = doc.attr(id, "poster") {
+            let poster = poster.trim();
+            if poster.is_empty() { continue; }
+            let key = format!("poster:{poster}");
+            if let Some(&idx) = key_idx.get(&key) {
+                node_key.push((id, idx));
+            } else if let Some(asset) = resolve_asset(base, dir, poster) {
+                let idx = unique.len();
+                key_idx.insert(key.clone(), idx);
+                unique.push((key, asset));
+                node_key.push((id, idx));
+            }
         }
     }
     if unique.is_empty() {
@@ -1167,6 +1191,9 @@ fn resolve_asset(base: Option<&Url>, dir: Option<&Path>, rel: &str) -> Option<As
     }
 }
 
+/// 最近一次 load_page 中带 autoplay 属性的媒体 uid（会话首次激活标签时开始播放）
+pub(crate) static media_autoplay: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// 一个「已加载的页面」：DOM + 样式表 + 事件监听 + 基地址
 /// 窗口层的多标签页就是靠它来整页替换的
 pub(crate) struct Page {
@@ -1195,6 +1222,29 @@ pub(crate) struct Page {
 }
 
 impl Page {
+    /// P2：后台标签休眠用的空白页（不持有 DOM / JS / 图片，释放内存）。
+    pub fn blank() -> Page {
+        Page {
+            doc: html::parse("<!doctype html><html><head><title></title></head><body></body></html>"),
+            sheets: Vec::new(),
+            listeners: Vec::new(),
+            base_url: None,
+            base_dir: None,
+            external_css: 0,
+            title: String::new(),
+            src_len: 0,
+            source: String::new(),
+            logs: 0,
+            errors: 0,
+            images: HashMap::new(),
+            has_anim: false,
+            js: None,
+            base_sheets: Vec::new(),
+            initial_style_ids: Vec::new(),
+            style_sig: Vec::new(),
+        }
+    }
+
     /// P1：动态样式表刷新（JS 插入/修改/删除 <style>、Shadow DOM 内 <style>）
     pub fn refresh_styles(&mut self) -> bool {
         if self.base_sheets.is_empty() && self.sheets.is_empty() { return false; }
@@ -1575,6 +1625,42 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
     if profile { eprintln!("[prof] 抓取 HTML {:?}", t0.elapsed()); }
     let mut doc = html::parse(&source);
     if profile { eprintln!("[prof] 解析 HTML {:?}", t0.elapsed()); }
+    let page_url = base_url.as_ref().map(|u| format!("{}://{}:{}{}{}", u.scheme, u.host, u.port, u.path, u.query)).unwrap_or_else(|| target.to_string());
+    // P2：密码管理器自动填充（在页面脚本执行前填好，脚本也能读到值）
+    if let Some(u) = base_url.as_ref() {
+        if crate::passwords::autofill_doc(&mut doc, &u.host) > 0 && profile {
+            eprintln!("[prof] 密码自动填充完成 {:?}", t0.elapsed());
+        }
+    }
+    // P2：扩展内容脚本的 CSS 样式在样式计算前注入
+    let injections = crate::extensions::injections_for(&page_url);
+    crate::extensions::inject_css(&mut doc, &injections);
+    // P2：注册 audio/video 媒体元素（分配 uid + 探测本地 WAV 时长）
+    media_autoplay.lock().unwrap().clear();
+    for tag in ["audio", "video"] {
+        for id in elements_with_tag(&doc, tag) {
+            let src = doc.attr(id, "src").unwrap_or("").to_string();
+            let path = if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+                None
+            } else if let Some(p) = src.strip_prefix("file://") {
+                let p = std::path::PathBuf::from(p.split(['?', '#']).next().unwrap_or(p));
+                if p.exists() { Some(p) } else { None }
+            } else if !src.is_empty() {
+                let p = std::path::PathBuf::from(&src);
+                if p.is_absolute() && p.exists() { Some(p) }
+                else if let Some(ref dir) = base_dir { let c = dir.join(&src); if c.exists() { Some(c) } else { None } }
+                else { None }
+            } else if tag == "source" { None } else { None };
+            let uid = crate::media::register(tag, &src, path);
+            doc.set_attr(id, "data-prism-media-uid", &uid);
+            let looped = doc.attr(id, "loop").is_some();
+            let muted = doc.attr(id, "muted").is_some();
+            let autoplay = doc.attr(id, "autoplay").is_some();
+            crate::media::set_options(&uid, looped, muted, autoplay);
+            if let Some(v) = doc.attr(id, "data-prism-volume") { if let Ok(n) = v.parse::<f64>() { crate::media::set_volume(&uid, n); } }
+            if autoplay { media_autoplay.lock().unwrap().push(uid); }
+        }
+    }
     let (mut sheets, external_css) = main_stylesheets(&doc, base_url.as_ref(), base_dir.as_deref());
     let initial_style_ids = elements_with_tag(&doc, "style");
     let base_sheets = sheets.clone();
@@ -1594,6 +1680,12 @@ pub(crate) fn load_page(target: &str, o: &Opts) -> Result<Page, String> {
             for (src, url) in &scripts {
                 it.set_current_script(url.clone());
                 it.run_script(src);
+            }
+            // P2：扩展内容脚本（document_start 语义：页面脚本执行后、load 事件前）
+            for inj in &injections {
+                if inj.js.trim().is_empty() { continue; }
+                it.set_current_script(Some(crate::extensions::script_url(&inj.id)));
+                it.run_script(&inj.js);
             }
             // 解析/脚本执行完毕 → 派发 DOMContentLoaded / load，再跑 0ms 定时器
             it.fire_load_events();
@@ -1682,6 +1774,9 @@ fn run(target: &str, o: &Opts) -> Result<(), String> {
     let base_sheets = sheets.clone();
     let initial_style_ids = elements_with_tag(&doc, "style");
 
+    if std::env::var("PRISM_A11Y").is_ok() {
+        println!("{}", a11y::to_json(&a11y::tree(&doc)));
+    }
     if o.dump_dom {
         let mut s = String::new();
         doc.serialize(doc.root(), 0, &mut s);

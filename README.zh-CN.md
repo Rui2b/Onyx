@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 2.4 万行 Rust**（26 个模块），macOS 上 **120 个测试全部通过**、Linux 上 **119 个测试全部通过**，release 可执行文件约 3.4 MB。
+**约 2.7 万行 Rust**（30 个模块），macOS 上 **133 个测试全部通过**、Linux 上 **132 个测试全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -62,6 +62,16 @@ cargo build --release
 - **下载与上传**：`<a download>`、`data:` URL、表单提交写入 `~/Downloads`（唯一文件名、`Content-Disposition` 文件名、本地路径复制）；`input type=file` 路径输入面板、`input.files`（name/size/type）与 `multipart/form-data` 上传请求体。
 - **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
 - **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
+
+**本轮 P2 能力**：
+- **合成与局部重绘**：页面位图缓存 + 仅 chrome 变化时复用页面位图的局部重绘（打开/关闭菜单、面板、地址栏输入等不再重跑样式/布局/光栅化；`PRISM_COMPOSITOR=1` 可打印 hits/partials/misses）。仍是软件光栅，窗口后端把成品帧交给系统合成器，不是硬件 GPU 光栅化。
+- **后台标签休眠**：非活动标签 30 秒后休眠（`PRISM_SLEEP_MS` 可覆盖），释放 DOM/JS/图片只留地址/历史/滚动；切回时按原地址重载并恢复滚动位置与历史栈。
+- **无痕模式**：工具栏新增可见的无痕按钮（帽檐眼镜图标，当前状态高亮，地址栏显示“无痕”徽标），也支持 `--private`；无痕下使用独立内存 Cookie 罐、不写 `~/.prism-session.json`、不保存密码与 localStorage，退出无痕时清空内存罐。
+- **密码管理**：登录表单自动填充在页面脚本执行前完成；提交表单保存用户名/密码到 `~/.prism-passwords`（`PRISM_PASSWORD_FILE` 可覆盖，Unix 0600，十六进制编码）；主菜单“密码管理”面板可查看/删除条目。
+- **轻量扩展**：`~/.prism-extensions/<id>/manifest.json` 支持 `name`、`matches`（glob）、`js`、`css`；匹配页面的 CSS 在样式计算前注入、JS 在页面脚本之后 load 事件之前执行；“扩展管理”面板可启用/禁用（`PRISM_EXTENSIONS_DIR` 可覆盖目录）。
+- **音视频**：`<audio>`/`<video>` 由引擎自绘原生控制条（播放/暂停按钮、进度条、poster 底图；无 poster 的 video 有渐变占位和中央播放键）；WAV 时长自研探测；音频走系统播放器（macOS `afplay`，Linux `ffplay`/`paplay`/`aplay`，Windows PowerShell `SoundPlayer`/`ffplay`），没有播放器时仍推进时间线并静音；JS 提供 `play`/`pause`/`load`/`canPlayType` 与 `currentTime`/`duration`/`paused`/`ended`/`muted`/`loop`/`volume`/`readyState`/`error`。
+- **无障碍**：自研无障碍树（角色/可访问名称/值/选中/禁用/展开/标题层级），`--a11y` 输出 JSON，“无障碍树”面板可视化；无表单焦点时 Tab/Shift+Tab 在链接/按钮/输入框间移动并绘制焦点环，Enter 激活链接/按钮/表单，`aria-label`/`aria-labelledby`/`label`/`alt` 等名称计算可用。
+- **Windows/Linux 细节**：Windows 用 `GetDeviceCaps(LOGPIXELSX)/96` 读取系统 DPI 作为初始缩放；Linux 从 `Xft.dpi`（X11 资源管理器字符串）解析缩放，并尊重 `GDK_SCALE`/`QT_SCALE_FACTOR`/`PRISM_SCALE` 优先覆盖。
 
 ---
 
@@ -286,7 +296,12 @@ DOM         : 413 元素 / 695 文本节点
 - 字体：WOFF1/WOFF2 支持 TrueType 轮廓；WOFF2 的 CFF/CFF2 集合与可变字体轴尚未解释。
 - Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content 与宿主/容器级 CSS 作用域，但 `<slot>` 的完整投影（当前渲染 fallback 子节点）、`::part`/`::slotted` 与声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
 - SPA：未实现 `history.scrollRestoration`、Navigation API 与预取；`pushState` 更新 URL/历史并派发 popstate/hashchange，不做服务端路由渲染。
-- JS：`async` 是「同步执行 + Promise 包装」，不是真事件循环；没有 `setTimeout/setInterval`；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
+- 合成：光栅化与合成仍是 CPU/软件路线，P2 的合成器是页面位图缓存 + chrome-only 局部重绘，不是 Metal/Vulkan/OpenGL 硬件 GPU 光栅化。
+- 音视频：未实现 H.264/VP9/AV1 视频码流解码，`<video>` 只能显示 poster（若有）、自绘控制条与进度，不能解视频帧；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
+- 扩展：只支持 manifest 内容脚本（`matches` 通配、注入 CSS/JS）和启用/禁用，没有 `chrome.*`/`browser.*` WebExtension API、后台页或 Chrome 商店包兼容。
+- 无障碍：已有 ARIA 树/角色/名称/值、JSON 导出、可见面板和基础 Tab/Enter 键盘导航，尚未接 VoiceOver/Narrator/AT-SPI 等平台读屏桥。
+- DPI：Windows 初始缩放与 Linux `Xft.dpi`/工具包环境变量已接入，尚未实现逐显示器热插拔/实时 DPI 变更。
+- JS：`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
 - Canvas：没有 WebGL（2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText）。
 - **`.pkg` 的 `Bom` 索引**：`Installer.app` 需要它，Linux 侧生成不了；在 macOS 上用 `mkbom` 对定版二进制生成后 `--make-pkg <out.pkg> --bom <bom>` 即可打出能双击装的 flat package（不带 `--bom` 的包只能被 `xar`/`pkgutil` 展开）。
 - 压缩只支持 gzip/deflate（不支持 brotli）。

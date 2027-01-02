@@ -1934,8 +1934,34 @@ fn storage_path() -> std::path::PathBuf {
     std::path::PathBuf::from(home).join(".prism-storage.json")
 }
 
+/// 把媒体元素的 src 解析为本地路径：支持绝对路径、file://、以及相对当前页面文件目录。
+pub(crate) fn resolve_media_path(src: &str) -> Option<std::path::PathBuf> {
+    let src = src.trim();
+    if src.is_empty() || src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+        return None;
+    }
+    let raw = if let Some(p) = src.strip_prefix("file://") { p } else { src };
+    let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+    let p = std::path::PathBuf::from(raw);
+    if p.is_absolute() {
+        return if p.exists() { Some(p) } else { None };
+    }
+    let base = PAGE_URL.with(|u| u.borrow().clone()).unwrap_or_default();
+    if let Some(local) = base.strip_prefix("file://") {
+        let bp = std::path::Path::new(local);
+        if let Some(dir) = bp.parent() {
+            let c = dir.join(p);
+            if c.exists() { return Some(c); }
+        }
+    }
+    None
+}
+
 fn load_storage() -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
+    if crate::net::is_private_mode() {
+        return out;
+    }
     let Ok(text) = std::fs::read_to_string(storage_path()) else {
         return out;
     };
@@ -1965,6 +1991,9 @@ fn json_escape(s: &str) -> String {
 }
 
 fn save_storage(map: &std::collections::HashMap<String, String>) {
+    if crate::net::is_private_mode() {
+        return;
+    }
     let mut s = String::from("{");
     let mut first = true;
     let mut keys: Vec<&String> = map.keys().collect();
@@ -3953,6 +3982,29 @@ impl<'h> Interp<'h> {
                 match kind {
                     ObjKind::Element(id) => match key {
                         "getContext" if self.host.tag(id) == "canvas" => self.native("canvas.getContext", 1),
+                        "play" | "pause" | "load" | "canPlayType" if matches!(self.host.tag(id).as_str(), "audio" | "video") => {
+                            let n = match key { "play" => "media.play", "pause" => "media.pause", "load" => "media.load", _ => "media.canPlayType" };
+                            self.native(n, 1)
+                        }
+                        "paused" | "ended" | "duration" | "currentTime" | "volume" | "muted" | "loop" | "readyState" | "error" | "currentSrc" if matches!(self.host.tag(id).as_str(), "audio" | "video") => {
+                            let uid = self.host.get_attr(id, "data-prism-media-uid");
+                            let info = uid.as_ref().and_then(|u| crate::media::info(u));
+                            match key {
+                                "paused" => Value::Bool(info.as_ref().map(|i| i.paused).unwrap_or(true)),
+                                "ended" => Value::Bool(info.as_ref().map(|i| i.ended).unwrap_or(false)),
+                                "duration" => Value::Num(info.as_ref().map(|i| i.duration).unwrap_or(f64::NAN)),
+                                "currentTime" => Value::Num(info.as_ref().map(|i| i.current_time).unwrap_or(0.0)),
+                                "volume" => Value::Num(info.as_ref().map(|i| i.volume).unwrap_or(1.0)),
+                                "muted" => Value::Bool(info.as_ref().map(|i| i.muted).unwrap_or(false)),
+                                "loop" => Value::Bool(self.host.get_attr(id, "loop").is_some() || info.as_ref().map(|i| i.looped).unwrap_or(false)),
+                                "readyState" => Value::Num(if info.as_ref().map(|i| i.duration > 0.0).unwrap_or(false) { 4.0 } else { 1.0 }),
+                                "error" => match info.as_ref().and_then(|i| i.error.clone()) {
+                                    Some(e) => { let mut h = HashMap::new(); h.insert("message".into(), Value::str(e)); Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain }))) }
+                                    None => Value::Null,
+                                },
+                                _ => self.host.get_attr(id, "src").map(Value::str).unwrap_or(Value::str("")),
+                            }
+                        }
                         "style" => self.make_obj(ObjKind::Style(id)),
                         "classList" => self.make_obj(ObjKind::Classes(id)),
                         "nodeType" => Value::Num(self.host.node_type(id) as f64),
@@ -4539,6 +4591,29 @@ impl<'h> Interp<'h> {
                     return;
                 }
                 ObjKind::Element(id) => {
+                    if matches!(self.host.tag(id).as_str(), "audio" | "video") {
+                        if let Some(uid) = self.host.get_attr(id, "data-prism-media-uid") {
+                            match key {
+                                "currentTime" => crate::media::seek(&uid, v.to_num()),
+                                "volume" => { let n = v.to_num().clamp(0.0, 1.0); self.host.set_attr(id, "data-prism-volume", &n.to_string()); crate::media::set_volume(&uid, n); }
+                                "muted" => { let b = v.truthy(); crate::media::set_muted(&uid, b); self.host.set_attr(id, "muted", if b { "" } else { "__false" }); if !b { self.host.remove_attr(id, "muted"); } return; }
+                                "loop" => { let b = v.truthy(); crate::media::set_looped(&uid, b); if b { self.host.set_attr(id, "loop", ""); } else { self.host.remove_attr(id, "loop"); } return; }
+                                "src" => {
+                                    let sv = v.to_js_string();
+                                    self.host.set_attr(id, "src", &sv);
+                                    let path = resolve_media_path(&sv);
+                                    crate::media::set_src(&uid, &sv, path);
+                                    return;
+                                }
+                                "autoplay" | "controls" | "preload" => {
+                                    let sv = match &v { Value::Bool(b) => b.to_string(), _ => v.to_js_string() };
+                                    self.host.set_attr(id, key, &sv);
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     match key {
                         "nodeValue" | "data" => {
                             self.host.set_node_value(id, &v.to_js_string());
@@ -4877,6 +4952,50 @@ impl<'h> Interp<'h> {
     }
 
     fn call_native(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
+        if name.starts_with("media.") {
+            let node = self.this_node();
+            let uid = node.and_then(|id| self.host.get_attr(id, "data-prism-media-uid"));
+            let Some(uid) = uid else { return Ok(Value::Undef) };
+            match name {
+                "media.play" => {
+                    let _ = crate::media::play(&uid);
+                    // 返回已 resolve 的 Promise，兼容 `await video.play()`
+                    let h = HashMap::new();
+                    let p = Value::Obj(Rc::new(RefCell::new(Obj { props: h, kind: ObjKind::Plain })));
+                    if let Some(rc) = match &p { Value::Obj(r) => Some(r.clone()), _ => None } {
+                        let then_fn = self.native("promise.resolvedThen", 2);
+                        rc.borrow_mut().props.insert("then".into(), then_fn);
+                        rc.borrow_mut().props.insert("catch".into(), self.native("promise.noopCatch", 1));
+                    }
+                    return Ok(p);
+                }
+                "media.pause" => crate::media::pause(&uid),
+                "media.load" => {
+                    let src = node.and_then(|id| self.host.get_attr(id, "src")).unwrap_or_default();
+                    if !src.is_empty() { crate::media::set_src(&uid, &src, resolve_media_path(&src)); }
+                }
+                "media.canPlayType" => {
+                    let t = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                    if t.contains("wav") || t.contains("aac") || t.contains("mp3") || t.contains("ogg") || t.contains("mp4") || t.contains("mpeg") || t.contains("audio") {
+                        return Ok(Value::str("maybe"));
+                    }
+                    return Ok(Value::str(""));
+                }
+                _ => {}
+            }
+            return Ok(Value::Undef);
+        }
+        if name == "promise.resolvedThen" {
+            let cb = Self::arg(&args, 0);
+            let saved = self.this_val.take();
+            let r = self.call_value(cb, Vec::new());
+            self.this_val = saved;
+            let _ = r;
+            return Ok(Value::Undef);
+        }
+        if name == "promise.noopCatch" {
+            return Ok(Value::Undef);
+        }
         if name == "canvas.getContext" {
             let node = match &self.this_val {
                 Some(Value::Obj(o)) => match o.borrow().kind {
