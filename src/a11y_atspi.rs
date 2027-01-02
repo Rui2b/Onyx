@@ -175,6 +175,7 @@ struct Node {
     states: [u32; 2],
     dom_id: Option<usize>,
     interactive: bool,
+    has_text: bool,
 }
 
 struct Shared {
@@ -299,6 +300,11 @@ fn flatten(n: &A11yNode, parent: Option<usize>, out: &mut Vec<Node>) -> usize {
         states,
         dom_id: Some(n.node),
         interactive: is_interactive(&n.role),
+        has_text: matches!(
+            n.role.as_str(),
+            "heading" | "paragraph" | "link" | "button" | "textbox" | "searchbox" | "label" | "cell"
+                | "columnheader" | "rowheader" | "listitem" | "static" | "note" | "caption"
+        ),
     });
     let mut kids = Vec::new();
     for c in &n.children {
@@ -321,6 +327,7 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
         states: [0; 2],
         dom_id: None,
         interactive: false,
+        has_text: false,
     });
     out[0].states[0] |= 1 << (8 % 32); // enabled
     out[0].states[0] |= 1 << (24 % 32); // sensitive
@@ -337,6 +344,7 @@ fn build_nodes(doc: &Doc) -> Vec<Node> {
         states: [0; 2],
         dom_id: None,
         interactive: false,
+        has_text: false,
     });
     out[1].states[0] |= 1 << 8;
     out[1].states[0] |= 1 << 30;
@@ -684,6 +692,24 @@ fn ifaces(interactive: bool) -> Vec<&'static str> {
     v
 }
 
+fn ifaces_node(node: &Node) -> Vec<&'static str> {
+    let mut v = ifaces(node.interactive);
+    if node.has_text {
+        v.push("org.a11y.atspi.Text");
+    }
+    v
+}
+
+fn node_text(node: &Node) -> String {
+    if !node.desc.is_empty() {
+        node.desc.clone()
+    } else if node.role == 79 {
+        node.name.clone()
+    } else {
+        node.name.clone()
+    }
+}
+
 fn action_name(node: &Node) -> &'static str {
     if node.role == 88 { "jump" } else if node.role == 79 { "activate" } else { "click" }
 }
@@ -715,6 +741,18 @@ const INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS
     <method name="GetLocalizedActionName"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
     <method name="GetActionDescription"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
     <method name="GetKeyBinding"><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+  </interface>
+  <interface name="org.a11y.atspi.Text">
+    <property name="CharacterCount" type="i" access="read"/>
+    <property name="CaretOffset" type="i" access="read"/>
+    <method name="GetText"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetCharacterCount"><arg direction="out" type="i"/></method>
+    <method name="GetCharacterAtOffset"><arg direction="in" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetTextAtOffset"><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="s"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetSelectionCount"><arg direction="out" type="i"/></method>
+    <method name="GetCaretOffset"><arg direction="out" type="i"/></method>
+    <method name="SetCaretOffset"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="GetAttributes"><arg direction="in" type="i"/><arg direction="out" type="a{ss}"/></method>
   </interface>
   <interface name="org.freedesktop.DBus.Properties">
     <method name="Get"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="out" type="v"/></method>
@@ -755,6 +793,26 @@ fn read_i32_arg(lib: &Lib, msg: *mut c_void) -> Option<i32> {
     unsafe {
         let mut it = MessageIter::new();
         if (lib.iter_init)(msg, &mut it) == 0 || (lib.iter_arg_type)(&mut it) != DBUS_TYPE_INT32 {
+            return None;
+        }
+        let mut x: i32 = 0;
+        (lib.iter_get_basic)(&mut it, &mut x as *mut _ as *mut c_void);
+        Some(x)
+    }
+}
+
+fn read_int_arg_n(lib: &Lib, msg: *mut c_void, idx: usize) -> Option<i32> {
+    unsafe {
+        let mut it = MessageIter::new();
+        if (lib.iter_init)(msg, &mut it) == 0 {
+            return None;
+        }
+        for _ in 0..idx {
+            if (lib.iter_next)(&mut it) == 0 {
+                return None;
+            }
+        }
+        if (lib.iter_arg_type)(&mut it) != DBUS_TYPE_INT32 {
             return None;
         }
         let mut x: i32 = 0;
@@ -839,7 +897,19 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                     }
                     "Interfaces" => {
                         let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("as"));
-                        put_str_array(&lib, &mut v, &ifaces(node.interactive));
+                        put_str_array(&lib, &mut v, &ifaces_node(node));
+                        close_cont(&lib, &mut it, &mut v);
+                    }
+                    "CharacterCount" => {
+                        let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("i"));
+                        let c = node_text(node).chars().count() as i32;
+                        put_basic(&mut v, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
+                        close_cont(&lib, &mut it, &mut v);
+                    }
+                    "CaretOffset" => {
+                        let mut v = open_cont(&lib, &mut it, DBUS_TYPE_VARIANT, Some("i"));
+                        let c: i32 = 0;
+                        put_basic(&mut v, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
                         close_cont(&lib, &mut it, &mut v);
                     }
                     "NActions" => {
@@ -891,7 +961,7 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                 let mut de = open_cont(&lib, &mut arr, DBUS_TYPE_STRUCT, None);
                 put_str(&mut de, DBUS_TYPE_STRING, "Interfaces");
                 let mut v = open_cont(&lib, &mut de, DBUS_TYPE_VARIANT, Some("as"));
-                put_str_array(&lib, &mut v, &ifaces(node.interactive));
+                put_str_array(&lib, &mut v, &ifaces_node(node));
                 close_cont(&lib, &mut de, &mut v);
                 close_cont(&lib, &mut arr, &mut de);
                 // Parent
@@ -977,7 +1047,7 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                     let reply = (lib.new_method_return)(msg);
                     let mut it = MessageIter::new();
                     (lib.iter_init_append)(reply, &mut it);
-                    put_str_array(&lib, &mut it, &ifaces(node.interactive));
+                    put_str_array(&lib, &mut it, &ifaces_node(node));
                     send_reply(&lib, conn, reply);
                     return DBUS_HANDLER_RESULT_HANDLED;
                 }
@@ -1031,6 +1101,102 @@ extern "C" fn on_message(conn: *mut c_void, msg: *mut c_void, _user: *mut c_void
                         ""
                     };
                     put_str(&mut it, DBUS_TYPE_STRING, txt);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                _ => {}
+            }
+        }
+        if iface == "org.a11y.atspi.Text" && node.has_text {
+            let text: Vec<char> = node_text(node).chars().collect();
+            let n = text.len();
+            let reply_s = |reply: *mut c_void, s: &str| {
+                let mut it = MessageIter::new();
+                (lib.iter_init_append)(reply, &mut it);
+                put_str(&mut it, DBUS_TYPE_STRING, s);
+                send_reply(&lib, conn, reply);
+            };
+            match member.as_str() {
+                "GetText" => {
+                    let start = read_i32_arg(&lib, msg).unwrap_or(0).max(0) as usize;
+                    let raw_end = read_int_arg_n(&lib, msg, 1).unwrap_or(-1);
+                    let end = if raw_end < 0 { n } else { (raw_end as usize).min(n) };
+                    let end = end.max(start.min(n));
+                    let s: String = text[start.min(n)..end].iter().collect();
+                    reply_s((lib.new_method_return)(msg), &s);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetCharacterCount" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let c = n as i32;
+                    put_basic(&mut it, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetCharacterAtOffset" => {
+                    let off = read_i32_arg(&lib, msg).unwrap_or(-1);
+                    let c = if off >= 0 && (off as usize) < n { text[off as usize] as i32 } else { -1 };
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    put_basic(&mut it, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetTextAtOffset" => {
+                    let off = read_i32_arg(&lib, msg).unwrap_or(0).max(0) as usize;
+                    let off = off.min(n);
+                    let mut start = 0usize;
+                    let mut end = n;
+                    if off < n {
+                        let is_space = |c: char| c.is_whitespace();
+                        start = off;
+                        while start > 0 && !is_space(text[start - 1]) { start -= 1; }
+                        end = off;
+                        while end < n && !is_space(text[end]) { end += 1; }
+                        if start == end {
+                            end = (off + 1).min(n);
+                            start = off;
+                        }
+                    }
+                    let s: String = text[start..end].iter().collect();
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    put_str(&mut it, DBUS_TYPE_STRING, &s);
+                    let a = start as i32;
+                    put_basic(&mut it, DBUS_TYPE_INT32, &a as *const _ as *const c_void);
+                    let b = end as i32;
+                    put_basic(&mut it, DBUS_TYPE_INT32, &b as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetSelectionCount" | "GetCaretOffset" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let c: i32 = 0;
+                    put_basic(&mut it, DBUS_TYPE_INT32, &c as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "SetCaretOffset" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let bv: c_int = 0;
+                    put_basic(&mut it, b'b' as c_int, &bv as *const _ as *const c_void);
+                    send_reply(&lib, conn, reply);
+                    return DBUS_HANDLER_RESULT_HANDLED;
+                }
+                "GetAttributes" => {
+                    let reply = (lib.new_method_return)(msg);
+                    let mut it = MessageIter::new();
+                    (lib.iter_init_append)(reply, &mut it);
+                    let mut arr = open_cont(&lib, &mut it, DBUS_TYPE_ARRAY, Some("{ss}"));
+                    close_cont(&lib, &mut it, &mut arr);
                     send_reply(&lib, conn, reply);
                     return DBUS_HANDLER_RESULT_HANDLED;
                 }
