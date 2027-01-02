@@ -241,6 +241,8 @@ mod tests {
 
     #[test]
     fn save_lookup_delete_roundtrip() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::net::set_private_mode(false);
         let dir = std::env::temp_dir().join(format!("prism_pw_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("pw.txt");
@@ -265,6 +267,8 @@ mod tests {
 
     #[test]
     fn autofill_fills_login_form() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::net::set_private_mode(false);
         let dir = std::env::temp_dir().join(format!("prism_pw_dom_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("pw.txt");

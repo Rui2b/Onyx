@@ -40,6 +40,10 @@ mod imageio;
 #[cfg(target_os = "macos")]
 mod window_mac;
 
+/// 测试间共享进程全局状态（环境变量 / 无痕开关 / Cookie 罐）的串行锁。
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

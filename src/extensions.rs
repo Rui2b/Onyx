@@ -253,6 +253,7 @@ mod tests {
 
     #[test]
     fn discover_and_inject_extension() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("prism_ext_{}", std::process::id()));
         let ext_dir = dir.join("demo-ext");
         let _ = std::fs::create_dir_all(&ext_dir);

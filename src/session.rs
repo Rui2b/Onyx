@@ -3739,7 +3739,14 @@ impl Drop for Session {
         if self.session_dirty {
             self.save_session_state();
         }
-        crate::media::stop_all();
+        // 只释放本会话标签页拥有的媒体，避免影响同进程其它会话/测试
+        let mut uids: Vec<String> = Vec::new();
+        for t in &self.tabs {
+            uids.extend(page_media_uids(&t.page));
+        }
+        if !uids.is_empty() {
+            crate::media::release_page(&uids);
+        }
     }
 }
 
@@ -3863,6 +3870,7 @@ mod p1_session_tests {
 
     #[test]
     fn session_json_roundtrip_and_restore() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(json_unescape_str(&json_escape_str("a\"b\\c\n中文")), "a\"b\\c\n中文");
         let dir = std::env::temp_dir().join(format!("prism_p1_sess_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -3933,6 +3941,7 @@ mod p2_session_tests {
 
     #[test]
     fn background_tab_sleeps_and_wakes_preserving_state() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("prism_p2_sleep_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let a = dir.join("a.html");
@@ -3968,6 +3977,7 @@ mod p2_session_tests {
 
     #[test]
     fn private_mode_blocks_cookie_and_session_writes() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("prism_p2_priv_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let cookie_file = dir.join("cookies.txt");
@@ -4071,6 +4081,7 @@ mod p2_session_tests {
 
     #[test]
     fn extension_manifest_injects_css_and_js_into_loaded_page() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("prism_p2_ext_{}", std::process::id()));
         let ext = dir.join("exts").join("hello");
         let _ = std::fs::create_dir_all(&ext);
@@ -4096,6 +4107,7 @@ mod p2_session_tests {
 
     #[test]
     fn p2_showcase_screenshots_if_requested() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(out_dir) = std::env::var("PRISM_P2_SHOT_DIR") else { return };
         let dir = std::env::temp_dir().join(format!("prism_p2_shot_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
