@@ -14,6 +14,7 @@ mod gif;
 mod js;
 mod jsmod;
 mod html;
+mod http2;
 mod jpeg;
 mod cff;
 mod layout;
@@ -102,6 +103,7 @@ fn usage() {
          --private          以无痕模式启动（不写 Cookie / 会话 / 密码 / localStorage）\n  \
          --a11y             打印无障碍树 JSON（角色/名称/值/状态/子节点）\n  \
          --check-update     检查 GitHub Release 是否有新版本\n\
+         --update           检查并自动下载安装更新（替换当前可执行文件）\n  \
          \n\
          分发（引擎自己打包自己，不借助 dpkg-deb / xar / tar）:\n  \
          --make-deb <out.deb>     生成 Debian 安装包\n  \
@@ -340,6 +342,14 @@ fn main() {
         println!("{}", update::format_result(&r));
         if matches!(r, update::CheckResult::UpdateAvailable { .. }) {
             std::process::exit(2);
+        }
+        return;
+    }
+    if args[0] == "--update" {
+        let msg = update::download_and_install();
+        println!("{msg}");
+        if msg.contains("失败") || msg.contains("无法") || msg.contains("没有匹配") {
+            std::process::exit(1);
         }
         return;
     }

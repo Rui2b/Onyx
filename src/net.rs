@@ -61,6 +61,17 @@ impl Read for Stream {
     }
 }
 
+impl Stream {
+    /// ALPN 协商结果是否为 h2（只有 TLS 连接才可能为真）。
+    fn is_h2(&self) -> bool {
+        match self {
+            #[cfg(feature = "tls")]
+            Stream::Tls(s) => s.conn.alpn_protocol() == Some(b"h2".as_slice()),
+            _ => false,
+        }
+    }
+}
+
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
@@ -91,11 +102,16 @@ fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
         if std::env::var("PRISM_TLS_DEBUG").is_ok() {
             eprintln!("[tls] 根证书 {} 张（内置 {} + 系统）", roots.len(), system);
         }
-        std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        // P6：ALPN 协商 HTTP/2（PRISM_HTTP2=0 可强制回退 HTTP/1.1 做对照）
+        if std::env::var("PRISM_HTTP2").map(|v| v != "0").unwrap_or(true) {
+            cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        } else {
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
+        std::sync::Arc::new(cfg)
     })
     .clone()
 }
@@ -105,13 +121,28 @@ fn tls_connect(host: &str, port: u16) -> Result<Stream, String> {
     let prof = std::env::var("PRISM_TLS_DEBUG").is_ok();
     let t0 = std::time::Instant::now();
     let config = tls_config();
+    if std::env::var("PRISM_H2_DEBUG").is_ok() {
+        eprintln!("[tls] {host} cfg alpn={:?}", config.alpn_protocols);
+    }
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|e| format!("SNI 名称非法 {host}: {e}"))?;
     let conn = rustls::ClientConnection::new(config, name)
         .map_err(|e| format!("TLS 初始化失败: {e}"))?;
     let sock = connect_tcp(host, port)?;
     if prof { eprintln!("[tls] {host}: tcp+cfg {:?}", t0.elapsed()); }
-    Ok(Stream::Tls(Box::new(rustls::StreamOwned::new(conn, sock))))
+    let mut st = Stream::Tls(Box::new(rustls::StreamOwned::new(conn, sock)));
+    // P6：先完成 TLS 握手，才能读到 ALPN 协商结果（决定走 h2 还是 HTTP/1.1）
+    if let Stream::Tls(t) = &mut st {
+        while t.conn.is_handshaking() {
+            t.conn.complete_io(&mut t.sock).map_err(|e| format!("TLS 握手失败: {e}"))?;
+        }
+    }
+    if std::env::var("PRISM_H2_DEBUG").is_ok() {
+        if let Stream::Tls(t) = &st {
+            eprintln!("[tls] {host} alpn={:?} handshaking={} proto={:?}", t.conn.alpn_protocol(), t.conn.is_handshaking(), t.conn.protocol_version());
+        }
+    }
+    Ok(st)
 }
 
 /// 读取系统 CA 包（PEM），这样企业代理/自签根也能被浏览器信任。
@@ -840,6 +871,35 @@ pub fn fetch_github_json(url: &str, token: Option<&str>) -> Result<Response, Str
     fetch_request(&u, "GET", None, None, &headers, None, false, 5)
 }
 
+/// P6：下载 Release 资产（可带 token；跨主机重定向时自动去掉 Authorization）。
+pub fn fetch_asset(url: &str, token: Option<&str>) -> Result<Response, String> {
+    let mut cur = Url::parse(url)?;
+    let mut auth = token.filter(|t| !t.trim().is_empty()).map(|t| format!("Bearer {}", t.trim()));
+    for _hop in 0..8 {
+        let mut headers = vec![
+            ("Accept".to_string(), "application/octet-stream".to_string()),
+            ("User-Agent".to_string(), "Prism-1.0".to_string()),
+            ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
+        ];
+        if let Some(a) = &auth {
+            headers.push(("Authorization".to_string(), a.clone()));
+        }
+        let resp = fetch_once(&cur, None, "GET", None, &headers, false)?;
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp.header("location").map(|s| s.to_string()) {
+                let next = cur.resolve(&loc).ok_or_else(|| "更新包重定向地址无效".to_string())?;
+                if next.host != cur.host {
+                    auth = None;
+                }
+                cur = next;
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err("更新包重定向次数过多".into())
+}
+
 /// JS fetch：带页面 origin 的 CORS 请求。
 /// 跨源时自动发 Origin 头、非简单请求先 OPTIONS 预检、校验 ACAO。
 pub fn fetch_cors(
@@ -970,6 +1030,10 @@ fn fetch_once(
     let t_open = std::time::Instant::now();
     let mut stream = open_stream(url)?;
     let open_ms = t_open.elapsed().as_millis();
+    // P6：服务器通过 ALPN 选中 h2 → 走自研 HTTP/2 客户端（否则继续 HTTP/1.1）
+    if stream.is_h2() {
+        return fetch_once_h2(url, want, method, body, headers, send_cookies, &mut stream);
+    }
     let mut extra = String::new();
     let mut has_ct = false;
     let mut has_cl = false;
@@ -1112,6 +1176,85 @@ fn fetch_once(
     }
 
     Ok(Response { status, headers, body, url: url.clone() })
+}
+
+/// P6：在已经协商为 h2 的 TLS 连接上完成一次请求（含 Cookie、gzip/deflate 解压）。
+fn fetch_once_h2(
+    url: &Url,
+    want: Option<&str>,
+    method: &str,
+    body: Option<&[u8]>,
+    headers: &[(String, String)],
+    send_cookies: bool,
+    stream: &mut Stream,
+) -> Result<Response, String> {
+    let mut hdrs: Vec<(String, String)> = Vec::new();
+    let mut has_ct = false;
+    let mut has_cl = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-type") { has_ct = true; }
+        if k.eq_ignore_ascii_case("content-length") { has_cl = true; }
+        hdrs.push((k.clone(), v.clone()));
+    }
+    if let Some(b) = body {
+        if !has_ct {
+            hdrs.push(("content-type".into(), "application/x-www-form-urlencoded".into()));
+        }
+        if !has_cl {
+            hdrs.push(("content-length".into(), b.len().to_string()));
+        }
+    }
+    hdrs.push(("user-agent".into(), "Prism/1.0 (+Onyx; pure-rust engine)".into()));
+    hdrs.push((
+        "accept".into(),
+        want.unwrap_or("text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8").to_string(),
+    ));
+    hdrs.push(("accept-encoding".into(), "gzip".into()));
+    if send_cookies {
+        let ck = cookie_header_for_url(url);
+        if !ck.is_empty() {
+            hdrs.push(("cookie".into(), ck));
+        }
+    }
+    let t_h2 = std::time::Instant::now();
+    let r = crate::http2::request(
+        stream,
+        method,
+        &url.scheme,
+        &url.host_header(),
+        &url.request_target(),
+        &hdrs,
+        body,
+    )?;
+    if std::env::var("PRISM_H2_DEBUG").is_ok() {
+        eprintln!("[h2] {} {} → {} ({} B, {:?})", method, url.display(), r.status, r.body.len(), t_h2.elapsed());
+    }
+    let mut out_headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in r.headers {
+        let low = k.to_ascii_lowercase();
+        if low == "set-cookie" {
+            store_set_cookie(url, &v);
+        }
+        out_headers.push((low, v));
+    }
+    let mut resp_body = r.body;
+    let encoding = out_headers
+        .iter()
+        .find(|(k, _)| k == "content-encoding")
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if encoding.contains("gzip") {
+        if let Some(g) = gunzip(&resp_body) {
+            resp_body = g;
+        }
+    } else if encoding.contains("deflate") {
+        if let Ok(d) = crate::deflate::zlib_decompress(&resp_body) {
+            resp_body = d;
+        } else if let Ok(d) = inflate(&resp_body) {
+            resp_body = d;
+        }
+    }
+    Ok(Response { status: r.status, headers: out_headers, body: resp_body, url: url.clone() })
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

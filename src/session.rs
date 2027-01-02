@@ -555,7 +555,7 @@ fn hit_rect(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
 }
 
-const MENU_ITEMS: [&str; 12] = ["新标签页", "书签管理", "密码管理", "扩展管理", "页面查找", "设置", "保存页面", "下载列表", "刷新页面", "无痕模式", "无障碍树", "检查更新"];
+const MENU_ITEMS: [&str; 13] = ["新标签页", "书签管理", "密码管理", "扩展管理", "页面查找", "设置", "保存页面", "下载列表", "刷新页面", "无痕模式", "无障碍树", "检查更新", "安装更新"];
 
 fn menu_rect(w: f32) -> Rect {
     rect(w - SB_W - 212.0, TAB_H + 4.0, 208.0, MENU_ITEMS.len() as f32 * 30.0 + 8.0)
@@ -1938,6 +1938,10 @@ impl Session {
             11 => {
                 let res = crate::update::check_now();
                 let msg = crate::update::format_result(&res);
+                self.notice(msg);
+            }
+            12 => {
+                let msg = crate::update::download_and_install();
                 self.notice(msg);
             }
             _ => {}

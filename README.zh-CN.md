@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 4.8 万行 Rust**（36 个模块），P5 测试数：macOS 上 **156 个全部通过**、Linux 上 **155 个全部通过**，release 可执行文件约 5 MB。
+**约 4.9 万行 Rust**（37 个模块），P6 测试数：macOS 上 **161 个全部通过**、Linux 上 **160 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -62,6 +62,10 @@ cargo build --release
 - **下载与上传**：`<a download>`、`data:` URL、表单提交写入 `~/Downloads`（唯一文件名、`Content-Disposition` 文件名、本地路径复制）；`input type=file` 路径输入面板、`input.files`（name/size/type）与 `multipart/form-data` 上传请求体。
 - **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
 - **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
+
+**本轮 P6 能力**：
+- **HTTP/2 客户端**：TLS 上通过 ALPN 协商 `h2`（服务器或中间网络不允许时自动回退 HTTP/1.1，`PRISM_HTTP2=0` 可强制关闭）；自研 HPACK 编解码（静态表 + 动态表 + RFC 7541 Huffman 解码）；处理 SETTINGS / HEADERS / CONTINUATION / DATA / WINDOW_UPDATE / PING / RST_STREAM / GOAWAY 帧，连接级与流级流控窗口更新，响应 gzip/deflate 解压，Cookie 读写照常。限制：每个请求一条连接，不做同连接多路复用与服务器推送，也不支持 HTTP/3（QUIC）。
+- **自安装自动更新**：主菜单新增可见按钮「安装更新」，CLI 新增 `prism --update`；检查 GitHub Release → 下载本平台安装包（private 仓库支持 `PRISM_UPDATE_TOKEN`，跨主机重定向自动去掉 Authorization）→ 用自研解析器直接从 `.pkg`（xar → cpio）或 `.deb`（ar → tar）里取出新二进制 → 校验平台魔数 → 原子替换当前可执行文件（Windows 走安装包的 `/S` 静默模式，先把正在运行的 `prism.exe` 改名为 `prism.exe.old` 再写入新版本）；没有写权限时明确报错提示用管理员权限或手动安装。
 
 **本轮 P5 能力**：
 - **ES Modules**：`<script type="module">` 生效，支持静态 `import`/`export`（默认/具名/重导出/命名空间/`export *`）、动态 `import()`、`import.meta`、模块独立作用域、循环依赖先登记后执行；自研 JS 词法器（`src/jsmod.rs`）把顶层声明改写成运行时调用，本地/`file://`/HTTP 路径都能解析（裸模块名报错）。限制：导入绑定是按值快照而非实时绑定，不支持 import map 和顶层 await。
@@ -318,10 +322,10 @@ DOM         : 413 元素 / 695 文本节点
 - 音视频：`<video>` 视频帧依赖外部 `ffmpeg`/`ffprobe`（没有内置解码器；未安装 ffmpeg 时回退 poster/占位 + 控制条；无硬件解码、字幕、全屏）；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。
 - 扩展：支持 manifest 内容脚本（`matches` 通配、注入 CSS/JS）、启用/禁用和最小 `chrome`/`browser` 兼容层（`runtime.id`/`getManifest()`、localStorage 版 `storage.local`）；没有完整 WebExtension API、后台页、权限校验或 Chrome 商店包兼容。
 - 无障碍：已有 ARIA 树/角色/名称/值、JSON 导出、可见面板和基础 Tab/Enter 键盘导航，尚未接 VoiceOver/Narrator/AT-SPI 等平台读屏桥。
-- 更新：只做检查与提示，不自动下载/替换运行中的二进制；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
+- 更新：检查更新与自安装更新均已实现（`--check-update`、`--update`，菜单「检查更新」「安装更新」）；自更新会替换当前正在运行的可执行文件，需要对该文件有写权限，否则请用管理员权限或手动安装下载的安装包（Windows 通过安装包 `/S` 静默安装）；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
 - 真机验证：Linux `.deb` 在构建环境内解包/启动校验；Windows 安装包只做交叉编译，未在真实 Windows x64/arm64 机器上安装运行验证。
 - DPI：Windows 初始缩放与 Linux `Xft.dpi`/工具包环境变量已接入，尚未实现逐显示器热插拔/实时 DPI 变更。
-- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；ES Modules 已实现（按值快照绑定，无裸模块名/import map/顶层 await）；仍没有 Service Worker、WebGL 与真正的 HTTP/2/HTTP/3；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
+- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；ES Modules 已实现（按值快照绑定，无裸模块名/import map/顶层 await）；TLS 连接会在 ALPN 协商出 `h2` 时自动使用自研 HTTP/2 客户端（每请求一条连接，不做多路复用与服务器推送）；仍没有 Service Worker、WebGL 与 HTTP/3（QUIC）；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
 - Canvas：没有 WebGL（2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText）。
 - **`.pkg` 的 `Bom` 索引**：`Installer.app` 需要它，Linux 侧生成不了；在 macOS 上用 `mkbom` 对定版二进制生成后 `--make-pkg <out.pkg> --bom <bom>` 即可打出能双击装的 flat package（不带 `--bom` 的包只能被 `xar`/`pkgutil` 展开）。
 - 压缩只支持 gzip/deflate（不支持 brotli）。

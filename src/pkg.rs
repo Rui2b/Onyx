@@ -549,6 +549,115 @@ fn field(xml: &str, tag: &str) -> Option<String> {
     Some(after[gt + 1..close].trim().to_string())
 }
 
+// ---------------------------------------------------------------- P6：从安装包反向取出二进制（自更新用）
+
+fn ar_members(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !data.starts_with(b"!<arch>\n") {
+        return Err("不是 ar 归档".into());
+    }
+    let mut out = Vec::new();
+    let mut i = 8usize;
+    while i + 60 <= data.len() {
+        let hdr = &data[i..i + 60];
+        if &hdr[58..60] != b"`\n" {
+            return Err("ar 成员头损坏".into());
+        }
+        let raw_name = String::from_utf8_lossy(&hdr[0..16]).trim().to_string();
+        let size: usize = String::from_utf8_lossy(&hdr[48..58]).trim().parse().map_err(|_| "ar 成员大小非法".to_string())?;
+        let body_start = i + 60;
+        let body_end = body_start.checked_add(size).ok_or("ar 大小溢出")?;
+        if body_end > data.len() {
+            return Err("ar 成员越界".into());
+        }
+        let (name, body) = if let Some(len_s) = raw_name.strip_prefix("#1/") {
+            let len: usize = len_s.parse().unwrap_or(0);
+            if len > size {
+                return Err("ar 长名越界".into());
+            }
+            let n = String::from_utf8_lossy(&data[body_start..body_start + len]).trim_end_matches('\0').to_string();
+            (n, data[body_start + len..body_end].to_vec())
+        } else {
+            (raw_name.trim_end_matches('/').to_string(), data[body_start..body_end].to_vec())
+        };
+        out.push((name, body));
+        i = body_end + (size % 2);
+    }
+    Ok(out)
+}
+
+/// 读 ustar tar（文件名 / 大小 / 内容）；只做读取，不校验 checksum。
+fn tar_list(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 512 <= data.len() {
+        let h = &data[i..i + 512];
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        let cstr = |a: usize, b: usize| -> String {
+            let s = &h[a..b];
+            let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+            String::from_utf8_lossy(&s[..end]).to_string()
+        };
+        let name = cstr(0, 100);
+        let size = usize::from_str_radix(cstr(124, 136).trim(), 8).unwrap_or(0);
+        let prefix = cstr(345, 500);
+        let full = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        let body_start = i + 512;
+        let body_end = body_start + size;
+        if body_end > data.len() {
+            return Err("tar 条目越界".into());
+        }
+        let ty = h[156];
+        if ty == b'0' || ty == 0 {
+            out.push((full, data[body_start..body_end].to_vec()));
+        }
+        i = body_start + ((size + 511) / 512) * 512;
+    }
+    Ok(out)
+}
+
+/// 从 macOS `.pkg` 里取出 `usr/local/bin/prism` 二进制。
+pub fn extract_binary_from_pkg(data: &[u8]) -> Result<Vec<u8>, String> {
+    let (files, _) = xar_list(data)?;
+    let payload = files
+        .iter()
+        .find(|(n, _)| n.ends_with("Payload"))
+        .ok_or_else(|| "pkg 内缺少 Payload".to_string())?
+        .1
+        .clone();
+    let raw = gunzip(&payload)?;
+    let entries = cpio_list(&raw)?;
+    for (name, _mode, body) in entries {
+        let n = name.trim_start_matches("./");
+        if n == "usr/local/bin/prism" || n == "usr/bin/prism" || n == "bin/prism" {
+            return Ok(body);
+        }
+    }
+    Err("pkg 的 Payload 里没有 usr/local/bin/prism".into())
+}
+
+/// 从 Debian `.deb`（ar + data.tar.gz）里取出 `/usr/bin/prism` 二进制。
+pub fn extract_binary_from_deb(data: &[u8]) -> Result<Vec<u8>, String> {
+    let members = ar_members(data)?;
+    let (name, raw) = members
+        .iter()
+        .find(|(n, _)| n.starts_with("data.tar"))
+        .ok_or_else(|| "deb 内缺少 data.tar*".to_string())?;
+    let tar_bytes = if name.ends_with(".gz") || !name.ends_with(".tar") {
+        gunzip(raw)?
+    } else {
+        raw.clone()
+    };
+    for (path, body) in tar_list(&tar_bytes)? {
+        let n = path.trim_start_matches("./");
+        if n == "usr/bin/prism" || n == "usr/local/bin/prism" {
+            return Ok(body);
+        }
+    }
+    Err("deb 的 data.tar 里没有 usr/bin/prism".into())
+}
+
 // ---------------------------------------------------------------- 上层：三种分发
 
 pub const APP_ID: &str = "prism";
@@ -1083,4 +1192,22 @@ pub fn build_app(dir: &std::path::Path, binary: &[u8], version: &str) -> Result<
     let icns = res.join("prism.icns");
     std::fs::write(&icns, icon_icns()).map_err(|e| format!("写 {} 失败: {e}", icns.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod p6_tests {
+    use super::*;
+
+    #[test]
+    fn p6_extract_binary_roundtrip_from_pkg_and_deb() {
+        let bin = b"\x7fELF-fake-prism-binary-payload-1234567890".to_vec();
+        let pkg = build_pkg(&bin, "1.0", None);
+        let got = extract_binary_from_pkg(&pkg).unwrap();
+        assert_eq!(got, bin, "从 pkg 取回的二进制应与打包输入一致");
+        let deb = build_deb_arch(&bin, "1.0", "amd64");
+        let got2 = extract_binary_from_deb(&deb).unwrap();
+        assert_eq!(got2, bin, "从 deb 取回的二进制应与打包输入一致");
+        assert!(extract_binary_from_deb(b"not-a-deb").is_err());
+        assert!(extract_binary_from_pkg(b"not-a-pkg").is_err());
+    }
 }
