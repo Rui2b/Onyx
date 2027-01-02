@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 4.9 万行 Rust**（37 个模块），P6 测试数：macOS 上 **161 个全部通过**、Linux 上 **160 个全部通过**，release 可执行文件约 5 MB。
+**约 5.4 万行 Rust**（39 个模块），P7 测试数：macOS 上 **174 个全部通过**、Linux 上 **173 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -62,6 +62,10 @@ cargo build --release
 - **下载与上传**：`<a download>`、`data:` URL、表单提交写入 `~/Downloads`（唯一文件名、`Content-Disposition` 文件名、本地路径复制）；`input type=file` 路径输入面板、`input.files`（name/size/type）与 `multipart/form-data` 上传请求体。
 - **标签页与会话恢复**：多标签、活动标签与滚动位置持久化到 `~/.prism-session.json`（可用 `PRISM_SESSION_FILE` 覆盖），下次从起始页启动时恢复；关闭标签可用 `Ctrl+Shift+T` 重新打开（最多 16 条）。
 - **布局修复**：flex 项带 padding/border 的 `content-box` 宽度计算已修正（此前相邻卡片会重叠），`--stats` 渲染截图里的卡片已不再重叠。
+
+**本轮 P7 能力**：
+- **WebGL 1.0 软件实现**：`<canvas>.getContext('webgl')` 可用，新建 `src/webgl.rs`：自研 GLSL ES 1.0 子集解释器（attribute/uniform/varying、vec/mat 类型与 swizzle、常用内置函数含 `texture2D`、用户函数、if/for/while/三目/复合赋值）+ 纯 Rust 软件光栅器（TRIANGLES / STRIP / FAN / POINTS、深度测试 8 种函数、裁剪框、剔除面、混合因子表、NEAREST/LINEAR 采样与 3 种 wrap、`readPixels`、`drawArrays`/`drawElements`、类型化数组、约 200 个 GL 常量）；画好的位图与 Canvas 2D 一样交给布局/绘制层上屏。没做：FBO/renderbuffer、模板缓冲、立方体/3D/压缩纹理、扩展（`getExtension` 恒为 null）、mipmap 生成、LINES 图元、GLSL 预处理器宏；片元是逐像素解释执行，没有 GPU 加速，所以慢。
+- **Service Worker 与 Cache Storage**：新建 `src/sw.rs`：`navigator.serviceWorker.register(脚本[, {scope}])` 把本地或 HTTP 的 worker 脚本装进独立的 Onyx JS 解释器线程；`self.addEventListener('fetch', ...)` / `onfetch` 收到 `FetchEvent`（`request.url/method/headers/text()`、`respondWith`、`waitUntil`、`passThroughOnException`），`self.skipWaiting()` / `clients.claim()` 可调用（不派发 install/activate 生命周期事件）；页面 `fetch()` 命中已注册作用域（最长前缀优先）时交给 worker，`respondWith` 给的响应（支持多级 then 链）返回给页面，没给就走网络。Cache Storage（`caches.open/has/delete/keys/match`，`cache.put/match/matchAll/add/addAll/delete/keys`）落盘到 `PRISM_SW_CACHE`（默认 `~/.prism-sw-cache.bin`）；新增 `Response` / `Headers` / `Request` 构造器，`response.text()/json()/arrayBuffer()/clone()` 返回 Promise。顺带修了 Promise：`then` 会等前驱 Promise 落定、会沿嵌套 then 链继续取值（之前嵌套链会提前拿到 undefined）。
 
 **本轮 P6 能力**：
 - **HTTP/2 客户端**：TLS 上通过 ALPN 协商 `h2`（服务器或中间网络不允许时自动回退 HTTP/1.1，`PRISM_HTTP2=0` 可强制关闭）；自研 HPACK 编解码（静态表 + 动态表 + RFC 7541 Huffman 解码）；处理 SETTINGS / HEADERS / CONTINUATION / DATA / WINDOW_UPDATE / PING / RST_STREAM / GOAWAY 帧，连接级与流级流控窗口更新，响应 gzip/deflate 解压，Cookie 读写照常。限制：每个请求一条连接，不做同连接多路复用与服务器推送，也不支持 HTTP/3（QUIC）。
@@ -325,8 +329,8 @@ DOM         : 413 元素 / 695 文本节点
 - 更新：检查更新与自安装更新均已实现（`--check-update`、`--update`，菜单「检查更新」「安装更新」）；自更新会替换当前正在运行的可执行文件，需要对该文件有写权限，否则请用管理员权限或手动安装下载的安装包（Windows 通过安装包 `/S` 静默安装）；private 仓库需设置 `PRISM_UPDATE_TOKEN`。
 - 真机验证：Linux `.deb` 在构建环境内解包/启动校验；Windows 安装包只做交叉编译，未在真实 Windows x64/arm64 机器上安装运行验证。
 - DPI：Windows 初始缩放与 Linux `Xft.dpi`/工具包环境变量已接入，尚未实现逐显示器热插拔/实时 DPI 变更。
-- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；ES Modules 已实现（按值快照绑定，无裸模块名/import map/顶层 await）；TLS 连接会在 ALPN 协商出 `h2` 时自动使用自研 HTTP/2 客户端（每请求一条连接，不做多路复用与服务器推送）；仍没有 Service Worker、WebGL 与 HTTP/3（QUIC）；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
-- Canvas：没有 WebGL（2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText）。
+- JS：WebSocket/EventSource 与 Timer 由帧循环轮询；Web Worker 已支持独立线程与 postMessage/onmessage（无 importScripts、结构化克隆与嵌套 Worker）；ES Modules 已实现（按值快照绑定，无裸模块名/import map/顶层 await）；TLS 连接会在 ALPN 协商出 `h2` 时自动使用自研 HTTP/2 客户端（每请求一条连接，不做多路复用与服务器推送）；仍没有 HTTP/3（QUIC）；Service Worker 目前只拦截页面 `fetch()`（不派发 install/activate 事件，不支持 navigation preload、后台同步/推送与 `clients` 枚举，worker 线程活到进程退出或作用域被重新注册为止）；WebGL 1.0 是软件子集实现（见 P7 条目），速度慢；`async` 是「同步执行 + Promise 包装」，不是真事件循环；`Proxy` 只实现了 `get` / `set` 两个陷阱（没有 `apply`/`construct`/`has`/`ownKeys`），`Map` / `Set` / `Symbol` 已支持，正则捕获组与事件捕获/冒泡已支持。
+- Canvas：2D 已有矩形/路径/描边/圆弧/渐变/裁剪/变换/save-restore/drawImage/fillText；WebGL 只有上面 P7 的软件 1.0 子集，没有硬件加速。
 - **`.pkg` 的 `Bom` 索引**：`Installer.app` 需要它，Linux 侧生成不了；在 macOS 上用 `mkbom` 对定版二进制生成后 `--make-pkg <out.pkg> --bom <bom>` 即可打出能双击装的 flat package（不带 `--bom` 的包只能被 `xar`/`pkgutil` 展开）。
 - 压缩只支持 gzip/deflate（不支持 brotli）。
 

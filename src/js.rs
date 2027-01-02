@@ -191,6 +191,8 @@ pub enum ObjKind {
     Regex(String, String),
     /// Canvas 2D 上下文：绑定的节点 id + 位图
     Canvas(usize, Rc<RefCell<crate::canvas::Canvas>>),
+    /// P7：WebGL 上下文：绑定的节点 id + 软件光栅器
+    WebGL(usize, Rc<RefCell<crate::webgl::WebGl>>),
     /// createLinearGradient / createRadialGradient 的返回值
     Gradient(Rc<RefCell<crate::canvas::Gradient>>),
     /// Map：有序的键值对（键按 JS 语义做同值比较）
@@ -2054,6 +2056,12 @@ pub struct JsState {
     next_timer_id: u64,
     /// 本页的 canvas 上下文（节点 id → 位图）
     canvases: std::collections::HashMap<usize, Rc<RefCell<crate::canvas::Canvas>>>,
+    /// P7：本页的 WebGL 上下文（节点 id → 软件光栅器）
+    webgls: std::collections::HashMap<usize, Rc<RefCell<crate::webgl::WebGl>>>,
+    /// P7：最近一次 `new TypeArray(...)` 的构造器名（typed.ctor 据此定标签/原型）
+    native_ctor: String,
+    /// P7：WebGL 上下文对象缓存（同一画布重复 getContext 返回同一对象）
+    webgl_objs: HashMap<usize, Value>,
     /// 懒加载的字体集（canvas 的 fillText 用）
     fonts: Option<Rc<RefCell<crate::font::Fonts>>>,
     /// canvas 上下文 save/restore 的样式栈
@@ -2142,6 +2150,9 @@ impl JsState {
             timers: Vec::new(),
             next_timer_id: 1,
             canvases: std::collections::HashMap::new(),
+            webgls: std::collections::HashMap::new(),
+            native_ctor: String::new(),
+            webgl_objs: HashMap::new(),
             fonts: None,
             ctx_stack: std::collections::HashMap::new(),
             micro: Vec::new(),
@@ -2287,6 +2298,42 @@ impl<'h> Interp<'h> {
                 ("onLine", Value::Bool(true)),
             ],
         );
+        // P7：Service Worker / Cache Storage 全局对象
+        let caches_open = self.native("caches.open", 1);
+        let caches_has = self.native("caches.has", 1);
+        let caches_delete = self.native("caches.delete", 1);
+        let caches_keys = self.native("caches.keys", 0);
+        let caches_match = self.native("caches.match", 1);
+        let caches = self.make_obj_with(
+            ObjKind::Plain,
+            vec![
+                ("open", caches_open),
+                ("has", caches_has),
+                ("delete", caches_delete),
+                ("keys", caches_keys),
+                ("match", caches_match),
+            ],
+        );
+        self.globals.declare("caches", caches);
+        let resp_ctor = self.make_ctor("Response", "sw.Response.ctor");
+        self.globals.declare("Response", resp_ctor);
+        let req_ctor = self.make_ctor("Request", "sw.Request.ctor");
+        self.globals.declare("Request", req_ctor);
+        let headers_ctor = self.make_ctor("Headers", "sw.Headers.ctor");
+        self.globals.declare("Headers", headers_ctor);
+        let sw_register = self.native("sw.register", 2);
+        let sw_get_regs = self.native("sw.getRegistrations", 0);
+        let sw_ready = self.make_promise(Value::Undef);
+        let sw_obj = self.make_obj_with(
+            ObjKind::Plain,
+            vec![
+                ("register", sw_register),
+                ("getRegistrations", sw_get_regs),
+                ("controller", Value::Null),
+                ("ready", sw_ready),
+            ],
+        );
+        if let Value::Obj(n) = &nav { n.borrow_mut().props.insert("serviceWorker".into(), sw_obj); }
         self.globals.declare("navigator", nav);
         // P1：Web Components / MutationObserver / Event 等构造器
         let ev_ctor = self.native("Event.ctor", 2);
@@ -2410,6 +2457,14 @@ impl<'h> Interp<'h> {
         self.globals.declare("addEventListener", w_add);
         self.globals.declare("removeEventListener", w_remove);
         self.globals.declare("dispatchEvent", w_dispatch);
+        {
+            let skip_waiting = self.native("sw.skipWaiting", 0);
+            let clients_claim = self.native("sw.clientsClaim", 0);
+            let clients = self.make_obj_with(ObjKind::Plain, vec![("claim", clients_claim)]);
+            let mut w = self.window_obj.borrow_mut();
+            w.props.insert("skipWaiting".into(), skip_waiting);
+            w.props.insert("clients".into(), clients);
+        }
         // TextEncoder / TextDecoder
         let te_encode = self.native("textEncoder.encode", 1);
         let te_proto = Rc::new(RefCell::new(Obj {
@@ -2739,20 +2794,44 @@ impl<'h> Interp<'h> {
         while !self.micro.is_empty() && rounds < 4096 {
             rounds += 1;
             let batch = std::mem::take(&mut self.micro);
+            let mut requeue: Vec<(Value, Value, Value)> = Vec::new();
+            let mut ran = 0usize;
             for (target, src, cb) in batch {
+                // 前驱 Promise 还没落定：留到下一轮再跑（保持注册顺序）
+                if value_pending(&src) {
+                    requeue.push((target, src, cb));
+                    continue;
+                }
+                ran += 1;
                 let val = unwrap_promise(&src);
                 let saved = self.this_val.take();
                 let r = self.call_value(cb, vec![val]);
                 self.this_val = saved;
-                let out = match r {
-                    Ok(v) => unwrap_promise(&v),
+                // 回调可能返回一个还没落定的 Promise（then 链嵌套）：记住原始返回值，
+                // 由 unwrap_promise 在链头落定后继续往下拆（P7）。
+                let raw = match r {
+                    Ok(v) => v,
                     Err(e) => {
                         self.errors.push(e);
                         Value::Undef
                     }
                 };
+                let out = unwrap_promise(&raw);
                 if let Value::Obj(o) = &target {
-                    o.borrow_mut().props.insert("__value".into(), out);
+                    let mut b = o.borrow_mut();
+                    b.props.insert("__value".into(), out);
+                    b.props.insert("__follow".into(), raw);
+                    b.props.insert("__settled".into(), Value::Bool(true));
+                }
+            }
+            if !requeue.is_empty() {
+                // 新排进来的微任务优先，等待前驱的放回队尾
+                let mut all = std::mem::take(&mut self.micro);
+                all.extend(requeue);
+                self.micro = all;
+                if ran == 0 {
+                    // 这一轮没有任何进展（前驱要等定时器/IO 才有结果）：先退出，别空转
+                    break;
                 }
             }
         }
@@ -2957,6 +3036,44 @@ impl<'h> Interp<'h> {
         Value::Obj(Rc::new(RefCell::new(obj)))
     }
 
+    /// P7：`<canvas>` 的 `getContext('webgl')`：同一个节点只建一次上下文，挂上常量与方法表
+    fn webgl_ctx(&mut self, node: usize) -> Value {
+        if let Some(v) = self.webgl_objs.get(&node) {
+            return v.clone();
+        }
+        let rc = match self.webgls.get(&node) {
+            Some(rc) => rc.clone(),
+            None => {
+                let w = self
+                    .host
+                    .get_attr(node, "width")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(300)
+                    .clamp(1, 4096);
+                let h = self
+                    .host
+                    .get_attr(node, "height")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(150)
+                    .clamp(1, 4096);
+                let rc = Rc::new(RefCell::new(crate::webgl::WebGl::new(w, h)));
+                self.webgls.insert(node, rc.clone());
+                rc
+            }
+        };
+        let mut obj = Obj { props: HashMap::new(), kind: ObjKind::WebGL(node, rc) };
+        for (name, val) in crate::webgl::CONSTANTS {
+            obj.props.insert((*name).to_string(), Value::Num(*val as f64));
+        }
+        for (prop, native) in crate::webgl::METHOD_TABLE {
+            let f = self.native(native, 0);
+            obj.props.insert((*prop).to_string(), f);
+        }
+        let v = Value::Obj(Rc::new(RefCell::new(obj)));
+        self.webgl_objs.insert(node, v.clone());
+        v
+    }
+
     fn gradient_obj(&mut self, g: crate::canvas::Gradient) -> Value {
         let rc = Rc::new(RefCell::new(g));
         let mut obj = Obj { props: HashMap::new(), kind: ObjKind::Gradient(rc) };
@@ -2991,6 +3108,19 @@ impl<'h> Interp<'h> {
         let k = o.borrow().kind.clone();
         if let ObjKind::Canvas(_, c) = k {
             Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// P7：当前 `this` 指向的 WebGL 上下文
+    fn this_webgl(&self) -> Option<Rc<RefCell<crate::webgl::WebGl>>> {
+        let Some(Value::Obj(o)) = &self.this_val else {
+            return None;
+        };
+        let k = o.borrow().kind.clone();
+        if let ObjKind::WebGL(_, g) = k {
+            Some(g)
         } else {
             None
         }
@@ -3199,6 +3329,10 @@ impl<'h> Interp<'h> {
         for (node, rc) in &self.canvases {
             let c = rc.borrow();
             canvas_publish(*node, c.w, c.h, c.data.clone());
+        }
+        for (node, rc) in &self.webgls {
+            let g = rc.borrow();
+            canvas_publish(*node, g.w, g.h, g.color.clone());
         }
     }
 
@@ -5066,6 +5200,9 @@ impl<'h> Interp<'h> {
             return Err(format!("{} 不是一个构造器", f.to_js_string()));
         };
         if let Some(name) = fun.native {
+            if name == "typed.ctor" {
+                self.state.native_ctor = fun.name.clone();
+            }
             return self.call_native(name, args);
         }
         let inst = Rc::new(RefCell::new(Obj {
@@ -5212,6 +5349,48 @@ impl<'h> Interp<'h> {
         }
     }
 
+    /// P7：把 JS 实参归一化成 WebGL 层认识的 Arg（区分类型化数组与普通数组）
+    fn to_webgl_arg(&mut self, v: &Value) -> crate::webgl::Arg {
+        match v {
+            Value::Num(n) => crate::webgl::Arg::Num(*n),
+            Value::Str(s) => crate::webgl::Arg::Str((**s).clone()),
+            Value::Bool(b) => crate::webgl::Arg::Num(if *b { 1.0 } else { 0.0 }),
+            Value::Undef | Value::Null => crate::webgl::Arg::Num(0.0),
+            Value::Obj(rc) => {
+                let tag = rc.borrow().props.get("__typed").and_then(|t| match t { Value::Str(s) => Some((**s).clone()), _ => None });
+                if let Some(t) = tag {
+                    let len = rc.borrow().props.get("length").map(|x| x.to_num().max(0.0) as usize).unwrap_or(0);
+                    let mut bytes: Vec<u8> = Vec::new();
+                    for i in 0..len {
+                        let x = rc.borrow().props.get(&i.to_string()).map(|n| n.to_num()).unwrap_or(0.0);
+                        match t.as_str() {
+                            "u8" | "u8c" => bytes.push(x as u8),
+                            "i8" => bytes.push((x as i8) as u8),
+                            "u16" => bytes.extend_from_slice(&(x as u16).to_le_bytes()),
+                            "i16" => bytes.extend_from_slice(&(x as i16).to_le_bytes()),
+                            "u32" => bytes.extend_from_slice(&(x as u32).to_le_bytes()),
+                            "i32" => bytes.extend_from_slice(&(x as i32).to_le_bytes()),
+                            "f32" => bytes.extend_from_slice(&(x as f32).to_le_bytes()),
+                            _ => bytes.extend_from_slice(&x.to_le_bytes()),
+                        }
+                    }
+                    return crate::webgl::Arg::Bytes(bytes);
+                }
+                let has_len = rc.borrow().props.contains_key("length");
+                if matches!(rc.borrow().kind, ObjKind::Arr) || has_len {
+                    let items = iterate(v);
+                    let vals: Vec<f32> = items.iter().map(|x| x.to_num() as f32).collect();
+                    return crate::webgl::Arg::Floats(vals);
+                }
+                if let Some(Value::Str(st)) = rc.borrow().props.get("__string") {
+                    return crate::webgl::Arg::Str((**st).clone());
+                }
+                crate::webgl::Arg::Num(0.0)
+            }
+            other => crate::webgl::Arg::Str(other.to_js_string()),
+        }
+    }
+
     fn call_native(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
         if name.starts_with("media.") {
             let node = self.this_node();
@@ -5265,10 +5444,54 @@ impl<'h> Interp<'h> {
                 },
                 _ => None,
             };
+            let kind = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
             return match node {
-                Some(id) => Ok(self.canvas_ctx(id)),
-                None => Ok(Value::Undef),
+                Some(id) => {
+                    if kind == "webgl" || kind == "experimental-webgl" || kind == "webgl2" && false {
+                        Ok(self.webgl_ctx(id))
+                    } else if kind.is_empty() || kind == "2d" {
+                        Ok(self.canvas_ctx(id))
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+                None => Ok(Value::Null),
             };
+        }
+        if let Some(op) = name.strip_prefix("webgl.") {
+            let Some(rc) = self.this_webgl() else {
+                return Ok(Value::Undef);
+            };
+            let wargs: Vec<crate::webgl::Arg> = args.iter().map(|a| self.to_webgl_arg(a)).collect();
+            let out = rc.borrow_mut().call(op, &wargs);
+            match out {
+                crate::webgl::Out::Undef => return Ok(Value::Undef),
+                crate::webgl::Out::Null => return Ok(Value::Null),
+                crate::webgl::Out::Num(n) => return Ok(Value::Num(n)),
+                crate::webgl::Out::Bool(b) => return Ok(Value::Bool(b)),
+                crate::webgl::Out::Str(s) => return Ok(Value::str(s)),
+                crate::webgl::Out::Floats(v) => {
+                    let vals: Vec<f64> = v.iter().map(|x| *x as f64).collect();
+                    let t = self.make_typed(vals, 1, "f32");
+                    return Ok(t);
+                }
+                crate::webgl::Out::Bytes(bytes) => {
+                    if op == "readPixels" {
+                        // 把像素写回调用方传入的类型化数组（第 7 个参数）
+                        if let Some(Value::Obj(dst)) = args.get(6) {
+                            let mut d = dst.borrow_mut();
+                            for (i, b) in bytes.iter().enumerate() {
+                                d.props.insert(i.to_string(), Value::Num(*b as f64));
+                            }
+                            d.props.insert("length".into(), Value::Num(bytes.len() as f64));
+                        }
+                        return Ok(Value::Undef);
+                    }
+                    let vals: Vec<f64> = bytes.iter().map(|b| *b as f64).collect();
+                    let t = self.make_typed(vals, 1, "u8");
+                    return Ok(t);
+                }
+            }
         }
         if name == "gradient.addColorStop" {
             if let Some(Value::Obj(o)) = &self.this_val {
@@ -6400,8 +6623,20 @@ impl<'h> Interp<'h> {
                     _ => Vec::new(),
                 };
                 vals.truncate(1 << 20);
-                let v = self.make_typed(vals, 1, "u8");
-                self.set_ctor_proto(&v, "Uint8Array");
+                let cname = if self.native_ctor.is_empty() { "Uint8Array".to_string() } else { self.native_ctor.clone() };
+                let tag = match cname.as_str() {
+                    "Int8Array" => "i8",
+                    "Uint8ClampedArray" => "u8c",
+                    "Uint16Array" => "u16",
+                    "Int16Array" => "i16",
+                    "Uint32Array" => "u32",
+                    "Int32Array" => "i32",
+                    "Float32Array" => "f32",
+                    "Float64Array" => "f64",
+                    _ => "u8",
+                };
+                let v = self.make_typed(vals, 1, tag);
+                self.set_ctor_proto(&v, &cname);
                 Ok(v)
             }
             "typed.indexOf" => {
@@ -8351,7 +8586,7 @@ impl<'h> Interp<'h> {
             "promise.finally" => {
                 let cur = self.this_val.clone().unwrap_or(Value::Undef);
                 let cb = Self::arg(&args, 0);
-                let next = self.make_promise(Value::Undef);
+                let next = self.make_deferred_promise();
                 if !matches!(cb, Value::Undef) {
                     self.micro.push((next.clone(), cur, cb));
                 } else if let Value::Obj(o) = &next {
@@ -8415,7 +8650,7 @@ impl<'h> Interp<'h> {
             "promise.then" => {
                 let cur = self.this_val.clone().unwrap_or(Value::Undef);
                 let cb = Self::arg(&args, 0);
-                let next = self.make_promise(Value::Undef);
+                let next = self.make_deferred_promise();
                 if matches!(cb, Value::Undef) {
                     let v = unwrap_promise(&cur);
                     if let Value::Obj(o) = &next {
@@ -8624,6 +8859,23 @@ impl<'h> Interp<'h> {
                         }
                     }
                 }
+                // P7：先问 Service Worker（作用域命中且 respondWith 给了响应就用它）
+                let sw_hit = crate::sw::intercept(&full.display(), &method, &req_headers, body_str.as_deref());
+                if let Some(sr) = sw_hit {
+                    let mut hm = HashMap::new();
+                    for (k, v) in &sr.headers {
+                        hm.insert(k.clone(), Value::str(v.clone()));
+                        hm.insert(format!("__raw:{}", k), Value::str(v.clone()));
+                    }
+                    let get_fn = self.native("response.headers.get", 1);
+                    hm.insert("get".into(), get_fn);
+                    return Ok(self.finish_fetch_promise(
+                        String::from_utf8_lossy(&sr.body).to_string(),
+                        sr.status,
+                        sr.status >= 200 && sr.status < 400,
+                        Some(hm),
+                    ));
+                }
                 let resp = crate::net::fetch_cors(
                     &full,
                     &page_origin,
@@ -8650,37 +8902,7 @@ impl<'h> Interp<'h> {
                         (e, 0u16, false, None)
                     }
                 };
-                let text_fn = self.native("response.text", 0);
-                let json_fn = self.native("response.json", 0);
-                let headers_val = match headers_obj {
-                    Some(hm) => Value::Obj(Rc::new(RefCell::new(Obj { props: hm, kind: ObjKind::Plain }))),
-                    None => Value::Undef,
-                };
-                let h = vec![
-                    ("__promise", Value::Bool(true)),
-                    ("__value", Value::Undef),
-                    ("__settled", Value::Bool(true)),
-                    ("then", self.native("promise.then", 1)),
-                    ("catch", self.native("promise.catch", 1)),
-                    ("finally", self.native("promise.finally", 1)),
-                ];
-                let inner_props = vec![
-                    ("__body", Value::str(body)),
-                    ("status", Value::Num(status as f64)),
-                    ("ok", Value::Bool(ok)),
-                    ("headers", headers_val),
-                    ("text", text_fn),
-                    ("json", json_fn),
-                ];
-                let inner = self.make_obj_with(ObjKind::Plain, inner_props);
-                let p = self.make_obj_with(ObjKind::Plain, h);
-                if let Value::Obj(rc) = &p {
-                    let mut b = rc.borrow_mut();
-                    b.props.insert("__value".into(), inner);
-                    if status == 0 || !ok && status == 0 {
-                        b.props.insert("__rejected".into(), Value::Bool(true));
-                    }
-                }
+                let p = self.finish_fetch_promise(body, status, ok, headers_obj);
                 Ok(p)
             }
             "response.headers.get" => {
@@ -8696,7 +8918,7 @@ impl<'h> Interp<'h> {
             }
             "response.text" => {
                 let cur = self.this_val.clone().unwrap_or(Value::Undef);
-                Ok(match cur {
+                let body = match cur {
                     Value::Obj(rc) => rc
                         .borrow()
                         .props
@@ -8704,7 +8926,8 @@ impl<'h> Interp<'h> {
                         .cloned()
                         .unwrap_or(Value::str("")),
                     _ => Value::str(""),
-                })
+                };
+                Ok(self.make_promise(body))
             }
             "response.json" => {
                 let cur = self.this_val.clone().unwrap_or(Value::Undef);
@@ -8717,10 +8940,565 @@ impl<'h> Interp<'h> {
                         .unwrap_or(Value::str("")),
                     _ => Value::str(""),
                 };
-                Ok(json_parse(&body.to_js_string()))
+                let parsed = json_parse(&body.to_js_string());
+                Ok(self.make_promise(parsed))
+            }
+            // ---------------- P7：Response / Headers / Request / Cache Storage / Service Worker
+            "response.clone" => {
+                let cur = self.this_val.clone().unwrap_or(Value::Undef);
+                Ok(match cur {
+                    Value::Obj(rc) => {
+                        let b = rc.borrow();
+                        Value::Obj(Rc::new(RefCell::new(Obj { props: b.props.clone(), kind: b.kind.clone() })))
+                    }
+                    other => other,
+                })
+            }
+            "response.arrayBuffer" => {
+                let cur = self.this_val.clone().unwrap_or(Value::Undef);
+                let body = match &cur {
+                    Value::Obj(rc) => rc.borrow().props.get("__body").map(|v| v.to_js_string()).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let vals: Vec<f64> = body.into_bytes().into_iter().map(|b| b as f64).collect();
+                let ab = self.make_typed(vals, 1, "u8");
+                Ok(self.make_promise(ab))
+            }
+            "headers.get" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                let cur = self.this_val.clone().unwrap_or(Value::Undef);
+                Ok(match cur {
+                    Value::Obj(rc) => rc.borrow().props.get(&name).cloned().unwrap_or(Value::Null),
+                    _ => Value::Null,
+                })
+            }
+            "headers.has" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                let cur = self.this_val.clone().unwrap_or(Value::Undef);
+                Ok(match cur {
+                    Value::Obj(rc) => Value::Bool(rc.borrow().props.contains_key(&name)),
+                    _ => Value::Bool(false),
+                })
+            }
+            "headers.append" | "headers.set" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                let val = Self::arg(&args, 1).to_js_string();
+                if let Some(Value::Obj(rc)) = &self.this_val {
+                    let mut b = rc.borrow_mut();
+                    if name == "headers.append" || !b.props.contains_key(&name) {
+                        b.props.insert(name, Value::str(val));
+                    } else {
+                        b.props.insert(name, Value::str(val));
+                    }
+                }
+                Ok(Value::Undef)
+            }
+            "headers.delete" => {
+                let name = Self::arg(&args, 0).to_js_string().to_ascii_lowercase();
+                if let Some(Value::Obj(rc)) = &self.this_val {
+                    rc.borrow_mut().props.remove(&name);
+                }
+                Ok(Value::Undef)
+            }
+            "caches.open" => {
+                let name = Self::arg(&args, 0).to_js_string();
+                crate::sw::cache_open(&name);
+                let cache = self.make_cache_obj(&name);
+                Ok(self.make_promise(cache))
+            }
+            "caches.has" => {
+                let name = Self::arg(&args, 0).to_js_string();
+                let has = crate::sw::cache_has(&name);
+                Ok(self.make_promise(Value::Bool(has)))
+            }
+            "caches.delete" => {
+                let name = Self::arg(&args, 0).to_js_string();
+                let done = crate::sw::cache_delete_store(&name);
+                Ok(self.make_promise(Value::Bool(done)))
+            }
+            "caches.keys" => {
+                let names: Vec<Value> = crate::sw::cache_names().into_iter().map(Value::str).collect();
+                let arr = Self::make_array(&names);
+                Ok(self.make_promise(arr))
+            }
+            "caches.match" => {
+                let url = self.req_url_of(&Self::arg(&args, 0));
+                let hit = crate::sw::cache_match(None, &url);
+                let v = match hit { Some(r) => self.response_value(r.status, &r.headers, &r.body), None => Value::Undef };
+                Ok(self.make_promise(v))
+            }
+            "cache.put" => {
+                let name = self.cache_this_name().unwrap_or_default();
+                let url = self.req_url_of(&Self::arg(&args, 0));
+                if let Some(r) = self.sw_response_from_value(&Self::arg(&args, 1)) {
+                    crate::sw::cache_put(&name, &url, r);
+                }
+                Ok(self.make_promise(Value::Undef))
+            }
+            "cache.match" => {
+                let name = self.cache_this_name().unwrap_or_default();
+                let url = self.req_url_of(&Self::arg(&args, 0));
+                let hit = crate::sw::cache_match(Some(&name), &url);
+                let v = match hit { Some(r) => self.response_value(r.status, &r.headers, &r.body), None => Value::Undef };
+                Ok(self.make_promise(v))
+            }
+            "cache.matchAll" => {
+                let name = self.cache_this_name().unwrap_or_default();
+                let url = self.req_url_of(&Self::arg(&args, 0));
+                let hits = crate::sw::cache_match_all(Some(&name), &url);
+                let items: Vec<Value> = hits.iter().map(|r| self.response_value(r.status, &r.headers, &r.body)).collect();
+                let arr = Self::make_array(&items);
+                Ok(self.make_promise(arr))
+            }
+            "cache.delete" => {
+                let name = self.cache_this_name().unwrap_or_default();
+                let url = self.req_url_of(&Self::arg(&args, 0));
+                let done = crate::sw::cache_delete_entry(&name, &url);
+                Ok(self.make_promise(Value::Bool(done)))
+            }
+            "cache.keys" => {
+                let name = self.cache_this_name().unwrap_or_default();
+                let keys: Vec<Value> = crate::sw::cache_keys(&name).into_iter().map(Value::str).collect();
+                let arr = Self::make_array(&keys);
+                Ok(self.make_promise(arr))
+            }
+            "cache.add" => {
+                let name = self.cache_this_name().unwrap_or_default();
+                let url = self.sw_resolve(&Self::arg(&args, 0).to_js_string());
+                match self.sw_net_get(&url) {
+                    Ok(r) => { crate::sw::cache_put(&name, &url, r); Ok(self.make_promise(Value::Undef)) }
+                    Err(e) => { self.state.errors.push(format!("cache.add: {e}")); Ok(self.rejected_promise(&e)) }
+                }
+            }
+            "cache.addAll" => {
+                let name = self.cache_this_name().unwrap_or_default();
+                let items = iterate(&Self::arg(&args, 0));
+                let mut err: Option<String> = None;
+                let mut fetched: Vec<(String, crate::sw::Response)> = Vec::new();
+                for it in items {
+                    let url = self.sw_resolve(&it.to_js_string());
+                    match self.sw_net_get(&url) { Ok(r) => fetched.push((url, r)), Err(e) => { err = Some(e); break; } }
+                }
+                match err {
+                    Some(e) => { self.state.errors.push(format!("cache.addAll: {e}")); Ok(self.rejected_promise(&e)) }
+                    None => {
+                        for (u, r) in fetched { crate::sw::cache_put(&name, &u, r); }
+                        Ok(self.make_promise(Value::Undef))
+                    }
+                }
+            }
+            "sw.Response.ctor" => {
+                let body_arg = Self::arg(&args, 0);
+                let body = match &body_arg { Value::Undef | Value::Null => String::new(), other => other.to_js_string() };
+                let mut status: u16 = 200;
+                let mut headers: Vec<(String, String)> = Vec::new();
+                if let Value::Obj(init) = Self::arg(&args, 1) {
+                    let b = init.borrow();
+                    if let Some(s) = b.props.get("status") { let n = s.to_num(); if n > 0.0 { status = n as u16; } }
+                    if let Some(h) = b.props.get("headers") {
+                        headers = self.headers_pairs_of(h);
+                    }
+                }
+                let v = self.response_value(status, &headers, body.as_bytes());
+                Ok(v)
+            }
+            "sw.Headers.ctor" => {
+                let pairs = self.headers_pairs_of(&Self::arg(&args, 0));
+                Ok(self.headers_obj(&pairs))
+            }
+            "sw.Request.ctor" => {
+                let raw = Self::arg(&args, 0);
+                let url = match &raw {
+                    Value::Obj(rc) if rc.borrow().props.contains_key("__body") => rc.borrow().props.get("url").map(|v| v.to_js_string()).unwrap_or_default(),
+                    other => self.sw_resolve(&other.to_js_string()),
+                };
+                let mut method = "GET".to_string();
+                let mut headers: Vec<(String, String)> = Vec::new();
+                let mut body = String::new();
+                if let Value::Obj(init) = Self::arg(&args, 1) {
+                    let b = init.borrow();
+                    if let Some(m) = b.props.get("method") { let ms = m.to_js_string(); if !ms.is_empty() { method = ms.to_ascii_uppercase(); } }
+                    if let Some(h) = b.props.get("headers") { headers = self.headers_pairs_of(h); }
+                    if let Some(bd) = b.props.get("body") { if !matches!(bd, Value::Undef | Value::Null) { body = bd.to_js_string(); } }
+                }
+                let hv = self.headers_obj(&headers);
+                let text_fn = self.native("sw.requestText", 0);
+                let v = self.make_obj_with(ObjKind::Plain, vec![
+                    ("url", Value::str(url)),
+                    ("method", Value::str(method)),
+                    ("headers", hv),
+                    ("__body", Value::str(body)),
+                    ("text", text_fn),
+                ]);
+                Ok(v)
+            }
+            "sw.requestText" => {
+                let body = match &self.this_val {
+                    Some(Value::Obj(rc)) => rc.borrow().props.get("__body").map(|v| v.to_js_string()).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                Ok(self.make_promise(Value::str(body)))
+            }
+            "sw.respondWith" => {
+                let resp = Self::arg(&args, 0);
+                if let Some(Value::Obj(rc)) = &self.this_val {
+                    rc.borrow_mut().props.insert("__response".into(), resp);
+                }
+                Ok(Value::Undef)
+            }
+            "sw.waitUntil" | "sw.passThroughOnException" => Ok(Value::Undef),
+            "sw.skipWaiting" | "sw.clientsClaim" => Ok(self.make_promise(Value::Undef)),
+            "sw.register" => {
+                let raw = Self::arg(&args, 0);
+                let url_arg = match &raw {
+                    Value::Obj(rc) => rc.borrow().props.get("scriptURL").map(|v| v.to_js_string()).unwrap_or_default(),
+                    other => other.to_js_string(),
+                };
+                let full = self.sw_resolve(&url_arg);
+                let mut scope = crate::sw::scope_for_script(&full);
+                if let Value::Obj(opts) = Self::arg(&args, 1) {
+                    if let Some(s) = opts.borrow().props.get("scope") {
+                        let ss = s.to_js_string();
+                        if !ss.is_empty() { scope = self.sw_resolve(&ss); }
+                    }
+                }
+                let src_res: Result<String, String> = if full.starts_with("http://") || full.starts_with("https://") {
+                    match crate::url::Url::parse(&full) {
+                        Ok(u) => crate::net::fetch_with(&u, 5, None)
+                            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+                            .map_err(|e| format!("取脚本失败：{e}")),
+                        Err(e) => Err(format!("脚本地址无效：{e}")),
+                    }
+                } else {
+                    let path = full.strip_prefix("file://").unwrap_or(&full);
+                    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).to_string()).map_err(|e| format!("读脚本失败：{e}"))
+                };
+                match src_res.and_then(|src| crate::sw::register(&full, &scope, &src, &full)) {
+                    Ok(()) => {
+                        let unreg = self.native("sw.unregister", 0);
+                        let update = self.native("sw.update", 0);
+                        let active = self.make_obj_with(ObjKind::Plain, vec![
+                            ("state", Value::str("activated")),
+                            ("scriptURL", Value::str(full.clone())),
+                        ]);
+                        let reg = self.make_obj_with(ObjKind::Plain, vec![
+                            ("scope", Value::str(scope.clone())),
+                            ("scriptURL", Value::str(full.clone())),
+                            ("active", active),
+                            ("installing", Value::Null),
+                            ("waiting", Value::Null),
+                            ("unregister", unreg),
+                            ("update", update),
+                        ]);
+                        Ok(self.make_promise(reg))
+                    }
+                    Err(e) => {
+                        self.state.errors.push(format!("serviceWorker.register: {e}"));
+                        Ok(self.rejected_promise(&e))
+                    }
+                }
+            }
+            "sw.unregister" => {
+                let scope = match &self.this_val {
+                    Some(Value::Obj(rc)) => rc.borrow().props.get("scope").map(|v| v.to_js_string()).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let done = if scope.is_empty() { false } else { crate::sw::unregister(&scope) };
+                Ok(self.make_promise(Value::Bool(done)))
+            }
+            "sw.update" => Ok(self.make_promise(self.this_val.clone().unwrap_or(Value::Undef))),
+            "sw.getRegistrations" => {
+                let regs = crate::sw::registrations();
+                let items: Vec<Value> = regs
+                    .iter()
+                    .map(|(scope, script)| {
+                        self.make_obj_with(ObjKind::Plain, vec![
+                            ("scope", Value::str(scope.clone())),
+                            ("scriptURL", Value::str(script.clone())),
+                        ])
+                    })
+                    .collect();
+                let arr = Self::make_array(&items);
+                Ok(self.make_promise(arr))
             }
             other => Err(format!("未实现的内建函数 {other}")),
         }
+    }
+
+    // ------------------------------------------------------------ P7：Service Worker 辅助
+
+    fn make_ctor(&mut self, name: &str, native: &'static str) -> Value {
+        Value::Func(Rc::new(Func {
+            name: name.to_string(),
+            params: vec!["a0".into(), "a1".into()],
+            body: None,
+            env: self.globals.clone(),
+            native: Some(native),
+            class: None,
+            is_async: false,
+            props: std::cell::RefCell::new(HashMap::new()),
+        }))
+    }
+
+    fn rejected_promise(&mut self, msg: &str) -> Value {
+        let then = self.native("promise.then", 1);
+        let catch = self.native("promise.catch", 1);
+        let fin = self.native("promise.finally", 1);
+        self.make_obj_with(ObjKind::Plain, vec![
+            ("__promise", Value::Bool(true)),
+            ("__value", Value::str(msg)),
+            ("__rejected", Value::Bool(true)),
+            ("then", then),
+            ("catch", catch),
+            ("finally", fin),
+        ])
+    }
+
+    fn sw_resolve(&self, u: &str) -> String {
+        if u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file://") {
+            return u.to_string();
+        }
+        let base = self.base_url.as_ref().and_then(|b| crate::url::Url::parse(b).ok());
+        match base.as_ref().and_then(|b| b.resolve(u)) {
+            Some(x) => x.display(),
+            None => u.to_string(),
+        }
+    }
+
+    fn req_url_of(&self, v: &Value) -> String {
+        match v {
+            Value::Obj(rc) => {
+                let b = rc.borrow();
+                if b.props.get("method").is_some() || b.props.get("__body").is_some() {
+                    if let Some(u) = b.props.get("url") { return u.to_js_string(); }
+                }
+                v.to_js_string()
+            }
+            other => other.to_js_string(),
+        }
+    }
+
+    fn cache_this_name(&self) -> Option<String> {
+        match &self.this_val {
+            Some(Value::Obj(rc)) => rc.borrow().props.get("__cache_name").map(|v| v.to_js_string()),
+            _ => None,
+        }
+    }
+
+    fn headers_pairs_of(&self, h: &Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Value::Obj(rc) = h {
+            let b = rc.borrow();
+            if matches!(b.kind, ObjKind::Arr) {
+                let len = b.props.get("length").map(|v| v.to_num() as usize).unwrap_or(0);
+                for i in 0..len {
+                    if let Some(Value::Obj(pair)) = b.props.get(&i.to_string()) {
+                        let p = pair.borrow();
+                        let k = p.props.get("0").map(|v| v.to_js_string()).unwrap_or_default();
+                        let v = p.props.get("1").map(|v| v.to_js_string()).unwrap_or_default();
+                        if !k.is_empty() { out.push((k.to_ascii_lowercase(), v)); }
+                    }
+                }
+            } else {
+                for (k, v) in b.props.iter() {
+                    if k.starts_with("__") || matches!(k.as_str(), "get" | "has" | "append" | "set" | "delete") { continue; }
+                    if let Value::Str(_) = v { out.push((k.to_ascii_lowercase(), v.to_js_string())); }
+                }
+            }
+        }
+        out
+    }
+
+    fn headers_obj(&mut self, headers: &[(String, String)]) -> Value {
+        let get = self.native("headers.get", 1);
+        let has = self.native("headers.has", 1);
+        let append = self.native("headers.append", 2);
+        let set = self.native("headers.set", 2);
+        let delete = self.native("headers.delete", 1);
+        let mut props: HashMap<String, Value> = HashMap::new();
+        for (k, v) in headers { props.insert(k.to_ascii_lowercase(), Value::str(v.clone())); }
+        props.insert("get".into(), get);
+        props.insert("has".into(), has);
+        props.insert("append".into(), append);
+        props.insert("set".into(), set);
+        props.insert("delete".into(), delete);
+        Value::Obj(Rc::new(RefCell::new(Obj { props, kind: ObjKind::Plain })))
+    }
+
+    /// 构造浏览器 `Response` 形状的对象（不带 Promise 外壳）
+    fn response_value(&mut self, status: u16, headers: &[(String, String)], body: &[u8]) -> Value {
+        let hv = self.headers_obj(headers);
+        let text_fn = self.native("response.text", 0);
+        let json_fn = self.native("response.json", 0);
+        let clone_fn = self.native("response.clone", 0);
+        let ab_fn = self.native("response.arrayBuffer", 0);
+        let body_str = String::from_utf8_lossy(body).to_string();
+        self.make_obj_with(ObjKind::Plain, vec![
+            ("__body", Value::str(body_str)),
+            ("status", Value::Num(status as f64)),
+            ("ok", Value::Bool(status >= 200 && status < 400)),
+            ("headers", hv),
+            ("text", text_fn),
+            ("json", json_fn),
+            ("clone", clone_fn),
+            ("arrayBuffer", ab_fn),
+        ])
+    }
+
+    /// fetch 的返回值：已决 Promise，解析为带 Response 形状的对象
+    fn finish_fetch_promise(&mut self, body: String, status: u16, ok: bool, headers_obj: Option<HashMap<String, Value>>) -> Value {
+        let text_fn = self.native("response.text", 0);
+        let json_fn = self.native("response.json", 0);
+        let clone_fn = self.native("response.clone", 0);
+        let ab_fn = self.native("response.arrayBuffer", 0);
+        let then = self.native("promise.then", 1);
+        let catch = self.native("promise.catch", 1);
+        let fin = self.native("promise.finally", 1);
+        let headers_val = match headers_obj {
+            Some(hm) => Value::Obj(Rc::new(RefCell::new(Obj { props: hm, kind: ObjKind::Plain }))),
+            None => Value::Undef,
+        };
+        let inner = self.make_obj_with(ObjKind::Plain, vec![
+            ("__body", Value::str(body)),
+            ("status", Value::Num(status as f64)),
+            ("ok", Value::Bool(ok)),
+            ("headers", headers_val),
+            ("text", text_fn),
+            ("json", json_fn),
+            ("clone", clone_fn),
+            ("arrayBuffer", ab_fn),
+        ]);
+        let p = self.make_obj_with(ObjKind::Plain, vec![
+            ("__promise", Value::Bool(true)),
+            ("__value", Value::Undef),
+            ("__settled", Value::Bool(true)),
+            ("then", then),
+            ("catch", catch),
+            ("finally", fin),
+        ]);
+        if let Value::Obj(rc) = &p {
+            let mut b = rc.borrow_mut();
+            b.props.insert("__value".into(), inner);
+            if status == 0 {
+                b.props.insert("__rejected".into(), Value::Bool(true));
+            }
+        }
+        p
+    }
+
+    fn make_cache_obj(&mut self, name: &str) -> Value {
+        let put = self.native("cache.put", 2);
+        let m = self.native("cache.match", 1);
+        let ma = self.native("cache.matchAll", 1);
+        let del = self.native("cache.delete", 1);
+        let keys = self.native("cache.keys", 0);
+        let add = self.native("cache.add", 1);
+        let add_all = self.native("cache.addAll", 1);
+        self.make_obj_with(ObjKind::Plain, vec![
+            ("__cache_name", Value::str(name)),
+            ("put", put),
+            ("match", m),
+            ("matchAll", ma),
+            ("delete", del),
+            ("keys", keys),
+            ("add", add),
+            ("addAll", add_all),
+        ])
+    }
+
+    fn sw_net_get(&mut self, url: &str) -> Result<crate::sw::Response, String> {
+        let u = crate::url::Url::parse(url).map_err(|e| format!("地址无效：{e}"))?;
+        let r = crate::net::fetch_with(&u, 5, None)?;
+        Ok(crate::sw::Response { status: r.status, headers: r.headers.clone(), body: r.body.clone() })
+    }
+
+    fn sw_response_from_value(&mut self, v: &Value) -> Option<crate::sw::Response> {
+        let v = unwrap_promise(v);
+        let Value::Obj(rc) = &v else { return None };
+        let b = rc.borrow();
+        let body_val = b.props.get("__body")?;
+        b.props.get("ok")?;
+        let body = match body_val { Value::Str(s) => s.as_bytes().to_vec(), other => other.to_js_string().into_bytes() };
+        let status = b.props.get("status").map(|s| s.to_num() as u16).unwrap_or(200);
+        let mut headers = Vec::new();
+        if let Some(Value::Obj(h)) = b.props.get("headers") {
+            for (k, val) in h.borrow().props.iter() {
+                if k.starts_with("__") || matches!(k.as_str(), "get" | "has" | "append" | "set" | "delete") { continue; }
+                if let Value::Str(_) = val { headers.push((k.clone(), val.to_js_string())); }
+            }
+        }
+        Some(crate::sw::Response { status, headers, body })
+    }
+
+    /// Service Worker 线程收到一次 fetch 请求：派发 `fetch` 事件并取 `respondWith` 的结果
+    pub fn sw_handle_fetch(&mut self, req: crate::sw::Request) -> Option<crate::sw::Response> {
+        let hv = self.headers_obj(&req.headers);
+        let text_fn = self.native("sw.requestText", 0);
+        let req_obj = self.make_obj_with(ObjKind::Plain, vec![
+            ("url", Value::str(req.url.clone())),
+            ("method", Value::str(req.method.clone())),
+            ("headers", hv),
+            ("__body", Value::str(req.body.clone().unwrap_or_default())),
+            ("text", text_fn),
+        ]);
+        let respond = self.native("sw.respondWith", 1);
+        let wait = self.native("sw.waitUntil", 1);
+        let passthrough = self.native("sw.passThroughOnException", 0);
+        let event = self.make_obj_with(ObjKind::Plain, vec![
+            ("type", Value::str("fetch")),
+            ("request", req_obj),
+            ("respondWith", respond),
+            ("waitUntil", wait),
+            ("passThroughOnException", passthrough),
+            ("__response", Value::Undef),
+        ]);
+        let listeners: Vec<Value> = self
+            .state
+            .listeners
+            .iter()
+            .filter(|l| l.node == usize::MAX && l.event == "fetch")
+            .map(|l| Value::Func(l.func.clone()))
+            .collect();
+        let win = self.state.globals.get("self").or_else(|| self.state.globals.get("window"));
+        let onfetch = match &win {
+            Some(Value::Obj(w)) => w.borrow().props.get("onfetch").cloned(),
+            _ => None,
+        };
+        let saved = self.this_val.take();
+        self.this_val = win.clone();
+        for f in listeners {
+            if let Err(e) = self.call_value(f, vec![event.clone()]) {
+                self.state.errors.push(e);
+            }
+        }
+        if let Some(f @ Value::Func(_)) = onfetch {
+            if let Err(e) = self.call_value(f, vec![event.clone()]) {
+                self.state.errors.push(e);
+            }
+        }
+        self.this_val = saved;
+        // respondWith 常拿到一条 then 链：逐轮排水 + 拆嵌套 Promise，直到它落定
+        let mut out: Option<crate::sw::Response> = None;
+        for _ in 0..32 {
+            self.drain_microtasks();
+            self.flush_immediate_timers(8);
+            self.drain_microtasks();
+            let cur = match &event {
+                Value::Obj(rc) => rc.borrow().props.get("__response").cloned().unwrap_or(Value::Undef),
+                _ => Value::Undef,
+            };
+            if value_pending(&cur) {
+                continue;
+            }
+            let deep = unwrap_promise(&cur);
+            out = self.sw_response_from_value(&deep);
+            break;
+        }
+        let errs: Vec<String> = self.state.errors.drain(..).collect();
+        for e in errs {
+            eprintln!("[sw] handler error: {e}");
+        }
+        out
     }
 
     /// this 若是正则对象，取出模式与标志
@@ -9583,6 +10361,13 @@ mod tests {
     }
 
     #[test]
+    fn p7_cache_promise_chain_settles() {
+        std::env::set_var("PRISM_SW_CACHE", std::env::temp_dir().join(format!("prism_js_sw_{}.bin", std::process::id())));
+        let out = run("caches.open('t').then(function(c){ console.log('opened'); return c.put('k', new Response('BODY', {status: 200})).then(function(){ console.log('put'); return c.match('k'); }); }).then(function(r){ console.log('m:' + (r ? r.status : 'none')); return r.text(); }).then(function(t){ console.log('t:' + t); });");
+        assert!(out.iter().any(|l| l == "t:BODY"), "{out:?}");
+    }
+
+    #[test]
     fn arithmetic_and_loop() {
         let out = run("let s = 0; for (let i = 1; i <= 10; i++) { s += i; } console.log(s);");
         assert_eq!(out, vec!["55"]);
@@ -9766,13 +10551,58 @@ mod tests {
 
 /// 把 Promise 拆成值；非 Promise 原样返回
 pub fn unwrap_promise(v: &Value) -> Value {
-    if let Value::Obj(rc) = v {
-        let b = rc.borrow();
-        if matches!(b.props.get("__promise"), Some(Value::Bool(true))) {
-            return b.props.get("__value").cloned().unwrap_or(Value::Undef);
+    let mut cur = v.clone();
+    for _ in 0..64 {
+        let mut next: Option<Value> = None;
+        if let Value::Obj(rc) = &cur {
+            let b = rc.borrow();
+            if matches!(b.props.get("__promise"), Some(Value::Bool(true))) {
+                let val = b.props.get("__value").cloned().unwrap_or(Value::Undef);
+                next = Some(if !matches!(val, Value::Undef) {
+                    val
+                } else {
+                    // 还没落定（或回调返回的 Promise 尚未 settle）：沿 __follow 追下去
+                    b.props.get("__follow").cloned().unwrap_or(Value::Undef)
+                });
+            }
+        }
+        match next {
+            Some(n) if n != cur => cur = n,
+            _ => break,
         }
     }
-    v.clone()
+    cur
+}
+
+/// Promise 是否仍未落定（`__settled:false`，或链上跟着一个未落定的 Promise）
+fn value_pending(v: &Value) -> bool {
+    let mut cur = v.clone();
+    for _ in 0..64 {
+        let mut next: Option<Value> = None;
+        if let Value::Obj(rc) = &cur {
+            let b = rc.borrow();
+            if matches!(b.props.get("__promise"), Some(Value::Bool(true))) {
+                if matches!(b.props.get("__settled"), Some(Value::Bool(false))) {
+                    return true;
+                }
+                let val = b.props.get("__value").cloned().unwrap_or(Value::Undef);
+                if matches!(val, Value::Undef) {
+                    if let Some(f) = b.props.get("__follow").cloned() {
+                        if f != cur {
+                            next = Some(f);
+                        }
+                    }
+                } else if val != cur {
+                    next = Some(val);
+                }
+            }
+        }
+        match next {
+            Some(n) => cur = n,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn escape_literal(s: &str) -> String {

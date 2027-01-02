@@ -27,10 +27,12 @@ mod update;
 mod pkg;
 mod png;
 mod style;
+mod sw;
 mod svg;
 mod session;
 mod url;
 mod vp8;
+mod webgl;
 mod webp;
 #[cfg(target_os = "linux")]
 mod window;
@@ -3164,5 +3166,180 @@ mod p1_tests {
         assert!(text.starts_with("POST /upload HTTP/1.1"), "{}", &text[..text.len().min(200)]);
         assert!(text.to_lowercase().contains("content-type: multipart/form-data; boundary=----prismtest"));
         assert!(text.contains("HELLO-FILE"));
+    }
+}
+
+#[cfg(test)]
+mod p7_tests {
+    use super::*;
+
+    fn tmp_page(name: &str, html: &str) -> (std::path::PathBuf, Opts) {
+        let dir = std::env::temp_dir().join(format!("prism_p7_{}_{}", std::process::id(), name));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(format!("{name}.html"));
+        std::fs::write(&p, html).unwrap();
+        let o = Opts {
+            width: 400.0, height: 300.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts: true, gui: false, scale: 1.0,
+        };
+        (p, o)
+    }
+
+    #[test]
+    fn webgl_context_draws_and_reads_back_pixels() {
+        let (path, o) = tmp_page("webgl", r#"<!doctype html><html><body>
+<canvas id="c" width="64" height="64"></canvas>
+<script>
+const c = document.getElementById('c');
+const gl = c.getContext('webgl');
+console.log('ctx:' + (gl ? 'ok' : 'no'));
+const vsSrc = "attribute vec2 aPos; void main() { gl_Position = vec4(aPos, 0.0, 1.0); }";
+const fsSrc = "precision mediump float; uniform vec4 uColor; void main() { gl_FragColor = uColor; }";
+function mk(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.log('shader-err:' + gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, mk(gl.VERTEX_SHADER, vsSrc));
+gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, fsSrc));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) console.log('link-err:' + gl.getProgramInfoLog(prog));
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'aPos');
+gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+gl.enableVertexAttribArray(loc);
+const uc = gl.getUniformLocation(prog, 'uColor');
+gl.uniform4f(uc, 1.0, 0.25, 0.0, 1.0);
+gl.clearColor(0.0, 0.0, 0.0, 1.0);
+gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+const px = new Uint8Array(4);
+gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+console.log('pix:' + px[0] + ',' + px[1] + ',' + px[2] + ',' + px[3]);
+console.log('err:' + gl.getError());
+</script></body></html>"#);
+        let page = load_page(path.to_str().unwrap(), &o).expect("load webgl page");
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        assert!(logs.iter().any(|l| l == "ctx:ok"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "pix:255,64,0,255"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "err:0"), "logs={logs:?}");
+        assert!(!logs.iter().any(|l| l.starts_with("ERR") || l.contains("-err:")), "logs={logs:?}");
+        // 画布位图已发布给布局层：中心像素应是 WebGL 画出的橙色
+        let node = page.doc.find_tag("canvas").expect("canvas node");
+        let (w, h, data) = crate::js::canvas_snapshot(node).expect("已发布的 WebGL 画布");
+        assert_eq!((w, h), (64, 64));
+        let off = (32 * 64 + 32) * 4;
+        assert_eq!(&data[off..off + 4], &[255, 64, 0, 255]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn webgl_second_get_context_returns_same_kind_and_unknown_is_null() {
+        let (path, o) = tmp_page("webgl2", r#"<!doctype html><html><body>
+<canvas id="c" width="16" height="16"></canvas>
+<script>
+const c = document.getElementById('c');
+const g1 = c.getContext('webgl');
+const g2 = c.getContext('webgl');
+const g3 = c.getContext('webgl2');
+console.log('same:' + (g1 === g2));
+console.log('gl2:' + (g3 === null ? 'null' : 'obj'));
+console.log('ext:' + (g1.getExtension('WEBGL_lose_context') === null ? 'null' : 'obj'));
+console.log('vendor:' + g1.getParameter(g1.VENDOR));
+</script></body></html>"#);
+        let page = load_page(path.to_str().unwrap(), &o).expect("load");
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        assert!(logs.iter().any(|l| l == "same:true"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "gl2:null"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "ext:null"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "vendor:Prism"), "logs={logs:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod p7_sw_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn spawn_server() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { continue };
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (ct, body): (&str, String) = match path.as_str() {
+                    "/index.html" => ("text/html", r#"<!doctype html><html><body><p>sw</p><script>
+navigator.serviceWorker.register('sw.js').then(function(reg) { console.log('reg:' + reg.scope); });
+fetch('data.json').then(function(r) { console.log('st:' + r.status + ':' + r.headers.get('x-sw') + ':' + r.ok); return r.text(); }).then(function(t) { console.log('sw-body:' + t); });
+fetch('pass.txt').then(function(r) { return r.text(); }).then(function(t) { console.log('pass-body:' + t); });
+fetch('cached').then(function(r) { return r.text(); }).then(function(t) { console.log('cache-body:' + t); });
+fetch('data2.json').then(function(r) { return r.text(); }).then(function(t) { console.log('net-body:' + t); });
+</script></body></html>"#.to_string()),
+                    "/sw.js" => ("text/javascript", r#"const C = 'p7-v1';
+self.addEventListener('fetch', function(event) {
+  const url = event.request.url;
+  if (url.indexOf('/data.json') >= 0) {
+    event.respondWith(new Response('{"from":"sw"}', { status: 201, headers: { 'Content-Type': 'application/json', 'X-Sw': 'yes' } }));
+    return;
+  }
+  if (url.indexOf('/cached') >= 0) {
+    event.respondWith(caches.open(C).then(function(c) {
+      return c.put('virtual/key', new Response('HIT-FROM-CACHE', { status: 200 })).then(function() {
+        return c.match('virtual/key');
+      });
+    }));
+    return;
+  }
+});
+"#.to_string()),
+                    "/pass.txt" => ("text/plain", "PASSTHROUGH".to_string()),
+                    "/data2.json" => ("application/json", r#"{"from":"network"}"#.to_string()),
+                    _ => ("text/plain", "NOTFOUND".to_string()),
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn service_worker_intercepts_fetch_uses_cache_and_passes_through() {
+        let cache = std::env::temp_dir().join(format!("prism_sw_it_{}.bin", std::process::id()));
+        std::env::set_var("PRISM_SW_CACHE", &cache);
+        let port = spawn_server();
+        let o = Opts {
+            width: 400.0, height: 300.0, out: String::new(), scroll: 0.0,
+            dump_dom: false, dump_layout: false, stats: false, text: false,
+            images: false, threads: 1, click: None, base_url: None, base_dir: None,
+            scripts: true, gui: false, scale: 1.0,
+        };
+        let page = load_page(&format!("http://127.0.0.1:{port}/index.html"), &o).expect("load sw page");
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        let scope = format!("reg:http://127.0.0.1:{port}/");
+        assert!(logs.iter().any(|l| l == &scope), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "st:201:yes:true"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == r#"sw-body:{"from":"sw"}"#), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "pass-body:PASSTHROUGH"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "cache-body:HIT-FROM-CACHE"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == r#"net-body:{"from":"network"}"#), "logs={logs:?}");
+        // 注销后不再拦截
+        assert!(crate::sw::unregister(&scope[4..]));
+        let _ = std::fs::remove_file(&cache);
     }
 }
