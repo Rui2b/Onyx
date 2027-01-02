@@ -2842,6 +2842,65 @@ mod render_race_tests {
         }
     }
     #[test]
+    fn p13_css_column_span_all() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = html::parse(
+            r#"<html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff}
+            #cols{column-count:2;column-gap:20px;width:300px}
+            #a{height:60px;background:rgb(255,0,0)}
+            #b{height:60px;background:rgb(0,0,255)}
+            #span{column-span:all;height:30px;background:rgb(0,255,0)}
+            #c{height:60px;background:rgb(255,255,0)}
+            #d{height:60px;background:rgb(0,255,255)}
+            </style></head><body><div id="cols"><div id="a"></div><div id="b"></div><div id="span"></div><div id="c"></div><div id="d"></div></div></body></html>"#,
+        );
+        let (sheets, _) = main_stylesheets(&doc, None, None);
+        let (r, _) = render_page(&doc, &sheets, &opts(1)).unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] { r.bmp.get(x, y) };
+        // 第一段：a / b 分两栏，各高 60
+        let a = px(10, 10);
+        let b = px(170, 10);
+        assert!(a[0] > 220 && a[2] < 40, "左栏应是红色 a：{a:?}");
+        assert!(b[2] > 220 && b[0] < 40, "右栏应是蓝色 b：{b:?}");
+        // 跨栏元素横跨两栏，包括原本的栏间距位置（x=150）
+        for x in [10usize, 150, 290] {
+            let g = px(x, 75);
+            assert!(g[1] > 220 && g[0] < 40 && g[2] < 40, "column-span:all 应横跨整行（x={x}）：{g:?}");
+        }
+        // 跨栏元素之后的第二段重新分栏：c 在左栏顶部（y=90 起），d 在右栏顶部
+        let c = px(10, 100);
+        let d = px(170, 100);
+        assert!(c[0] > 220 && c[1] > 220 && c[2] < 40, "左栏应是黄色 c：{c:?}");
+        assert!(d[1] > 220 && d[2] > 220 && d[0] < 40, "右栏应是青色 d：{d:?}");
+        // 第一段在跨栏元素之前就结束：y=65 处不应有 c/d 的颜色
+        let gap_above = px(170, 63);
+        assert!(gap_above[1] > 220 && gap_above[0] < 40 && gap_above[2] < 40, "跨栏元素应从 y=60 开始：{gap_above:?}");
+    }
+
+    #[test]
+    fn p13_css_backdrop_filter_rounded_corner_clip() {
+        let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let html_src = r#"<html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff}
+        #red{position:absolute;left:0px;top:0px;width:60px;height:100px;background:rgb(255,0,0)}
+        #glass{position:absolute;left:0px;top:0px;width:120px;height:100px;background:rgba(0,0,0,0);border-radius:40px;backdrop-filter:blur(6px)}
+        </style></head><body><div id="red"></div><div id="glass"></div></body></html>"#;
+        let doc = html::parse(html_src);
+        let (sheets, _) = main_stylesheets(&doc, None, None);
+        let (r, _) = render_page(&doc, &sheets, &opts(1)).unwrap();
+        // 圆角外（左上角 (2,2)）：不应被 backdrop-filter 改动，保持红色块原色
+        let corner = r.bmp.get(2, 2);
+        assert!(corner[0] > 245 && corner[1] < 10 && corner[2] < 10, "圆角外应保持原像素：{corner:?}");
+        // 元素内部右侧（x=65 > 红块右边界 60）：模糊把红色晕到白底上
+        let inside = r.bmp.get(65, 50);
+        assert!(inside[0] > inside[1] + 10, "圆角内 backdrop-filter 应生效并晕染红色：{inside:?}");
+        // 圆角边界内侧（圆心附近 (40,40)）同样生效
+        let mid = r.bmp.get(62, 40);
+        assert!(mid[0] > mid[1] + 10, "中间区域应有模糊晕染：{mid:?}");
+    }
+
+    #[test]
     fn p5_css_mask_gradient_hides_layer() {
         let _guard = crate::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let doc = html::parse(
@@ -3100,6 +3159,47 @@ mod p1_tests {
         let logs = page.js.as_ref().unwrap().logs.clone();
         assert!(logs.iter().any(|l| l == "scoped:inner"), "logs={logs:?}");
         assert!(logs.iter().any(|l| l == "outerfirst:outer"), "logs={logs:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn p13_declarative_shadow_dom_parsed_and_slotted() {
+        let (path, o) = tmp_page("dsd", r#"<!doctype html><html><head></head><body>
+<div id="host"><template shadowrootmode="open"><style>:host{display:block} .q{color:rgb(255,0,0)}</style><span class="q">shadow-text</span><slot></slot></template><b id="light">light!</b></div>
+<div id="closed-host"><template shadowrootmode="closed"><span>hidden</span></template></div>
+<script>
+  const h = document.querySelector('#host');
+  console.log('root:' + (h.shadowRoot ? 'yes' : 'no'));
+  console.log('q:' + h.shadowRoot.querySelector('.q').textContent);
+  console.log('tpl:' + document.querySelectorAll('template').length);
+  console.log('closed:' + (document.querySelector('#closed-host').shadowRoot === null));
+  // 声明式影子根再调用 attachShadow 应返回同一个根，不新建
+  const again = h.attachShadow({mode: 'open'});
+  console.log('same:' + (again === h.shadowRoot));
+  console.log('errs:' + document.querySelectorAll('[data-prism-shadow]').length);
+</script></body></html>"#);
+        let page = load_page(path.to_str().unwrap(), &o).expect("load dsd page");
+        let logs = page.js.as_ref().unwrap().logs.clone();
+        assert!(logs.iter().any(|l| l == "root:yes"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "q:shadow-text"), "logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "tpl:0"), "模板应被升级并从树上移除：logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "closed:true"), "closed 影子根对 JS 隐藏：logs={logs:?}");
+        assert!(logs.iter().any(|l| l == "same:true"), "attachShadow 应复用声明式影子根：logs={logs:?}");
+        assert!(!logs.iter().any(|l| l.starts_with("ERR")), "logs={logs:?}");
+        // DOM 结构：宿主有 data-prism-shadow-host，影子根是它的子节点，light 子节点被投影到 <slot>
+        let host = page.doc.nodes.iter().enumerate().find_map(|(i, _)| if page.doc.attr(i, "id") == Some("host") { Some(i) } else { None }).unwrap();
+        let cid = page.doc.attr(host, "data-prism-shadow-host").expect("宿主应标记影子根").to_string();
+        let root: usize = cid.parse().unwrap();
+        assert_eq!(page.doc.parent(root), Some(host));
+        assert_eq!(page.doc.attr(root, "data-prism-shadow"), Some(cid.as_str()));
+        let light = page.doc.nodes.iter().enumerate().find_map(|(i, _)| if page.doc.attr(i, "id") == Some("light") { Some(i) } else { None }).unwrap();
+        let slot = page.doc.nodes.iter().enumerate().find_map(|(i, _)| if page.doc.tag(i) == Some("slot") { Some(i) } else { None }).unwrap();
+        let assigned = page.doc.attr(slot, "data-prism-assigned-ids").unwrap_or("");
+        assert!(assigned.split(',').any(|x| x.trim() == light.to_string()), "light 节点应分配到 <slot>：{assigned:?}");
+        // closed 影子根：宿主有 closed 标记，根仍挂在 DOM 里
+        let ch = page.doc.nodes.iter().enumerate().find_map(|(i, _)| if page.doc.attr(i, "id") == Some("closed-host") { Some(i) } else { None }).unwrap();
+        assert!(page.doc.attr(ch, "data-prism-shadow-host").is_some());
+        assert!(page.doc.attr(ch, "data-prism-shadow-closed").is_some());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

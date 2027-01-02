@@ -1221,36 +1221,65 @@ impl LayoutBox {
             self.children.clear();
             return 0.0;
         }
-        // 先按栏宽量高
-        let mut heights: Vec<f32> = Vec::with_capacity(items.len());
-        for it in items.iter_mut() {
-            heights.push(it.layout(x, 0.0, col_w, ctx).max(0.0));
-        }
-        let total: f32 = heights.iter().sum();
-        let target = (total / n as f32).ceil().max(1.0);
-        // 贪心装栏：装不下就换下一栏（最后一栏不限高）；P5：break-before/after: column 强制换栏
-        let mut col = 0usize;
-        let mut cy = 0.0f32;
-        let mut max_bottom = 0.0f32;
-        let mut force_break = false;
-        let mut out: Vec<Flow> = Vec::with_capacity(items.len());
-        for (mut it, h) in items.into_iter().zip(heights.into_iter()) {
-            let before = it.style.break_before_col;
-            let after = it.style.break_after_col;
-            if col < n - 1 && cy > 0.0 && (before || force_break || cy + h > target + 0.5) {
-                col += 1;
-                cy = 0.0;
+        // P13：column-span: all —— 跨栏元素把多列内容切成若干段：每段独立分栏（按本段总高 / 栏数定目标高度），
+        // 跨栏元素本身按整幅宽度排在两段之间。没有跨栏元素时就是原来的单一整段。
+        let mut queue: std::collections::VecDeque<LayoutBox> = items.into();
+        let mut out: Vec<Flow> = Vec::new();
+        let mut cursor = 0.0f32; // 已排内容的总高
+        loop {
+            let mut seg: Vec<LayoutBox> = Vec::new();
+            let mut span: Option<LayoutBox> = None;
+            while let Some(it) = queue.pop_front() {
+                if it.style.column_span_all {
+                    span = Some(it);
+                    break;
+                }
+                seg.push(it);
             }
-            force_break = after;
-            let fx = x + col as f32 * (col_w + gap);
-            let bb = it.border_box();
-            shift_box(&mut it, fx - bb.x, (y + cy) - bb.y);
-            cy += h;
-            max_bottom = max_bottom.max(cy);
-            out.push(Flow::Box(it));
+            if seg.is_empty() && span.is_none() {
+                break;
+            }
+            if !seg.is_empty() {
+                // 先按栏宽量高
+                let mut heights: Vec<f32> = Vec::with_capacity(seg.len());
+                for it in seg.iter_mut() {
+                    heights.push(it.layout(x, 0.0, col_w, ctx).max(0.0));
+                }
+                let total: f32 = heights.iter().sum();
+                let target = (total / n as f32).ceil().max(1.0);
+                // 贪心装栏：装不下就换下一栏（最后一栏不限高）；P5：break-before/after: column 强制换栏
+                let mut col = 0usize;
+                let mut cy = 0.0f32;
+                let mut force_break = false;
+                let base_y = y + cursor;
+                let mut seg_bottom = 0.0f32;
+                for (mut it, h) in seg.into_iter().zip(heights.into_iter()) {
+                    let before = it.style.break_before_col;
+                    let after = it.style.break_after_col;
+                    if col < n - 1 && cy > 0.0 && (before || force_break || cy + h > target + 0.5) {
+                        col += 1;
+                        cy = 0.0;
+                    }
+                    force_break = after;
+                    let fx = x + col as f32 * (col_w + gap);
+                    let bb = it.border_box();
+                    shift_box(&mut it, fx - bb.x, (base_y + cy) - bb.y);
+                    cy += h;
+                    seg_bottom = seg_bottom.max(cy);
+                    out.push(Flow::Box(it));
+                }
+                cursor += seg_bottom;
+            }
+            if let Some(mut sp) = span {
+                let h = sp.layout(x, 0.0, width, ctx).max(0.0);
+                let bb = sp.border_box();
+                shift_box(&mut sp, x - bb.x, (y + cursor) - bb.y);
+                out.push(Flow::Box(sp));
+                cursor += h;
+            }
         }
         self.children = out;
-        max_bottom
+        cursor
     }
 
     /// 网格布局（子集）：grid-template-columns 的 px / fr / auto 三种轨道，

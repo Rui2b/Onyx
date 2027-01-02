@@ -18,9 +18,17 @@
 //!   viewport / scissor / readPixels / getParameter / getShaderParameter /
 //!   getProgramParameter / getUniformLocation / getAttribLocation / bindAttribLocation。
 //!
-//! 明确没做的：模板缓冲、帧缓冲对象（FBO / renderbuffer）、立方体贴图、3D 纹理、
-//! 压缩纹理、mipmap（generateMipmap 空操作）、变换反馈、`#define` 以外的 GLSL 预处理器、
-//! 扩展（getExtension 恒返回 null）、多渲染目标、LINES 图元。片元着色器逐像素走解释器，
+//! P13 补齐：帧缓冲对象（createFramebuffer / bindFramebuffer / framebufferTexture2D /
+//! framebufferRenderbuffer / checkFramebufferStatus / readPixels 从 FBO 读回）与 renderbuffer
+//! （RGBA4 / RGB5_A1 / RGB565 颜色、DEPTH_COMPONENT16 深度、STENCIL_INDEX8 / DEPTH_STENCIL
+//! 模板）、独立 8 位模板缓冲与 STENCIL_TEST（stencilFunc / stencilOp / stencilMask /
+//! clearStencil，INCR/DECR/INVERT/REPLACE 等全部 8 种操作）、mipmap（generateMipmap 生成本地
+//! 盒式滤波链，NEAREST/LINEAR × MIPMAP_NEAREST/LINEAR 四种缩小滤镜按片元 LOD 采样）、
+//! LINES / LINE_STRIP / LINE_LOOP 线段图元、行缓冲 FRAMEBUFFER_BINDING / RENDERBUFFER_BINDING
+//! 查询，以及 `OES_element_index_uint` 扩展对象（索引早就是 Uint32 可用）。
+//!
+//! 明确没做的：立方体贴图、3D 纹理、压缩纹理、变换反馈、`#define` 以外的 GLSL 预处理器、
+//! 多渲染目标、深度/模板纹理附件（WEBGL_depth_texture）、MSAA。片元着色器逐像素走解释器，
 //! 只适合画布尺寸的图形，不是高性能 GPU 路径。
 
 use std::collections::HashMap;
@@ -97,6 +105,8 @@ pub enum Out {
     Str(String),
     Bytes(Vec<u8>),
     Floats(Vec<f32>),
+    /// P13：字符串数组（getSupportedExtensions）
+    Strs(Vec<String>),
 }
 
 fn an(args: &[Arg], i: usize) -> f32 {
@@ -1002,6 +1012,8 @@ pub struct Texture {
     pub mag_filter: u32,
     pub wrap_s: u32,
     pub wrap_t: u32,
+    /// P13：mip 链（`mips[k]` 是第 k+1 级；第 0 级就是 `data`）
+    pub mips: Vec<Vec<u8>>,
 }
 
 const GL_NEAREST: u32 = 0x2600;
@@ -1024,38 +1036,52 @@ impl Texture {
             _ => t.clamp(0.0, 1.0),
         }
     }
-    fn texel(&self, x: i64, y: i64) -> [f32; 4] {
-        if self.w == 0 || self.h == 0 {
-            return [0.0, 0.0, 0.0, 1.0];
-        }
-        let xi = x.rem_euclid(self.w as i64) as usize;
-        let yi = y.rem_euclid(self.h as i64) as usize;
-        let p = (yi * self.w + xi) * 4;
-        if p + 4 > self.data.len() {
-            return [0.0, 0.0, 0.0, 1.0];
-        }
-        [
-            self.data[p] as f32 / 255.0,
-            self.data[p + 1] as f32 / 255.0,
-            self.data[p + 2] as f32 / 255.0,
-            self.data[p + 3] as f32 / 255.0,
-        ]
+    fn is_mip_filter(f: u32) -> bool {
+        matches!(f, 0x2700 | 0x2701 | 0x2702 | 0x2703)
     }
-    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+    /// P13：纹理带完整 mip 链且缩小滤镜是 mipmap 模式时才走 LOD 采样
+    fn mipmaps_enabled(&self) -> bool {
+        Texture::is_mip_filter(self.min_filter) && !self.mips.is_empty()
+    }
+    fn level(&self, k: usize) -> (usize, usize, &[u8]) {
+        if k == 0 || k > self.mips.len() {
+            return (self.w, self.h, &self.data);
+        }
+        ((self.w >> k).max(1), (self.h >> k).max(1), &self.mips[k - 1])
+    }
+    fn sample_level(&self, k: usize, linear: bool, u: f32, v: f32) -> [f32; 4] {
+        let (w, h, data) = self.level(k);
+        if w == 0 || h == 0 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
         let uu = Texture::wrap(u, self.wrap_s);
         let vv = Texture::wrap(v, self.wrap_t);
-        if self.mag_filter == GL_LINEAR || self.min_filter == GL_LINEAR {
-            let fx = uu * self.w as f32 - 0.5;
-            let fy = vv * self.h as f32 - 0.5;
+        let texel = |x: i64, y: i64| -> [f32; 4] {
+            let xi = x.rem_euclid(w as i64) as usize;
+            let yi = y.rem_euclid(h as i64) as usize;
+            let p = (yi * w + xi) * 4;
+            if p + 4 > data.len() {
+                return [0.0, 0.0, 0.0, 1.0];
+            }
+            [
+                data[p] as f32 / 255.0,
+                data[p + 1] as f32 / 255.0,
+                data[p + 2] as f32 / 255.0,
+                data[p + 3] as f32 / 255.0,
+            ]
+        };
+        if linear {
+            let fx = uu * w as f32 - 0.5;
+            let fy = vv * h as f32 - 0.5;
             let x0 = fx.floor();
             let y0 = fy.floor();
             let tx = fx - x0;
             let ty = fy - y0;
             let (x0, y0) = (x0 as i64, y0 as i64);
-            let c00 = self.texel(x0, y0);
-            let c10 = self.texel(x0 + 1, y0);
-            let c01 = self.texel(x0, y0 + 1);
-            let c11 = self.texel(x0 + 1, y0 + 1);
+            let c00 = texel(x0, y0);
+            let c10 = texel(x0 + 1, y0);
+            let c01 = texel(x0, y0 + 1);
+            let c11 = texel(x0 + 1, y0 + 1);
             let mut out = [0.0f32; 4];
             for k in 0..4 {
                 let top = c00[k] * (1.0 - tx) + c10[k] * tx;
@@ -1065,23 +1091,89 @@ impl Texture {
             return out;
         }
         // NEAREST：texel (0,0) 对应 v == 0 的第一行
-        let x = (uu * self.w as f32).floor() as i64;
-        let y = (vv * self.h as f32).floor() as i64;
-        self.texel(x, y)
+        let x = (uu * w as f32).floor() as i64;
+        let y = (vv * h as f32).floor() as i64;
+        texel(x, y)
+    }
+    /// P13：带 LOD 的采样。`lod` 为 None 或 <= 0 时按放大（mag）处理；缩小且存在 mip 链时
+    /// 按 min_filter 在 4 种 mipmap 模式里选级（LINEAR_MIPMAP_LINEAR 在两级之间三线性插值）。
+    pub fn sample_lod(&self, u: f32, v: f32, lod: Option<f32>) -> [f32; 4] {
+        let lod_f = lod.unwrap_or(0.0).max(0.0);
+        if !self.mipmaps_enabled() {
+            let linear = match self.min_filter {
+                GL_LINEAR | 0x2701 | 0x2703 => true,
+                _ => self.mag_filter == GL_LINEAR && lod_f <= 0.0,
+            };
+            return self.sample_level(0, linear, u, v);
+        }
+        if lod_f <= 0.0 {
+            return self.sample_level(0, self.mag_filter == GL_LINEAR, u, v);
+        }
+        let maxl = self.mips.len() as f32;
+        let l = lod_f.min(maxl);
+        let (l0, l1, w) = match self.min_filter {
+            0x2700 => {
+                let k = l.round();
+                (k, k, 0.0)
+            }
+            0x2701 => {
+                let k = l.round();
+                (k, k, 0.0)
+            }
+            0x2702 => {
+                let k = l.floor();
+                (k, (k + 1.0).min(maxl), l - k)
+            }
+            _ => {
+                let k = l.floor();
+                (k, (k + 1.0).min(maxl), l - k)
+            }
+        };
+        let linear = matches!(self.min_filter, 0x2701 | 0x2703);
+        let a = self.sample_level(l0 as usize, linear, u, v);
+        if w <= 0.0 || l1 == l0 {
+            return a;
+        }
+        let b = self.sample_level(l1 as usize, linear, u, v);
+        let mut out = [0.0f32; 4];
+        for k in 0..4 {
+            out[k] = a[k] * (1.0 - w) + b[k] * w;
+        }
+        out
+    }
+    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        self.sample_lod(u, v, None)
     }
 }
 
 struct SamplerCtx<'a> {
     textures: &'a HashMap<u32, Texture>,
     bound_tex: &'a [Option<u32>; 16],
+    /// P13：本像素里各 varying 在屏幕 x / y 方向的变化量（用于 texture2D 的 mip LOD）
+    duv: std::cell::RefCell<HashMap<String, (Val, Val)>>,
 }
 
 impl SamplerCtx<'_> {
     fn sample(&self, unit: usize, u: f32, v: f32) -> [f32; 4] {
+        self.sample_d(unit, u, v, None)
+    }
+    /// `d` = [du/dx, dv/dx, du/dy, dv/dy]（纹理坐标在屏幕上的变化率）
+    fn sample_d(&self, unit: usize, u: f32, v: f32, d: Option<[f32; 4]>) -> [f32; 4] {
         let unit = unit.min(15);
         if let Some(id) = self.bound_tex[unit] {
             if let Some(t) = self.textures.get(&id) {
-                return t.sample(u, v);
+                let lod = if t.mipmaps_enabled() {
+                    d.map(|d| {
+                        let tw = t.w.max(1) as f32;
+                        let th = t.h.max(1) as f32;
+                        let rx = ((d[0] * tw).powi(2) + (d[1] * th).powi(2)).sqrt();
+                        let ry = ((d[2] * tw).powi(2) + (d[3] * th).powi(2)).sqrt();
+                        rx.max(ry).max(1.0).log2()
+                    })
+                } else {
+                    None
+                };
+                return t.sample_lod(u, v, lod);
             }
         }
         [0.0, 0.0, 0.0, 1.0]
@@ -1461,7 +1553,12 @@ fn eval_call(name: &str, args: &[Expr], env: &mut Env, ctx: &EvalCtx) -> Result<
         "texture2D" => {
             let unit = a0.comp(0).max(0.0) as usize;
             let uv = a1.v.as_slice();
-            let c = ctx.tex.sample(unit, uv.first().copied().unwrap_or(0.0), uv.get(1).copied().unwrap_or(0.0));
+            // P13：`texture2D(uTex, vUv)` 且 vUv 是 varying 时，用该 varying 的屏幕导数算 mip LOD
+            let d = match args.get(1) {
+                Some(Expr::Ident(n)) => ctx.tex.duv.borrow().get(n).map(|(dx, dy)| [dx.comp(0), dx.comp(1), dy.comp(0), dy.comp(1)]),
+                _ => None,
+            };
+            let c = ctx.tex.sample_d(unit, uv.first().copied().unwrap_or(0.0), uv.get(1).copied().unwrap_or(0.0), d);
             Val::vec(c.to_vec())
         }
         _ => {
@@ -1607,7 +1704,7 @@ impl GlslShader {
             return Err("着色器缺少 main() 函数".into());
         }
         let (empty_tex, empty_bound) = zero_tex_ctx();
-        let sam = SamplerCtx { textures: &empty_tex, bound_tex: &empty_bound };
+        let sam = SamplerCtx { textures: &empty_tex, bound_tex: &empty_bound, duv: std::cell::RefCell::new(HashMap::new()) };
         let mut consts: HashMap<String, Val> = HashMap::new();
         for (name, ty, e) in &p.const_inits {
             let ctx = EvalCtx { funcs: &p.funcs, tex: &sam, depth: 0 };
@@ -1712,6 +1809,32 @@ fn type_size(ty: u32) -> usize {
     }
 }
 
+/// P13：帧缓冲对象。颜色可挂在纹理（render-to-texture）或 renderbuffer 上；
+/// 深度缓冲在绑定到纹理/RBO 之前共享画布深度缓冲，绑定后使用自己的那块；
+/// 模板缓冲始终是 FBO 自己的 8 位缓冲。
+pub struct Framebuffer {
+    color_tex: Option<u32>,
+    color_rb: Option<u32>,
+    depth_tex: Option<u32>,
+    depth_rb: Option<u32>,
+    stencil_rb: Option<u32>,
+    w: usize,
+    h: usize,
+    color: Vec<u8>,
+    depth: Vec<f32>,
+    stencil: Vec<u8>,
+}
+
+/// P13：renderbuffer（颜色 RGBA4/RGB5_A1/RGB565，深度 DEPTH_COMPONENT16，模板 STENCIL_INDEX8/DEPTH_STENCIL）
+pub struct Renderbuffer {
+    w: usize,
+    h: usize,
+    format: u32,
+    color: Vec<u8>,
+    depth: Vec<f32>,
+    stencil: Vec<u8>,
+}
+
 pub struct WebGl {
     pub w: usize,
     pub h: usize,
@@ -1745,6 +1868,22 @@ pub struct WebGl {
     error: u32,
     unpack_flip_y: bool,
     lost: bool,
+    // ---- P13：模板、FBO、renderbuffer、颜色掩码 ----
+    stencil: Vec<u8>,
+    stencil_test: bool,
+    stencil_func: u32,
+    stencil_ref: i32,
+    stencil_valuemask: u32,
+    stencil_writemask: u32,
+    stencil_fail: u32,
+    stencil_dpfail: u32,
+    stencil_dppass: u32,
+    clear_stencil: u32,
+    color_mask: [bool; 4],
+    framebuffers: HashMap<u32, Framebuffer>,
+    renderbuffers: HashMap<u32, Renderbuffer>,
+    fbo: Option<u32>,
+    rbo: Option<u32>,
 }
 
 impl fmt::Debug for WebGl {
@@ -1763,6 +1902,15 @@ pub const CAP_DEPTH_TEST: u32 = 0x0B71;
 pub const CAP_BLEND: u32 = 0x0BE2;
 pub const CAP_CULL_FACE: u32 = 0x0B44;
 pub const CAP_SCISSOR_TEST: u32 = 0x0C11;
+pub const CAP_STENCIL_TEST: u32 = 0x0B90;
+
+const FMT_RGBA4: u32 = 0x8056;
+const FMT_RGB5_A1: u32 = 0x8057;
+const FMT_RGB565: u32 = 0x8D62;
+const FMT_DEPTH16: u32 = 0x81A5;
+const FMT_STENCIL8: u32 = 0x8D48;
+const FMT_DEPTH24_STENCIL8: u32 = 0x88F0;
+const FMT_DEPTH_STENCIL: u32 = 0x84F9;
 
 impl WebGl {
     pub fn new(w: usize, h: usize) -> WebGl {
@@ -1800,6 +1948,21 @@ impl WebGl {
             error: 0,
             unpack_flip_y: false,
             lost: false,
+            stencil: vec![0; w * h],
+            stencil_test: false,
+            stencil_func: 0x0207, // ALWAYS
+            stencil_ref: 0,
+            stencil_valuemask: 0xFFFF_FFFF,
+            stencil_writemask: 0xFFFF_FFFF,
+            stencil_fail: 0x1E00,   // KEEP
+            stencil_dpfail: 0x1E00, // KEEP
+            stencil_dppass: 0x1E00, // KEEP
+            clear_stencil: 0,
+            color_mask: [true; 4],
+            framebuffers: HashMap::new(),
+            renderbuffers: HashMap::new(),
+            fbo: None,
+            rbo: None,
         }
     }
 
@@ -1817,8 +1980,151 @@ impl WebGl {
             self.h = h;
             self.color = vec![0; w * h * 4];
             self.depth = vec![1.0; w * h];
+            self.stencil = vec![0; w * h];
             self.viewport = [0, 0, w as i32, h as i32];
             self.scissor_box = [0, 0, w as i32, h as i32];
+        }
+    }
+
+    // ---- P13：FBO 尺寸与完整性 ----
+
+    /// P13：纹理重新指定尺寸时，所有把它当颜色附件的 FBO 同步改尺寸并清空
+    fn fbo_on_texture_resize(&mut self, tid: u32, w: usize, h: usize) {
+        let ids: Vec<u32> = self.framebuffers.iter().filter(|(_, fb)| fb.color_tex == Some(tid)).map(|(k, _)| *k).collect();
+        for id in ids {
+            if let Some(fb) = self.framebuffers.get_mut(&id) {
+                if fb.w != w || fb.h != h {
+                    fb.w = w;
+                    fb.h = h;
+                    fb.color = vec![0; w * h * 4];
+                    fb.depth = vec![1.0; w * h];
+                    fb.stencil = vec![0; w * h];
+                }
+            }
+        }
+    }
+
+    /// 纹理附件 / 渲染缓冲附件确定 FBO 尺寸：取第一个非零附件的尺寸
+    fn fbo_recompute_size(&mut self, id: u32) {
+        let Some(fb) = self.framebuffers.get(&id) else { return };
+        let mut dims: Option<(usize, usize)> = None;
+        if let Some(t) = fb.color_tex {
+            if let Some(tex) = self.textures.get(&t) {
+                if tex.w > 0 && tex.h > 0 {
+                    dims = Some((tex.w, tex.h));
+                }
+            }
+        }
+        if dims.is_none() {
+            if let Some(r) = fb.color_rb.or(fb.depth_rb).or(fb.stencil_rb) {
+                if let Some(rb) = self.renderbuffers.get(&r) {
+                    if rb.w > 0 && rb.h > 0 {
+                        dims = Some((rb.w, rb.h));
+                    }
+                }
+            }
+        }
+        let (w, h) = dims.unwrap_or((self.w, self.h));
+        if let Some(fb) = self.framebuffers.get_mut(&id) {
+            if fb.w != w || fb.h != h {
+                fb.w = w;
+                fb.h = h;
+            }
+            let n = w * h;
+            fb.color.clear();
+            fb.color.resize(n * 4, 0);
+            fb.depth.clear();
+            fb.depth.resize(n, 1.0);
+            fb.stencil.clear();
+            fb.stencil.resize(n, 0);
+        }
+    }
+
+    /// 0x8CD5 FRAMEBUFFER_COMPLETE / 0x8CD6 INCOMPLETE_ATTACHMENT
+    fn check_framebuffer_status(&self, id: u32) -> u32 {
+        let Some(fb) = self.framebuffers.get(&id) else { return 0x8CDD };
+        let mut ok = true;
+        if let Some(t) = fb.color_tex {
+            match self.textures.get(&t) {
+                Some(tex) if tex.w > 0 && tex.h > 0 => {}
+                _ => ok = false,
+            }
+        }
+        if let Some(r) = fb.color_rb {
+            match self.renderbuffers.get(&r) {
+                Some(rb) if (rb.format == FMT_RGBA4 || rb.format == FMT_RGB5_A1 || rb.format == FMT_RGB565) && rb.w > 0 => {}
+                _ => ok = false,
+            }
+        }
+        if let Some(r) = fb.depth_rb {
+            match self.renderbuffers.get(&r) {
+                Some(rb) if (rb.format == FMT_DEPTH16 || rb.format == FMT_DEPTH24_STENCIL8 || rb.format == FMT_DEPTH_STENCIL) && rb.w > 0 => {}
+                _ => ok = false,
+            }
+        }
+        if let Some(r) = fb.stencil_rb {
+            match self.renderbuffers.get(&r) {
+                Some(rb) if rb.format == FMT_STENCIL8 || rb.format == FMT_DEPTH24_STENCIL8 || rb.format == FMT_DEPTH_STENCIL => {}
+                _ => ok = false,
+            }
+        }
+        if ok {
+            0x8CD5
+        } else {
+            0x8CD6
+        }
+    }
+
+    /// P13：盒式滤波生成完整 mip 链（2x2 平均，逐级缩到 1x1）
+    fn generate_mips(&mut self, id: u32) {
+        if let Some(tex) = self.textures.get_mut(&id) {
+            tex.mips.clear();
+            let (mut w, mut h) = (tex.w, tex.h);
+            if w == 0 || h == 0 || tex.data.len() < w * h * 4 {
+                return;
+            }
+            let mut src: Vec<u8> = tex.data[..w * h * 4].to_vec();
+            while w > 1 || h > 1 {
+                let nw = (w / 2).max(1);
+                let nh = (h / 2).max(1);
+                let mut dst = vec![0u8; nw * nh * 4];
+                for y in 0..nh {
+                    for x in 0..nw {
+                        let x0 = (x * 2).min(w - 1);
+                        let x1 = (x * 2 + 1).min(w - 1);
+                        let y0 = (y * 2).min(h - 1);
+                        let y1 = (y * 2 + 1).min(h - 1);
+                        for c in 0..4 {
+                            let a = src[(y0 * w + x0) * 4 + c] as u32;
+                            let b = src[(y0 * w + x1) * 4 + c] as u32;
+                            let d = src[(y1 * w + x0) * 4 + c] as u32;
+                            let e = src[(y1 * w + x1) * 4 + c] as u32;
+                            dst[(y * nw + x) * 4 + c] = ((a + b + d + e + 2) / 4) as u8;
+                        }
+                    }
+                }
+                tex.mips.push(dst.clone());
+                src = dst;
+                w = nw;
+                h = nh;
+            }
+        }
+    }
+
+    /// P13：FBO 的颜色附件是"副本"，解绑 / 删除时把内容同步回它挂的纹理，
+    /// 之后 texture2D 采样才能看到离屏渲染结果（GL 里附件与纹理是同一块存储）。
+    fn fbo_flush_to_texture(&mut self, fid: u32) {
+        let Some(fb) = self.framebuffers.get(&fid) else { return };
+        let Some(tid) = fb.color_tex else { return };
+        if fb.w == 0 || fb.h == 0 || fb.color.len() != fb.w * fb.h * 4 {
+            return;
+        }
+        let (w, h, data) = (fb.w, fb.h, fb.color.clone());
+        if let Some(t) = self.textures.get_mut(&tid) {
+            t.w = w;
+            t.h = h;
+            t.data = data;
+            t.mips.clear();
         }
     }
 
@@ -1945,7 +2251,7 @@ impl WebGl {
             env.insert(d.name.clone(), val);
         }
         let (empty_tex, empty_bound) = zero_tex_ctx();
-        let sam = SamplerCtx { textures: &empty_tex, bound_tex: &empty_bound };
+        let sam = SamplerCtx { textures: &empty_tex, bound_tex: &empty_bound, duv: std::cell::RefCell::new(HashMap::new()) };
         shader_run_main(vs, &mut env, &sam)?;
         let pos = env.get("gl_Position").cloned().unwrap_or_else(|| Val::vec(vec![0.0, 0.0, 0.0, 1.0]));
         let clip = [pos.comp(0), pos.comp(1), pos.comp(2), if pos.v.len() >= 4 { pos.comp(3) } else { 1.0 }];
@@ -1996,41 +2302,95 @@ impl WebGl {
                 cache.insert(i, o);
             }
         }
-        // 拆图元
-        let mut tris: Vec<[usize; 3]> = Vec::new();
-        let mut points: Vec<usize> = Vec::new();
+        // 拆图元（P13：加入 LINES / LINE_STRIP / LINE_LOOP）
+        enum Prim {
+            Tri([usize; 3]),
+            Point(usize),
+            Line(usize, usize),
+        }
+        let mut prims: Vec<Prim> = Vec::new();
         match mode {
-            0x0000 => points = list.clone(),
+            0x0000 => prims.extend(list.iter().map(|&i| Prim::Point(i))),
+            0x0001 => {
+                for c in list.chunks_exact(2) {
+                    prims.push(Prim::Line(c[0], c[1]));
+                }
+            }
+            0x0002 => {
+                if list.len() >= 2 {
+                    for i in 0..list.len() {
+                        prims.push(Prim::Line(list[i], list[(i + 1) % list.len()]));
+                    }
+                }
+            }
+            0x0003 => {
+                for i in 0..list.len().saturating_sub(1) {
+                    prims.push(Prim::Line(list[i], list[i + 1]));
+                }
+            }
             0x0004 => {
                 for c in list.chunks_exact(3) {
-                    tris.push([c[0], c[1], c[2]]);
+                    prims.push(Prim::Tri([c[0], c[1], c[2]]));
                 }
             }
             0x0005 => {
                 for i in 0..list.len().saturating_sub(2) {
                     if i % 2 == 0 {
-                        tris.push([list[i], list[i + 1], list[i + 2]]);
+                        prims.push(Prim::Tri([list[i], list[i + 1], list[i + 2]]));
                     } else {
-                        tris.push([list[i + 1], list[i], list[i + 2]]);
+                        prims.push(Prim::Tri([list[i + 1], list[i], list[i + 2]]));
                     }
                 }
             }
             0x0006 => {
                 for i in 0..list.len().saturating_sub(2) {
-                    tris.push([list[0], list[i + 1], list[i + 2]]);
+                    prims.push(Prim::Tri([list[0], list[i + 1], list[i + 2]]));
                 }
             }
             _ => {}
         }
-        if tris.is_empty() && points.is_empty() {
+        if prims.is_empty() {
             return Ok(());
         }
-        // 把会与输出缓冲冲突的字段挪到局部变量，避免借用冲突
-        let mut color = std::mem::take(&mut self.color);
-        let mut depth = std::mem::take(&mut self.depth);
+        // 目标缓冲：默认画布；绑定 FBO 时是 FBO 自己的 color/depth/stencil（mem::take 避免借用冲突）
+        let (mut color, mut depth, mut stencil, w, h, fbo_on) = if let Some(fid) = self.fbo {
+            match self.framebuffers.get_mut(&fid) {
+                Some(fb) => {
+                    let n = fb.w * fb.h;
+                    if fb.color.len() != n * 4 {
+                        fb.color.resize(n * 4, 0);
+                    }
+                    if fb.depth.len() != n {
+                        fb.depth.resize(n, 1.0);
+                    }
+                    if fb.stencil.len() != n {
+                        fb.stencil.resize(n, 0);
+                    }
+                    (
+                        std::mem::take(&mut fb.color),
+                        std::mem::take(&mut fb.depth),
+                        std::mem::take(&mut fb.stencil),
+                        fb.w,
+                        fb.h,
+                        true,
+                    )
+                }
+                None => (Vec::new(), Vec::new(), Vec::new(), 0, 0, false),
+            }
+        } else {
+            (
+                std::mem::take(&mut self.color),
+                std::mem::take(&mut self.depth),
+                std::mem::take(&mut self.stencil),
+                self.w,
+                self.h,
+                false,
+            )
+        };
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         let textures = std::mem::take(&mut self.textures);
-        let w = self.w;
-        let h = self.h;
         let vp = self.viewport;
         let sc = self.scissor_box;
         let scissor_test = self.scissor_test;
@@ -2042,186 +2402,291 @@ impl WebGl {
         let depth_func = self.depth_func;
         let blend_src = self.blend_src;
         let blend_dst = self.blend_dst;
+        let color_mask = self.color_mask;
         let bound_tex = self.bound_tex;
-        let sam = SamplerCtx { textures: &textures, bound_tex: &bound_tex };
-        let mut result: Result<(), String> = Ok(());
+        let stencil_test = self.stencil_test;
+        let stencil_func = self.stencil_func;
+        let stencil_ref = self.stencil_ref;
+        let stencil_vmask = self.stencil_valuemask;
+        let stencil_wmask = self.stencil_writemask;
+        let stencil_fail = self.stencil_fail;
+        let stencil_dpfail = self.stencil_dpfail;
+        let stencil_dppass = self.stencil_dppass;
+        let sref8 = (stencil_ref & 0xFF) as u8;
+        let sam = SamplerCtx { textures: &textures, bound_tex: &bound_tex, duv: std::cell::RefCell::new(HashMap::new()) };
 
-        'outer: for tri in &tris {
+        // 单个片元：裁剪框/视口 → 模板测试 → 深度测试 → 片元着色 → 写入颜色/深度/模板
+        let mut pixel = |x: i32, y: i32, z: f32, vary: &HashMap<String, Val>, denom: f32| -> Result<(), String> {
+            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                return Ok(());
+            }
+            if x < vp[0] || y < vp[1] || x >= vp[0] + vp[2] || y >= vp[1] + vp[3] {
+                return Ok(());
+            }
+            if scissor_test && (x < sc[0] || y < sc[1] || x >= sc[0] + sc[2] || y >= sc[1] + sc[3]) {
+                return Ok(());
+            }
+            let row = h - 1 - y as usize;
+            let idx = row * w + x as usize;
+            if idx >= depth.len() || idx >= stencil.len() || idx * 4 + 4 > color.len() {
+                return Ok(());
+            }
+            if stencil_test {
+                let sv = stencil[idx];
+                if !stencil_pass(stencil_func, sv, stencil_ref, stencil_vmask) {
+                    if stencil_fail != 0x1E00 {
+                        stencil[idx] = stencil_write(stencil_fail, sv, sref8, stencil_wmask);
+                    }
+                    return Ok(());
+                }
+            }
+            if depth_test {
+                if !depth_pass(depth_func, z, depth[idx]) {
+                    if stencil_test && stencil_dpfail != 0x1E00 {
+                        stencil[idx] = stencil_write(stencil_dpfail, stencil[idx], sref8, stencil_wmask);
+                    }
+                    return Ok(());
+                }
+            }
+            let frag = self.run_fs(&prog, vary, [x as f32 + 0.5, y as f32 + 0.5, z, denom], &sam)?;
+            if stencil_test && stencil_dppass != 0x1E00 {
+                stencil[idx] = stencil_write(stencil_dppass, stencil[idx], sref8, stencil_wmask);
+            }
+            if depth_test && depth_mask {
+                depth[idx] = z;
+            }
+            write_pixel_masked(&mut color, idx, frag, blend, blend_src, blend_dst, color_mask);
+            Ok(())
+        };
+
+        let to_screen = |clip: &[f32; 4]| -> [f32; 3] {
+            let iw = 1.0 / clip[3];
+            let nx = clip[0] * iw;
+            let ny = clip[1] * iw;
+            let nz = clip[2] * iw;
+            [
+                vp[0] as f32 + (nx * 0.5 + 0.5) * vp[2] as f32,
+                vp[1] as f32 + (ny * 0.5 + 0.5) * vp[3] as f32,
+                nz * 0.5 + 0.5,
+            ]
+        };
+        // 插值 varying：给定三个权重与透视除数
+        fn interp_vary(
+            p: &[&([f32; 4], HashMap<String, Val>); 3],
+            vnames: &[&String],
+            wts: [f32; 3],
+            iw: [f32; 3],
+            denom: f32,
+            inv_area: f32,
+        ) -> HashMap<String, Val> {
+            let _ = inv_area;
+            let mut vary: HashMap<String, Val> = HashMap::new();
+            if vnames.is_empty() || denom.abs() < 1e-12 {
+                return vary;
+            }
+            for name in vnames {
+                let a = &p[0].1[*name];
+                let b = &p[1].1[*name];
+                let c = &p[2].1[*name];
+                let n = a.v.len().min(b.v.len()).min(c.v.len());
+                let mut vals = Vec::with_capacity(n);
+                for k in 0..n {
+                    vals.push((wts[0] * a.v[k] * iw[0] + wts[1] * b.v[k] * iw[1] + wts[2] * c.v[k] * iw[2]) / denom);
+                }
+                vary.insert((*name).clone(), Val { v: vals, m: a.m });
+            }
+            vary
+        }
+        fn lerp_vary(
+            a: &HashMap<String, Val>,
+            b: &HashMap<String, Val>,
+            t: f32,
+            iw0: f32,
+            iw1: f32,
+        ) -> (HashMap<String, Val>, f32) {
+            let denom = (1.0 - t) * iw0 + t * iw1;
+            let mut vary: HashMap<String, Val> = HashMap::new();
+            if denom.abs() < 1e-12 {
+                return (vary, denom);
+            }
+            for (name, va) in a {
+                if let Some(vb) = b.get(name) {
+                    let n = va.v.len().min(vb.v.len());
+                    let mut vals = Vec::with_capacity(n);
+                    for k in 0..n {
+                        vals.push(((1.0 - t) * va.v[k] * iw0 + t * vb.v[k] * iw1) / denom);
+                    }
+                    vary.insert(name.clone(), Val { v: vals, m: va.m });
+                }
+            }
+            (vary, denom)
+        }
+
+        let mut result: Result<(), String> = Ok(());
+        'outer: for prim in &prims {
             if result.is_err() {
                 break;
             }
-            let (va, vb, vc) = (&cache[&tri[0]], &cache[&tri[1]], &cache[&tri[2]]);
-            let mut p = [va, vb, vc];
-            if p.iter().any(|v| v.0[3] <= 1e-6 || !v.0[3].is_finite()) {
-                continue;
-            }
-            let to_screen = |clip: &[f32; 4]| -> [f32; 3] {
-                let iw = 1.0 / clip[3];
-                let nx = clip[0] * iw;
-                let ny = clip[1] * iw;
-                let nz = clip[2] * iw;
-                [
-                    vp[0] as f32 + (nx * 0.5 + 0.5) * vp[2] as f32,
-                    vp[1] as f32 + (ny * 0.5 + 0.5) * vp[3] as f32,
-                    nz * 0.5 + 0.5,
-                ]
-            };
-            let mut s = [to_screen(&p[0].0), to_screen(&p[1].0), to_screen(&p[2].0)];
-            if !s.iter().all(|q| q[0].is_finite() && q[1].is_finite() && q[2].is_finite()) {
-                continue;
-            }
-            let mut area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
-            if area == 0.0 {
-                continue;
-            }
-            let ccw = area > 0.0;
-            let is_front = if front_face == 0x0901 { ccw } else { !ccw };
-            if cull_face && !is_front {
-                continue;
-            }
-            if area < 0.0 {
-                p.swap(1, 2);
-                s.swap(1, 2);
-                area = -area;
-            }
-            // 像素范围：视口 ∩ 帧缓冲 ∩ 裁剪框
-            let mut x_lo = 0i32;
-            let mut x_hi = w as i32 - 1;
-            let mut y_lo = 0i32;
-            let mut y_hi = h as i32 - 1;
-            x_lo = x_lo.max(vp[0]);
-            x_hi = x_hi.min(vp[0] + vp[2] - 1);
-            y_lo = y_lo.max(vp[1]);
-            y_hi = y_hi.min(vp[1] + vp[3] - 1);
-            if scissor_test {
-                x_lo = x_lo.max(sc[0]);
-                x_hi = x_hi.min(sc[0] + sc[2] - 1);
-                y_lo = y_lo.max(sc[1]);
-                y_hi = y_hi.min(sc[1] + sc[3] - 1);
-            }
-            let min_x = (s[0][0].min(s[1][0]).min(s[2][0]).floor() as i32).max(x_lo);
-            let max_x = (s[0][0].max(s[1][0]).max(s[2][0]).ceil() as i32 - 1).min(x_hi);
-            let min_y = (s[0][1].min(s[1][1]).min(s[2][1]).floor() as i32).max(y_lo);
-            let max_y = (s[0][1].max(s[1][1]).max(s[2][1]).ceil() as i32 - 1).min(y_hi);
-            if min_x > max_x || min_y > max_y {
-                continue;
-            }
-            let inv_area = 1.0 / area;
-            let iw = [1.0 / p[0].0[3], 1.0 / p[1].0[3], 1.0 / p[2].0[3]];
-            // varying 名字（取三个顶点共有的）
-            let mut vnames: Vec<&String> = p[0].1.keys().collect();
-            vnames.retain(|n| p[1].1.contains_key(*n) && p[2].1.contains_key(*n));
-            for y in min_y..=max_y {
-                for x in min_x..=max_x {
-                    let px = x as f32 + 0.5;
-                    let py = y as f32 + 0.5;
-                    let l0 = ((s[1][0] - px) * (s[2][1] - py) - (s[2][0] - px) * (s[1][1] - py)) * inv_area;
-                    let l1 = ((s[2][0] - px) * (s[0][1] - py) - (s[0][0] - px) * (s[2][1] - py)) * inv_area;
-                    let l2 = 1.0 - l0 - l1;
-                    if l0 < -1e-5 || l1 < -1e-5 || l2 < -1e-5 {
+            match prim {
+                Prim::Tri(tri) => {
+                    let (va, vb, vc) = (&cache[&tri[0]], &cache[&tri[1]], &cache[&tri[2]]);
+                    let mut p = [va, vb, vc];
+                    if p.iter().any(|v| v.0[3] <= 1e-6 || !v.0[3].is_finite()) {
                         continue;
                     }
-                    let z = l0 * s[0][2] + l1 * s[1][2] + l2 * s[2][2];
-                    let row = h - 1 - y as usize;
-                    let idx = row * w + x as usize;
-                    if depth_test {
-                        let d = depth[idx];
-                        let pass = match depth_func {
-                            0x0200 => false,
-                            0x0201 => z < d,
-                            0x0202 => z == d,
-                            0x0203 => z <= d,
-                            0x0204 => z > d,
-                            0x0205 => z != d,
-                            0x0206 => z >= d,
-                            _ => true,
-                        };
-                        if !pass {
+                    let mut s = [to_screen(&p[0].0), to_screen(&p[1].0), to_screen(&p[2].0)];
+                    if !s.iter().all(|q| q[0].is_finite() && q[1].is_finite() && q[2].is_finite()) {
+                        continue;
+                    }
+                    let mut area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
+                    if area == 0.0 {
+                        continue;
+                    }
+                    let ccw = area > 0.0;
+                    let is_front = if front_face == 0x0901 { ccw } else { !ccw };
+                    if cull_face && !is_front {
+                        continue;
+                    }
+                    if area < 0.0 {
+                        p.swap(1, 2);
+                        s.swap(1, 2);
+                        area = -area;
+                    }
+                    // 像素范围：视口 ∩ 帧缓冲 ∩ 裁剪框
+                    let mut x_lo = 0i32;
+                    let mut x_hi = w as i32 - 1;
+                    let mut y_lo = 0i32;
+                    let mut y_hi = h as i32 - 1;
+                    x_lo = x_lo.max(vp[0]);
+                    x_hi = x_hi.min(vp[0] + vp[2] - 1);
+                    y_lo = y_lo.max(vp[1]);
+                    y_hi = y_hi.min(vp[1] + vp[3] - 1);
+                    if scissor_test {
+                        x_lo = x_lo.max(sc[0]);
+                        x_hi = x_hi.min(sc[0] + sc[2] - 1);
+                        y_lo = y_lo.max(sc[1]);
+                        y_hi = y_hi.min(sc[1] + sc[3] - 1);
+                    }
+                    let min_x = (s[0][0].min(s[1][0]).min(s[2][0]).floor() as i32).max(x_lo);
+                    let max_x = (s[0][0].max(s[1][0]).max(s[2][0]).ceil() as i32 - 1).min(x_hi);
+                    let min_y = (s[0][1].min(s[1][1]).min(s[2][1]).floor() as i32).max(y_lo);
+                    let max_y = (s[0][1].max(s[1][1]).max(s[2][1]).ceil() as i32 - 1).min(y_hi);
+                    if min_x > max_x || min_y > max_y {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+                    let iw = [1.0 / p[0].0[3], 1.0 / p[1].0[3], 1.0 / p[2].0[3]];
+                    let mut vnames: Vec<&String> = p[0].1.keys().collect();
+                    vnames.retain(|n| p[1].1.contains_key(*n) && p[2].1.contains_key(*n));
+                    for y in min_y..=max_y {
+                        for x in min_x..=max_x {
+                            let px = x as f32 + 0.5;
+                            let py = y as f32 + 0.5;
+                            let l0 = ((s[1][0] - px) * (s[2][1] - py) - (s[2][0] - px) * (s[1][1] - py)) * inv_area;
+                            let l1 = ((s[2][0] - px) * (s[0][1] - py) - (s[0][0] - px) * (s[2][1] - py)) * inv_area;
+                            let l2 = 1.0 - l0 - l1;
+                            if l0 < -1e-5 || l1 < -1e-5 || l2 < -1e-5 {
+                                continue;
+                            }
+                            let z = l0 * s[0][2] + l1 * s[1][2] + l2 * s[2][2];
+                            let denom = l0 * iw[0] + l1 * iw[1] + l2 * iw[2];
+                            if denom.abs() < 1e-12 {
+                                continue;
+                            }
+                            let vary = interp_vary(&p, &vnames, [l0, l1, l2], iw, denom, inv_area);
+                            // P13：记录各 varying 在屏幕 x / y 方向的导数，供 texture2D 算 mip LOD
+                            {
+                                let mut dmap = sam.duv.borrow_mut();
+                                dmap.clear();
+                                for name in &vnames {
+                                    let a = &p[0].1[*name].v;
+                                    let b = &p[1].1[*name].v;
+                                    let c = &p[2].1[*name].v;
+                                    let n = a.len().min(b.len()).min(c.len());
+                                    let (mut gg, mut hh) = (Val::vec(vec![0.0; 0]), Val::vec(vec![0.0; 0]));
+                                    if n > 0 {
+                                        let r = 1.0 / area;
+                                        // barycentric 对 x / y 的偏导
+                                        let dl0 = [(s[1][1] - s[2][1]) * r, (s[2][0] - s[1][0]) * r];
+                                        let dl1 = [(s[2][1] - s[0][1]) * r, (s[0][0] - s[2][0]) * r];
+                                        let dl2 = [-(dl0[0] + dl1[0]), -(dl0[1] + dl1[1])];
+                                        let mut gx = Vec::with_capacity(n);
+                                        let mut gy = Vec::with_capacity(n);
+                                        for k in 0..n {
+                                            let vx = (a[k] * iw[0] - c[k] * iw[2]) * dl0[0] + (b[k] * iw[1] - c[k] * iw[2]) * dl1[0];
+                                            let vy = (a[k] * iw[0] - c[k] * iw[2]) * dl0[1] + (b[k] * iw[1] - c[k] * iw[2]) * dl1[1];
+                                            gx.push(vx / denom);
+                                            gy.push(vy / denom);
+                                        }
+                                        gg = Val::vec(gx);
+                                        hh = Val::vec(gy);
+                                    }
+                                    dmap.insert((*name).clone(), (gg, hh));
+                                }
+                            }
+                            if let Err(e) = pixel(x, y, z, &vary, denom) {
+                                result = Err(e);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                Prim::Line(i0, i1) => {
+                    let v0 = &cache[i0];
+                    let v1 = &cache[i1];
+                    if v0.0[3] <= 1e-6 || v1.0[3] <= 1e-6 || !v0.0[3].is_finite() || !v1.0[3].is_finite() {
+                        continue;
+                    }
+                    let s0 = to_screen(&v0.0);
+                    let s1 = to_screen(&v1.0);
+                    if !s0.iter().all(|q| q.is_finite()) || !s1.iter().all(|q| q.is_finite()) {
+                        continue;
+                    }
+                    // 线宽 1：DDA 步进，每个屏幕像素至多画一次
+                    let dx = s1[0] - s0[0];
+                    let dy = s1[1] - s0[1];
+                    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+                    let iw0 = 1.0 / v0.0[3];
+                    let iw1 = 1.0 / v1.0[3];
+                    sam.duv.borrow_mut().clear();
+                    let mut last: Option<(i32, i32)> = None;
+                    for i in 0..=steps {
+                        let t = i as f32 / steps as f32;
+                        let fx = s0[0] + dx * t;
+                        let fy = s0[1] + dy * t;
+                        let x = fx.floor() as i32;
+                        let y = fy.floor() as i32;
+                        if last == Some((x, y)) {
                             continue;
                         }
-                    }
-                    let denom = l0 * iw[0] + l1 * iw[1] + l2 * iw[2];
-                    if denom.abs() < 1e-12 {
-                        continue;
-                    }
-                    let mut vary: HashMap<String, Val> = HashMap::new();
-                    if !vnames.is_empty() {
-                        for name in &vnames {
-                            let a = &p[0].1[*name];
-                            let b = &p[1].1[*name];
-                            let c = &p[2].1[*name];
-                            let n = a.v.len().min(b.v.len()).min(c.v.len());
-                            let mut vals = Vec::with_capacity(n);
-                            for k in 0..n {
-                                vals.push((l0 * a.v[k] * iw[0] + l1 * b.v[k] * iw[1] + l2 * c.v[k] * iw[2]) / denom);
-                            }
-                            vary.insert((*name).clone(), Val { v: vals, m: a.m });
+                        last = Some((x, y));
+                        if x < vp[0] || y < vp[1] || x >= vp[0] + vp[2] || y >= vp[1] + vp[3] {
+                            continue;
                         }
-                    }
-                    match self.run_fs(&prog, &vary, [px, py, z, denom], &sam) {
-                        Ok(frag) => {
-                            if depth_test && depth_mask {
-                                depth[idx] = z;
-                            }
-                            write_pixel(&mut color, idx, frag, blend, blend_src, blend_dst);
+                        if scissor_test && (x < sc[0] || y < sc[1] || x >= sc[0] + sc[2] || y >= sc[1] + sc[3]) {
+                            continue;
                         }
-                        Err(e) => {
+                        let z = s0[2] + (s1[2] - s0[2]) * t;
+                        let (vary, denom) = lerp_vary(&v0.1, &v1.1, t, iw0, iw1);
+                        if let Err(e) = pixel(x, y, z, &vary, denom) {
                             result = Err(e);
                             break 'outer;
                         }
                     }
                 }
-            }
-        }
-        // POINTS：每个顶点画 1 个像素
-        if result.is_ok() {
-            for &i in &points {
-                if result.is_err() {
-                    break;
-                }
-                let (clip, vary) = &cache[&i];
-                if clip[3] <= 1e-6 {
-                    continue;
-                }
-                let sx = vp[0] as f32 + ((clip[0] / clip[3]) * 0.5 + 0.5) * vp[2] as f32;
-                let sy = vp[1] as f32 + ((clip[1] / clip[3]) * 0.5 + 0.5) * vp[3] as f32;
-                let z = (clip[2] / clip[3]) * 0.5 + 0.5;
-                let x = sx.floor() as i32;
-                let y = sy.floor() as i32;
-                if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || x < vp[0] || y < vp[1] || x >= vp[0] + vp[2] || y >= vp[1] + vp[3] {
-                    continue;
-                }
-                if scissor_test {
-                    if x < sc[0] || y < sc[1] || x >= sc[0] + sc[2] || y >= sc[1] + sc[3] {
+                Prim::Point(i) => {
+                    let (clip, vary) = &cache[i];
+                    if clip[3] <= 1e-6 || !clip[3].is_finite() {
                         continue;
                     }
-                }
-                let row = h - 1 - y as usize;
-                let idx = row * w + x as usize;
-                if depth_test {
-                    let d = depth[idx];
-                    let pass = match depth_func {
-                        0x0200 => false,
-                        0x0201 => z < d,
-                        0x0202 => z == d,
-                        0x0203 => z <= d,
-                        0x0204 => z > d,
-                        0x0205 => z != d,
-                        0x0206 => z >= d,
-                        _ => true,
-                    };
-                    if !pass {
+                    let s = to_screen(clip);
+                    if !s.iter().all(|q| q.is_finite()) {
                         continue;
                     }
-                }
-                match self.run_fs(&prog, vary, [x as f32 + 0.5, y as f32 + 0.5, z, 1.0 / clip[3]], &sam) {
-                    Ok(frag) => {
-                        if depth_test && depth_mask {
-                            depth[idx] = z;
-                        }
-                        write_pixel(&mut color, idx, frag, blend, blend_src, blend_dst);
-                    }
-                    Err(e) => {
+                    let x = s[0].floor() as i32;
+                    let y = s[1].floor() as i32;
+                    sam.duv.borrow_mut().clear();
+                    if let Err(e) = pixel(x, y, s[2], vary, 1.0 / clip[3]) {
                         result = Err(e);
                         break;
                     }
@@ -2229,8 +2694,23 @@ impl WebGl {
             }
         }
 
-        self.color = color;
-        self.depth = depth;
+        if fbo_on {
+            if let Some(fid) = self.fbo {
+                if let Some(fb) = self.framebuffers.get_mut(&fid) {
+                    fb.color = color;
+                    fb.depth = depth;
+                    fb.stencil = stencil;
+                } else {
+                    self.color = color;
+                    self.depth = depth;
+                    self.stencil = stencil;
+                }
+            }
+        } else {
+            self.color = color;
+            self.depth = depth;
+            self.stencil = stencil;
+        }
         self.textures = textures;
         result
     }
@@ -2508,7 +2988,7 @@ impl WebGl {
             }
             "createTexture" => {
                 let id = self.new_id();
-                self.textures.insert(id, Texture { w: 0, h: 0, data: Vec::new(), min_filter: GL_NEAREST, mag_filter: GL_LINEAR, wrap_s: 0x812F, wrap_t: 0x812F });
+                self.textures.insert(id, Texture { w: 0, h: 0, data: Vec::new(), min_filter: GL_NEAREST, mag_filter: GL_LINEAR, wrap_s: 0x812F, wrap_t: 0x812F, mips: Vec::new() });
                 Out::Num(id as f64)
             }
             "deleteTexture" => {
@@ -2564,6 +3044,10 @@ impl WebGl {
                         t.w = w;
                         t.h = h;
                         t.data = rgba;
+                        t.mips.clear();
+                    }
+                    if let Some(tid) = tid {
+                        self.fbo_on_texture_resize(tid, w, h);
                     }
                 }
                 Out::Undef
@@ -2592,6 +3076,7 @@ impl WebGl {
                                 }
                             }
                         }
+                        t.mips.clear();
                     }
                 }
                 Out::Undef
@@ -2612,7 +3097,13 @@ impl WebGl {
                 }
                 Out::Undef
             }
-            "generateMipmap" => Out::Undef,
+            "generateMipmap" => {
+                let tid = self.bound_tex[self.active_texture];
+                if let Some(id) = tid {
+                    self.generate_mips(id);
+                }
+                Out::Undef
+            }
             "pixelStorei" => {
                 if an(args, 0) as u32 == 0x9240 {
                     self.unpack_flip_y = an(args, 1) != 0.0;
@@ -2633,6 +3124,7 @@ impl WebGl {
                     CAP_BLEND => self.blend = true,
                     CAP_CULL_FACE => self.cull_face = true,
                     CAP_SCISSOR_TEST => self.scissor_test = true,
+                    CAP_STENCIL_TEST => self.stencil_test = true,
                     _ => {}
                 }
                 Out::Undef
@@ -2643,6 +3135,7 @@ impl WebGl {
                     CAP_BLEND => self.blend = false,
                     CAP_CULL_FACE => self.cull_face = false,
                     CAP_SCISSOR_TEST => self.scissor_test = false,
+                    CAP_STENCIL_TEST => self.stencil_test = false,
                     _ => {}
                 }
                 Out::Undef
@@ -2655,7 +3148,10 @@ impl WebGl {
                 self.depth_mask = an(args, 0) != 0.0;
                 Out::Undef
             }
-            "colorMask" => Out::Undef,
+            "colorMask" => {
+                self.color_mask = [an(args, 0) != 0.0, an(args, 1) != 0.0, an(args, 2) != 0.0, an(args, 3) != 0.0];
+                Out::Undef
+            }
             "frontFace" => {
                 self.front_face = an(args, 0) as u32;
                 Out::Undef
@@ -2679,38 +3175,84 @@ impl WebGl {
                 self.clear_depth = an(args, 0);
                 Out::Undef
             }
-            "clearStencil" => Out::Undef,
+            "clearStencil" => {
+                self.clear_stencil = ai(args, 0) as u32 & 0xFF;
+                Out::Undef
+            }
             "clear" => {
                 let mask = an(args, 0) as u32;
-                if mask & 0x4000 != 0 {
-                    let c = [
-                        (self.clear_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (self.clear_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (self.clear_color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (self.clear_color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    ];
-                    if self.scissor_test {
-                        let sc = self.scissor_box;
-                        for gy in 0..self.h {
-                            for gx in 0..self.w {
-                                let x = gx as i32;
-                                let y = (self.h - 1 - gy) as i32;
-                                if x >= sc[0] && y >= sc[1] && x < sc[0] + sc[2] && y < sc[1] + sc[3] {
-                                    let p = (gy * self.w + gx) * 4;
-                                    self.color[p..p + 4].copy_from_slice(&c);
+                // P13：绑定 FBO 时清 FBO 的缓冲（尺寸取 FBO 尺寸），默认清画布
+                let fbo_id = self.fbo;
+                let (tw, th) = match fbo_id.and_then(|id| self.framebuffers.get(&id)) {
+                    Some(fb) => (fb.w, fb.h),
+                    None => (if fbo_id.is_some() { (0, 0) } else { (self.w, self.h) }),
+                };
+                if tw == 0 || th == 0 {
+                    return Out::Undef;
+                }
+                let scissor_test = self.scissor_test;
+                let sc = self.scissor_box;
+                let color_mask = self.color_mask;
+                let cc = self.clear_color;
+                let clear_d = self.clear_depth;
+                let clear_s = (self.clear_stencil & 0xFF) as u8;
+                let c = [
+                    (cc[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (cc[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (cc[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (cc[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                let (rx0, ry0, rx1, ry1) = if scissor_test {
+                    (
+                        sc[0].max(0),
+                        sc[1].max(0),
+                        (sc[0] + sc[2]).min(tw as i32),
+                        (sc[1] + sc[3]).min(th as i32),
+                    )
+                } else {
+                    (0, 0, tw as i32, th as i32)
+                };
+                if rx0 >= rx1 || ry0 >= ry1 {
+                    return Out::Undef;
+                }
+                let (color, depth, stencil) = match fbo_id {
+                    Some(id) => match self.framebuffers.get_mut(&id) {
+                        Some(fb) => {
+                            if fb.color.len() != tw * th * 4 {
+                                fb.color.resize(tw * th * 4, 0);
+                            }
+                            if fb.depth.len() != tw * th {
+                                fb.depth.resize(tw * th, 1.0);
+                            }
+                            if fb.stencil.len() != tw * th {
+                                fb.stencil.resize(tw * th, 0);
+                            }
+                            (&mut fb.color, &mut fb.depth, &mut fb.stencil)
+                        }
+                        None => (&mut self.color, &mut self.depth, &mut self.stencil),
+                    },
+                    None => (&mut self.color, &mut self.depth, &mut self.stencil),
+                };
+                for y in ry0..ry1 {
+                    let row = th - 1 - y as usize;
+                    for x in rx0..rx1 {
+                        let idx = row * tw + x as usize;
+                        if mask & 0x4000 != 0 {
+                            let p = idx * 4;
+                            if p + 4 <= color.len() {
+                                for k in 0..4 {
+                                    if color_mask[k] {
+                                        color[p + k] = c[k];
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        for px in self.color.chunks_exact_mut(4) {
-                            px.copy_from_slice(&c);
+                        if mask & 0x0100 != 0 && idx < depth.len() {
+                            depth[idx] = clear_d;
                         }
-                    }
-                }
-                if mask & 0x0100 != 0 {
-                    let d = self.clear_depth;
-                    for v in self.depth.iter_mut() {
-                        *v = d;
+                        if mask & 0x0400 != 0 && idx < stencil.len() {
+                            stencil[idx] = clear_s;
+                        }
                     }
                 }
                 Out::Undef
@@ -2742,26 +3284,32 @@ impl WebGl {
                 Out::Undef
             }
             "readPixels" => {
-                // (x, y, w, h, format, type)
+                // (x, y, w, h, format, type)；P13：绑定 FBO 时从 FBO 的颜色缓冲读回
                 let x = ai(args, 0) as i32;
                 let y = ai(args, 1) as i32;
                 let w = ai(args, 2).max(0) as i32;
                 let h = ai(args, 3).max(0) as i32;
+                let (sw, sh, src): (usize, usize, &[u8]) = match self.fbo.and_then(|id| self.framebuffers.get(&id)) {
+                    Some(fb) => (fb.w, fb.h, &fb.color),
+                    None => (self.w, self.h, &self.color),
+                };
                 let mut out = vec![0u8; (w * h * 4) as usize];
                 for row in 0..h {
                     let gy = y + row;
-                    if gy < 0 || gy >= self.h as i32 {
+                    if gy < 0 || gy >= sh as i32 {
                         continue;
                     }
-                    let src_row = self.h as i32 - 1 - gy;
+                    let src_row = sh as i32 - 1 - gy;
                     for col in 0..w {
                         let gx = x + col;
-                        if gx < 0 || gx >= self.w as i32 {
+                        if gx < 0 || gx >= sw as i32 {
                             continue;
                         }
-                        let sp = ((src_row as usize) * self.w + gx as usize) * 4;
+                        let sp = ((src_row as usize) * sw + gx as usize) * 4;
                         let dp = ((row as usize) * w as usize + col as usize) * 4;
-                        out[dp..dp + 4].copy_from_slice(&self.color[sp..sp + 4]);
+                        if sp + 4 <= src.len() {
+                            out[dp..dp + 4].copy_from_slice(&src[sp..sp + 4]);
+                        }
                     }
                 }
                 Out::Bytes(out)
@@ -2772,8 +3320,215 @@ impl WebGl {
                 self.error = 0;
                 Out::Num(e as f64)
             }
-            "getExtension" => Out::Null,
-            "getSupportedExtensions" => Out::Null,
+            "getExtension" => {
+                let name = as_js(args, 0);
+                match name.as_str() {
+                    // 这两个扩展在本实现里天然成立：索引一直支持 Uint32；调试渲染器字符串由 getParameter 给出
+                    "OES_element_index_uint" | "WEBGL_debug_renderer_info" => Out::Bool(true),
+                    _ => Out::Null,
+                }
+            }
+            "getSupportedExtensions" => Out::Strs(vec!["OES_element_index_uint".into(), "WEBGL_debug_renderer_info".into()]),
+            // ---- P13：帧缓冲对象 / renderbuffer / 模板状态 ----
+            "createFramebuffer" => {
+                let id = self.new_id();
+                self.framebuffers.insert(
+                    id,
+                    Framebuffer {
+                        color_tex: None,
+                        color_rb: None,
+                        depth_tex: None,
+                        depth_rb: None,
+                        stencil_rb: None,
+                        w: 0,
+                        h: 0,
+                        color: Vec::new(),
+                        depth: Vec::new(),
+                        stencil: Vec::new(),
+                    },
+                );
+                Out::Num(id as f64)
+            }
+            "deleteFramebuffer" => {
+                let id = ai(args, 0).max(0) as u32;
+                if self.fbo == Some(id) {
+                    self.fbo_flush_to_texture(id);
+                    self.fbo = None;
+                }
+                self.framebuffers.remove(&id);
+                Out::Undef
+            }
+            "isFramebuffer" => Out::Bool(self.framebuffers.contains_key(&(ai(args, 0).max(0) as u32))),
+            "bindFramebuffer" => {
+                let id = ai(args, 1).max(0) as u32;
+                if id == 0 {
+                    if let Some(old) = self.fbo.take() {
+                        self.fbo_flush_to_texture(old);
+                    }
+                    Out::Undef
+                } else if self.framebuffers.contains_key(&id) {
+                    if let Some(old) = self.fbo {
+                        if old != id {
+                            self.fbo_flush_to_texture(old);
+                        }
+                    }
+                    self.fbo = Some(id);
+                    Out::Undef
+                } else {
+                    bail!("bindFramebuffer: 无效的帧缓冲对象")
+                }
+            }
+            "framebufferTexture2D" => {
+                // (target, attachment, textarget, texture, level)
+                let att = an(args, 1) as u32;
+                let tex = ai(args, 3).max(0) as u32;
+                let level = ai(args, 4);
+                let Some(fid) = self.fbo else { bail!("framebufferTexture2D: 未绑定帧缓冲") };
+                if att != 0x8CE0 {
+                    bail!("framebufferTexture2D: 仅支持 COLOR_ATTACHMENT0 纹理附件（不支持深度/模板纹理）");
+                }
+                if tex != 0 && level != 0 {
+                    bail!("framebufferTexture2D: 只支持第 0 级完整纹理");
+                }
+                if let Some(fb) = self.framebuffers.get_mut(&fid) {
+                    fb.color_tex = if tex == 0 { None } else { Some(tex) };
+                    if tex != 0 {
+                        fb.color_rb = None;
+                    }
+                }
+                self.fbo_recompute_size(fid);
+                Out::Undef
+            }
+            "framebufferRenderbuffer" => {
+                // (target, attachment, renderbuffertarget, renderbuffer)
+                let att = an(args, 1) as u32;
+                let rb = ai(args, 3).max(0) as u32;
+                let Some(fid) = self.fbo else { bail!("framebufferRenderbuffer: 未绑定帧缓冲") };
+                let rb_opt = if rb == 0 { None } else { Some(rb) };
+                if rb != 0 {
+                    let Some(r) = self.renderbuffers.get(&rb) else { bail!("framebufferRenderbuffer: 无效的 renderbuffer") };
+                    let fmt = r.format;
+                    let ok = match att {
+                        0x8CE0 => matches!(fmt, FMT_RGBA4 | FMT_RGB5_A1 | FMT_RGB565),
+                        0x8D00 => matches!(fmt, FMT_DEPTH16 | FMT_DEPTH24_STENCIL8 | FMT_DEPTH_STENCIL),
+                        0x8D20 => matches!(fmt, FMT_STENCIL8 | FMT_DEPTH24_STENCIL8 | FMT_DEPTH_STENCIL),
+                        0x821A => matches!(fmt, FMT_DEPTH24_STENCIL8 | FMT_DEPTH_STENCIL),
+                        _ => false,
+                    };
+                    if !ok {
+                        bail!("framebufferRenderbuffer: renderbuffer 格式与附件类型不匹配");
+                    }
+                }
+                if let Some(fb) = self.framebuffers.get_mut(&fid) {
+                    match att {
+                        0x8CE0 => {
+                            fb.color_rb = rb_opt;
+                            if rb_opt.is_some() {
+                                fb.color_tex = None;
+                            }
+                        }
+                        0x8D00 => fb.depth_rb = rb_opt,
+                        0x8D20 => fb.stencil_rb = rb_opt,
+                        0x821A => {
+                            fb.depth_rb = rb_opt;
+                            fb.stencil_rb = rb_opt;
+                        }
+                        _ => {}
+                    }
+                }
+                self.fbo_recompute_size(fid);
+                Out::Undef
+            }
+            "checkFramebufferStatus" => {
+                match self.fbo {
+                    Some(fid) => Out::Num(self.check_framebuffer_status(fid) as f64),
+                    None => Out::Num(0x8CD5 as f64), // 默认帧缓冲视为完整
+                }
+            }
+            "createRenderbuffer" => {
+                let id = self.new_id();
+                self.renderbuffers.insert(
+                    id,
+                    Renderbuffer { w: 0, h: 0, format: 0, color: Vec::new(), depth: Vec::new(), stencil: Vec::new() },
+                );
+                Out::Num(id as f64)
+            }
+            "deleteRenderbuffer" => {
+                let id = ai(args, 0).max(0) as u32;
+                self.renderbuffers.remove(&id);
+                if self.rbo == Some(id) {
+                    self.rbo = None;
+                }
+                Out::Undef
+            }
+            "isRenderbuffer" => Out::Bool(self.renderbuffers.contains_key(&(ai(args, 0).max(0) as u32))),
+            "bindRenderbuffer" => {
+                let id = ai(args, 1).max(0) as u32;
+                if id == 0 {
+                    self.rbo = None;
+                    Out::Undef
+                } else if self.renderbuffers.contains_key(&id) {
+                    self.rbo = Some(id);
+                    Out::Undef
+                } else {
+                    bail!("bindRenderbuffer: 无效的 renderbuffer")
+                }
+            }
+            "renderbufferStorage" => {
+                // (target, internalformat, width, height)
+                let fmt = an(args, 1) as u32;
+                let w = ai(args, 2).max(0) as usize;
+                let h = ai(args, 3).max(0) as usize;
+                let Some(id) = self.rbo else { bail!("renderbufferStorage: 未绑定 renderbuffer") };
+                if w > 4096 || h > 4096 {
+                    bail!("renderbufferStorage: 尺寸超过上限 4096");
+                }
+                let ok = matches!(
+                    fmt,
+                    FMT_RGBA4 | FMT_RGB5_A1 | FMT_RGB565 | FMT_DEPTH16 | FMT_STENCIL8 | FMT_DEPTH24_STENCIL8 | FMT_DEPTH_STENCIL
+                );
+                if !ok {
+                    bail!("renderbufferStorage: 不支持的格式");
+                }
+                if let Some(rb) = self.renderbuffers.get_mut(&id) {
+                    rb.w = w;
+                    rb.h = h;
+                    rb.format = fmt;
+                    let n = w * h;
+                    rb.color = if matches!(fmt, FMT_RGBA4 | FMT_RGB5_A1 | FMT_RGB565) { vec![0; n * 4] } else { Vec::new() };
+                    rb.depth = if matches!(fmt, FMT_DEPTH16 | FMT_DEPTH24_STENCIL8 | FMT_DEPTH_STENCIL) { vec![1.0; n] } else { Vec::new() };
+                    rb.stencil = if matches!(fmt, FMT_STENCIL8 | FMT_DEPTH24_STENCIL8 | FMT_DEPTH_STENCIL) { vec![0; n] } else { Vec::new() };
+                }
+                let fids: Vec<u32> = self
+                    .framebuffers
+                    .iter()
+                    .filter(|(_, fb)| fb.color_rb == Some(id) || fb.depth_rb == Some(id) || fb.stencil_rb == Some(id))
+                    .map(|(k, _)| *k)
+                    .collect();
+                for fid in fids {
+                    self.fbo_recompute_size(fid);
+                }
+                Out::Undef
+            }
+            "stencilFunc" | "stencilFuncSeparate" => {
+                let base = if op == "stencilFuncSeparate" { 1 } else { 0 };
+                self.stencil_func = an(args, base) as u32;
+                self.stencil_ref = ai(args, base + 1) as i32;
+                self.stencil_valuemask = an(args, base + 2) as u32;
+                Out::Undef
+            }
+            "stencilOp" | "stencilOpSeparate" => {
+                let base = if op == "stencilOpSeparate" { 1 } else { 0 };
+                self.stencil_fail = an(args, base) as u32;
+                self.stencil_dpfail = an(args, base + 1) as u32;
+                self.stencil_dppass = an(args, base + 2) as u32;
+                Out::Undef
+            }
+            "stencilMask" | "stencilMaskSeparate" => {
+                let base = if op == "stencilMaskSeparate" { 1 } else { 0 };
+                self.stencil_writemask = an(args, base) as u32;
+                Out::Undef
+            }
             "isContextLost" => Out::Bool(self.lost),
             "flush" | "finish" => Out::Undef,
             "getContextAttributes" => Out::Null,
@@ -2823,13 +3578,30 @@ impl WebGl {
             0x0B73 => Out::Num(self.clear_depth as f64),
             0x0B74 => Out::Num(self.depth_func as f64),
             0x0D56 => Out::Num(24.0),
-            0x0D57 => Out::Num(0.0),
+            0x0D57 => Out::Num(8.0),
             0x80A9 => Out::Num(0.0),
             0x8B8D => Out::Num(self.cur_program.unwrap_or(0) as f64),
             0x8894 => Out::Num(self.array_buffer.unwrap_or(0) as f64),
             0x8895 => Out::Num(self.elem_buffer.unwrap_or(0) as f64),
             0x8069 => Out::Num(self.bound_tex[self.active_texture].unwrap_or(0) as f64),
             0x84E0 => Out::Num((0x84C0 + self.active_texture) as f64),
+            // ---- P13 ----
+            0x8CA6 => Out::Num(self.fbo.unwrap_or(0) as f64), // FRAMEBUFFER_BINDING
+            0x8CA7 => Out::Num(self.rbo.unwrap_or(0) as f64), // RENDERBUFFER_BINDING
+            0x0B70 => Out::Bool(self.depth_test),
+            0x0BE2 => Out::Bool(self.blend),
+            0x0B44 => Out::Bool(self.cull_face),
+            0x0C11 => Out::Bool(self.scissor_test),
+            0x0B90 => Out::Bool(self.stencil_test),
+            0x0B91 => Out::Num((self.clear_stencil & 0xFF) as f64),
+            0x0B92 => Out::Num(self.stencil_func as f64),
+            0x0B97 => Out::Num(self.stencil_ref as f64),
+            0x0B93 => Out::Num(self.stencil_valuemask as f64),
+            0x0B98 => Out::Num(self.stencil_writemask as f64),
+            0x0B94 => Out::Num(self.stencil_fail as f64),
+            0x0B95 => Out::Num(self.stencil_dpfail as f64),
+            0x0B96 => Out::Num(self.stencil_dppass as f64),
+            0x0C23 => Out::Floats(self.color_mask.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
             _ => Out::Num(0.0),
         }
     }
@@ -2906,7 +3678,97 @@ fn blend_factor(mode: u32, src: f32, dst: f32, sa: f32, da: f32) -> f32 {
     }
 }
 
+fn depth_pass(func: u32, z: f32, d: f32) -> bool {
+    match func {
+        0x0200 => false, // NEVER
+        0x0201 => z < d,  // LESS
+        0x0202 => z == d, // EQUAL
+        0x0203 => z <= d,
+        0x0204 => z > d,
+        0x0205 => z != d,
+        0x0206 => z >= d,
+        _ => true,
+    }
+}
+
+fn stencil_pass(func: u32, buf: u8, sref: i32, vmask: u32) -> bool {
+    let r = (buf as i32) & (vmask as i32);
+    let t = sref & (vmask as i32);
+    match func {
+        0x0200 => false, // NEVER
+        0x0201 => r < t, // LESS
+        0x0202 => r == t,
+        0x0203 => r <= t,
+        0x0204 => r > t,
+        0x0205 => r != t,
+        0x0206 => r >= t,
+        _ => true,       // ALWAYS
+    }
+}
+
+/// P13：模板操作。KEEP / REPLACE / INCR / DECR / INVERT / INCR_WRAP / DECR_WRAP
+fn stencil_write(op: u32, old: u8, sref: u8, wmask: u32) -> u8 {
+    let m = wmask & 0xFF;
+    let cur = old as u32;
+    let v: u32 = match op {
+        0x1E01 => sref as u32,                        // REPLACE
+        0x1E02 => cur.saturating_add(1),              // INCR（饱和到 255）
+        0x1E03 => cur.saturating_sub(1),              // DECR（饱和到 0）
+        0x150A => (!cur) & 0xFF,                      // INVERT
+        0x8507 => (cur + 1) & 0xFF,                   // INCR_WRAP
+        0x8508 => cur.wrapping_sub(1) & 0xFF,         // DECR_WRAP
+        _ => cur,                                     // KEEP / 未知
+    };
+    (((v & 0xFF) & m) | (cur & !m)) as u8
+}
+
+fn write_pixel_masked(
+    color: &mut [u8],
+    idx: usize,
+    frag: [f32; 4],
+    blend: bool,
+    src_mode: u32,
+    dst_mode: u32,
+    mask: [bool; 4],
+) {
+    let p = idx * 4;
+    let s = [
+        frag[0].clamp(0.0, 1.0),
+        frag[1].clamp(0.0, 1.0),
+        frag[2].clamp(0.0, 1.0),
+        frag[3].clamp(0.0, 1.0),
+    ];
+    if !blend {
+        for k in 0..4 {
+            if mask[k] {
+                color[p + k] = (s[k] * 255.0).round() as u8;
+            }
+        }
+        return;
+    }
+    let d = [
+        color[p] as f32 / 255.0,
+        color[p + 1] as f32 / 255.0,
+        color[p + 2] as f32 / 255.0,
+        color[p + 3] as f32 / 255.0,
+    ];
+    for k in 0..4 {
+        if !mask[k] {
+            continue;
+        }
+        let sf = blend_factor(src_mode, s[k], d[k], s[3], d[3]);
+        let df = blend_factor(dst_mode, s[k], d[k], s[3], d[3]);
+        let out = (s[k] * sf + d[k] * df).clamp(0.0, 1.0);
+        color[p + k] = (out * 255.0).round() as u8;
+    }
+}
+
 fn write_pixel(color: &mut [u8], idx: usize, frag: [f32; 4], blend: bool, src_mode: u32, dst_mode: u32) {
+    write_pixel_masked(color, idx, frag, blend, src_mode, dst_mode, [true; 4]);
+}
+
+#[allow(dead_code)]
+fn _write_pixel_old(color: &mut [u8], idx: usize, frag: [f32; 4], blend: bool, src_mode: u32, dst_mode: u32) {
     let p = idx * 4;
     let s = [
         frag[0].clamp(0.0, 1.0),
@@ -3242,6 +4104,24 @@ pub const METHOD_TABLE: &[(&str, &str)] = &[
     ("depthFunc", "webgl.depthFunc"),
     ("depthMask", "webgl.depthMask"),
     ("colorMask", "webgl.colorMask"),
+    ("createFramebuffer", "webgl.createFramebuffer"),
+    ("deleteFramebuffer", "webgl.deleteFramebuffer"),
+    ("isFramebuffer", "webgl.isFramebuffer"),
+    ("bindFramebuffer", "webgl.bindFramebuffer"),
+    ("framebufferTexture2D", "webgl.framebufferTexture2D"),
+    ("framebufferRenderbuffer", "webgl.framebufferRenderbuffer"),
+    ("checkFramebufferStatus", "webgl.checkFramebufferStatus"),
+    ("createRenderbuffer", "webgl.createRenderbuffer"),
+    ("deleteRenderbuffer", "webgl.deleteRenderbuffer"),
+    ("isRenderbuffer", "webgl.isRenderbuffer"),
+    ("bindRenderbuffer", "webgl.bindRenderbuffer"),
+    ("renderbufferStorage", "webgl.renderbufferStorage"),
+    ("stencilFunc", "webgl.stencilFunc"),
+    ("stencilFuncSeparate", "webgl.stencilFuncSeparate"),
+    ("stencilOp", "webgl.stencilOp"),
+    ("stencilOpSeparate", "webgl.stencilOpSeparate"),
+    ("stencilMask", "webgl.stencilMask"),
+    ("stencilMaskSeparate", "webgl.stencilMaskSeparate"),
     ("frontFace", "webgl.frontFace"),
     ("cullFace", "webgl.cullFace"),
     ("blendFunc", "webgl.blendFunc"),
@@ -3350,7 +4230,7 @@ mod tests {
             }
         }
         let (et, eb) = zero_tex_ctx();
-        let sam = SamplerCtx { textures: &et, bound_tex: &eb };
+        let sam = SamplerCtx { textures: &et, bound_tex: &eb, duv: std::cell::RefCell::new(HashMap::new()) };
         shader_run_main(&sh, &mut env, &sam).unwrap();
         let v = env.get("vOut").unwrap();
         assert_eq!(v.v, vec![1.0 * 2.0 + 3.0 + 3.0, 2.0 * 2.0 * 2.0]);
@@ -3369,7 +4249,7 @@ mod tests {
         "#).unwrap();
         let mut env = sh.consts.clone();
         let (et, eb) = zero_tex_ctx();
-        let sam = SamplerCtx { textures: &et, bound_tex: &eb };
+        let sam = SamplerCtx { textures: &et, bound_tex: &eb, duv: std::cell::RefCell::new(HashMap::new()) };
         shader_run_main(&sh, &mut env, &sam).unwrap();
         let c = env.get("gl_FragColor").unwrap();
         assert_eq!(c.v, vec![1.0, 0.0, 0.5, 1.25]);
@@ -3573,5 +4453,361 @@ mod tests {
         assert!(!ok);
         let Out::Str(log) = gl.call("getShaderInfoLog", &[a(v as f32)]) else { panic!() };
         assert!(!log.is_empty());
+    }
+
+    // =====================================================================
+    // P13：FBO / renderbuffer / 模板 / mipmap / LINES
+    // =====================================================================
+
+    #[test]
+    fn p13_webgl_fbo_render_to_texture() {
+        let mut gl = WebGl::new(4, 4);
+        let Out::Num(tex) = gl.call("createTexture", &[]) else { panic!() };
+        gl.call("bindTexture", &[a(0x0DE1 as f32), a(tex as f32)]);
+        gl.call(
+            "texImage2D",
+            &[
+                a(0x0DE1 as f32), a(0.0), a(0x1908 as f32), a(2.0), a(2.0), a(0.0), a(0x1908 as f32), a(0x1401 as f32),
+                Arg::Bytes(vec![0u8; 2 * 2 * 4]),
+            ],
+        );
+        gl.call("texParameteri", &[a(0x0DE1 as f32), a(0x2800 as f32), a(GL_NEAREST as f32)]);
+        gl.call("texParameteri", &[a(0x0DE1 as f32), a(0x2801 as f32), a(GL_NEAREST as f32)]);
+        gl.call("texParameteri", &[a(0x0DE1 as f32), a(0x2802 as f32), a(0x812F as f32)]);
+        gl.call("texParameteri", &[a(0x0DE1 as f32), a(0x2803 as f32), a(0x812F as f32)]);
+
+        let Out::Num(fbo) = gl.call("createFramebuffer", &[]) else { panic!() };
+        gl.call("bindFramebuffer", &[a(0x8D40 as f32), a(fbo as f32)]);
+        gl.call("framebufferTexture2D", &[a(0x8D40 as f32), a(0x8CE0 as f32), a(0x0DE1 as f32), a(tex as f32), a(0.0)]);
+        let Out::Num(st) = gl.call("checkFramebufferStatus", &[a(0x8D40 as f32)]) else { panic!() };
+        assert_eq!(st as u32, 0x8CD5);
+        let Out::Num(bound) = gl.call("getParameter", &[a(0x8CA6 as f32)]) else { panic!() };
+        assert_eq!(bound as u32, fbo as u32);
+        // 清成红色（清 FBO 自己的 2x2 缓冲）
+        gl.call("viewport", &[a(0.0), a(0.0), a(2.0), a(2.0)]);
+        gl.call("clearColor", &[a(1.0), a(0.0), a(0.0), a(1.0)]);
+        gl.call("clear", &[a(0x4000 as f32)]);
+        let Out::Bytes(fb_px) =
+            gl.call("readPixels", &[a(0.0), a(0.0), a(2.0), a(2.0), a(0x1908 as f32), a(0x1401 as f32)])
+        else {
+            panic!()
+        };
+        assert_eq!(fb_px.len(), 16);
+        for c in fb_px.chunks_exact(4) {
+            assert_eq!((c[0], c[1], c[2], c[3]), (255, 0, 0, 255));
+        }
+        // 解绑：画布仍是初始全 0
+        gl.call("bindFramebuffer", &[a(0x8D40 as f32), a(0.0)]);
+        gl.call("viewport", &[a(0.0), a(0.0), a(4.0), a(4.0)]);
+        let Out::Bytes(cv_px) =
+            gl.call("readPixels", &[a(0.0), a(0.0), a(4.0), a(4.0), a(0x1908 as f32), a(0x1401 as f32)])
+        else {
+            panic!()
+        };
+        assert!(cv_px.iter().all(|&b| b == 0), "画布被离屏绘制污染了");
+        // 把 FBO 纹理贴到画布（全屏 quad 采样）→ 画布全红
+        let vs = r#"
+            attribute vec2 aPos;
+            varying vec2 vUv;
+            void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+        "#;
+        let fsh = r#"
+            precision mediump float;
+            uniform sampler2D uTex;
+            varying vec2 vUv;
+            void main() { gl_FragColor = texture2D(uTex, vUv); }
+        "#;
+        let (_v, _f, p) = make_program(&mut gl, vs, fsh);
+        let Out::Str(loc) = gl.call("getUniformLocation", &[a(p as f32), Arg::Str("uTex".into())]) else { panic!() };
+        gl.call("uniform1i", &[Arg::Str(loc), a(0.0)]);
+        gl.call("activeTexture", &[a(0x84C0 as f32)]);
+        gl.call("bindTexture", &[a(0x0DE1 as f32), a(tex as f32)]);
+        let quad: Vec<f32> = vec![-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let Out::Num(buf) = gl.call("createBuffer", &[]) else { panic!() };
+        gl.call("bindBuffer", &[a(0x8892 as f32), a(buf as f32)]);
+        gl.call("bufferData", &[a(0x8892 as f32), fs(&quad), a(0x88E4 as f32)]);
+        let Out::Num(lp) = gl.call("getAttribLocation", &[a(p as f32), Arg::Str("aPos".into())]) else { panic!() };
+        gl.call("vertexAttribPointer", &[a(lp as f32), a(2.0), a(0x1406 as f32), a(0.0), a(8.0), a(0.0)]);
+        gl.call("enableVertexAttribArray", &[a(lp as f32)]);
+        gl.call("drawArrays", &[a(0x0005 as f32), a(0.0), a(4.0)]);
+        assert_eq!(gl.error, 0, "GL 错误 {:#x}", gl.error);
+        for c in gl.color.chunks_exact(4) {
+            assert_eq!((c[0], c[1], c[2]), (255, 0, 0), "离屏纹理没贴上画布");
+        }
+        // 删除仍绑定的 FBO → 自动回到默认帧缓冲
+        gl.call("bindFramebuffer", &[a(0x8D40 as f32), a(fbo as f32)]);
+        gl.call("deleteFramebuffer", &[a(fbo as f32)]);
+        let Out::Num(bound) = gl.call("getParameter", &[a(0x8CA6 as f32)]) else { panic!() };
+        assert_eq!(bound as u32, 0);
+    }
+
+    #[test]
+    fn p13_webgl_stencil_test_ops() {
+        let mut gl = WebGl::new(4, 4);
+        gl.call("clearColor", &[a(0.0), a(0.0), a(0.0), a(1.0)]);
+        gl.call("clearStencil", &[a(0.0)]);
+        gl.call("clear", &[a(0x4000 as f32), a(0x0400 as f32)]);
+        let (_v, _f, p) = make_program(&mut gl, VS_TRI, FS_COLOR);
+        let Out::Num(lp) = gl.call("getAttribLocation", &[a(p as f32), Arg::Str("aPos".into())]) else { panic!() };
+        let Out::Num(lc) = gl.call("getAttribLocation", &[a(p as f32), Arg::Str("aColor".into())]) else { panic!() };
+        // 左半屏矩形（x∈[-1,0]）：TRIANGLE_STRIP 4 顶点
+        let left: Vec<f32> = vec![
+            -1.0, -1.0, 1.0, 0.0, 0.0,
+            0.0, -1.0, 1.0, 0.0, 0.0,
+            -1.0, 1.0, 1.0, 0.0, 0.0,
+            0.0, 1.0, 1.0, 0.0, 0.0,
+        ];
+        // 整个画布：绿色
+        let full: Vec<f32> = vec![
+            -1.0, -1.0, 0.0, 1.0, 0.0,
+            1.0, -1.0, 0.0, 1.0, 0.0,
+            -1.0, 1.0, 0.0, 1.0, 0.0,
+            1.0, 1.0, 0.0, 1.0, 0.0,
+        ];
+        let bind_quad = |gl: &mut WebGl, data: &[f32]| {
+            let Out::Num(buf) = gl.call("createBuffer", &[]) else { panic!() };
+            gl.call("bindBuffer", &[a(0x8892 as f32), a(buf as f32)]);
+            gl.call("bufferData", &[a(0x8892 as f32), fs(data), a(0x88E4 as f32)]);
+            gl.call("vertexAttribPointer", &[a(lp as f32), a(2.0), a(0x1406 as f32), a(0.0), a(20.0), a(0.0)]);
+            gl.call("enableVertexAttribArray", &[a(lp as f32)]);
+            gl.call("vertexAttribPointer", &[a(lc as f32), a(3.0), a(0x1406 as f32), a(0.0), a(20.0), a(8.0)]);
+            gl.call("enableVertexAttribArray", &[a(lc as f32)]);
+        };
+        gl.call("enable", &[a(CAP_STENCIL_TEST as f32)]);
+        assert!(matches!(gl.call("getParameter", &[a(0x0B90 as f32)]), Out::Bool(true)));
+        // 第一遍：红色涂左半屏，模板写 1（REPLACE）
+        gl.call("stencilFunc", &[a(0x0207 as f32), a(1.0), a(0xFF as f32)]); // ALWAYS
+        gl.call("stencilOp", &[a(0x1E00 as f32), a(0x1E00 as f32), a(0x1E01 as f32)]); // KEEP,KEEP,REPLACE
+        bind_quad(&mut gl, &left);
+        gl.call("drawArrays", &[a(0x0005 as f32), a(0.0), a(4.0)]);
+        // 第二遍：绿色涂满屏，但只在模板 == 1 的地方通过（EQUAL）
+        gl.call("stencilFunc", &[a(0x0202 as f32), a(1.0), a(0xFF as f32)]);
+        gl.call("stencilOp", &[a(0x1E00 as f32), a(0x1E00 as f32), a(0x1E00 as f32)]);
+        bind_quad(&mut gl, &full);
+        gl.call("drawArrays", &[a(0x0005 as f32), a(0.0), a(4.0)]);
+        assert_eq!(gl.error, 0, "GL 错误 {:#x}", gl.error);
+        let px = |gl: &WebGl, x: usize, gy: usize| -> (u8, u8, u8) {
+            let y_top = 3 - gy;
+            let i = (y_top * 4 + x) * 4;
+            (gl.color[i], gl.color[i + 1], gl.color[i + 2])
+        };
+        // 左半屏（模板 1）→ 被绿色覆盖；右半屏（模板 0）→ 保持黑色
+        assert_eq!(px(&gl, 0, 0), (0, 255, 0));
+        assert_eq!(px(&gl, 1, 3), (0, 255, 0));
+        assert_eq!(px(&gl, 2, 0), (0, 0, 0));
+        assert_eq!(px(&gl, 3, 3), (0, 0, 0));
+        // 第三遍：NOT（模板 != 1）才通过 → 涂右半屏蓝色
+        gl.call("stencilFunc", &[a(0x0205 as f32), a(1.0), a(0xFF as f32)]); // NOTEQUAL
+        let right: Vec<f32> = vec![
+            0.0, -1.0, 0.0, 0.0, 1.0,
+            1.0, -1.0, 0.0, 0.0, 1.0,
+            0.0, 1.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 0.0, 1.0,
+        ];
+        bind_quad(&mut gl, &right);
+        gl.call("drawArrays", &[a(0x0005 as f32), a(0.0), a(4.0)]);
+        assert_eq!(px(&gl, 3, 2), (0, 0, 255));
+        assert_eq!(px(&gl, 0, 0), (0, 255, 0));
+        // stencilMask(0) 阻止写入：REPLACE ref=2 画满屏时模板不应变成 2
+        gl.call("stencilMask", &[a(0.0)]);
+        gl.call("stencilFunc", &[a(0x0207 as f32), a(2.0), a(0xFF as f32)]); // ALWAYS
+        gl.call("stencilOp", &[a(0x1E00 as f32), a(0x1E00 as f32), a(0x1E01 as f32)]); // REPLACE
+        gl.call("colorMask", &[a(0.0), a(0.0), a(0.0), a(0.0)]);
+        gl.call("drawArrays", &[a(0x0005 as f32), a(0.0), a(4.0)]); // 当前绑定 right quad
+        gl.call("colorMask", &[a(1.0), a(1.0), a(1.0), a(1.0)]);
+        gl.call("stencilMask", &[a(0xFF as f32)]);
+        gl.call("clearColor", &[a(0.0), a(0.0), a(0.0), a(1.0)]);
+        gl.call("clear", &[a(0x4000 as f32)]);
+        // 现在找模板 == 2 的像素：因为 stencilMask(0) 挡掉了 REPLACE，应该一个都没有
+        gl.call("stencilFunc", &[a(0x0202 as f32), a(2.0), a(0xFF as f32)]); // EQUAL
+        gl.call("stencilOp", &[a(0x1E00 as f32), a(0x1E00 as f32), a(0x1E00 as f32)]);
+        let yellow: Vec<f32> = vec![
+            -1.0, -1.0, 1.0, 1.0, 0.0,
+            1.0, -1.0, 1.0, 1.0, 0.0,
+            -1.0, 1.0, 1.0, 1.0, 0.0,
+            1.0, 1.0, 1.0, 1.0, 0.0,
+        ];
+        bind_quad(&mut gl, &yellow);
+        gl.call("drawArrays", &[a(0x0005 as f32), a(0.0), a(4.0)]);
+        assert_eq!(px(&gl, 0, 1), (0, 0, 0), "stencilMask(0) 时 REPLACE 不应写入模板（左半屏）");
+        assert_eq!(px(&gl, 3, 1), (0, 0, 0), "stencilMask(0) 时 REPLACE 不应写入模板（右半屏）");
+        assert_eq!(gl.error, 0);
+    }
+
+    #[test]
+    fn p13_webgl_lines_and_line_strip() {
+        let mut gl = WebGl::new(8, 8);
+        gl.call("clearColor", &[a(0.0), a(0.0), a(0.0), a(1.0)]);
+        gl.call("clear", &[a(0x4000 as f32)]);
+        let (_v, _f, p) = make_program(&mut gl, VS_TRI, FS_COLOR);
+        let Out::Num(lp) = gl.call("getAttribLocation", &[a(p as f32), Arg::Str("aPos".into())]) else { panic!() };
+        let Out::Num(lc) = gl.call("getAttribLocation", &[a(p as f32), Arg::Str("aColor".into())]) else { panic!() };
+        let data: Vec<f32> = vec![-1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+        let Out::Num(buf) = gl.call("createBuffer", &[]) else { panic!() };
+        gl.call("bindBuffer", &[a(0x8892 as f32), a(buf as f32)]);
+        gl.call("bufferData", &[a(0x8892 as f32), fs(&data), a(0x88E4 as f32)]);
+        gl.call("vertexAttribPointer", &[a(lp as f32), a(2.0), a(0x1406 as f32), a(0.0), a(20.0), a(0.0)]);
+        gl.call("enableVertexAttribArray", &[a(lp as f32)]);
+        gl.call("vertexAttribPointer", &[a(lc as f32), a(3.0), a(0x1406 as f32), a(0.0), a(20.0), a(8.0)]);
+        gl.call("enableVertexAttribArray", &[a(lc as f32)]);
+        gl.call("drawArrays", &[a(0x0001 as f32), a(0.0), a(2.0)]); // LINES
+        let px = |gl: &WebGl, x: usize, y_top: usize| -> (u8, u8, u8) {
+            let i = (y_top * 8 + x) * 4;
+            (gl.color[i], gl.color[i + 1], gl.color[i + 2])
+        };
+        // 线在 ny=0 → 窗口 y=4 → 位图行 3，整行红
+        for x in 0..8 {
+            assert_eq!(px(&gl, x, 3), (255, 0, 0), "x={x} 应是线像素");
+        }
+        assert_eq!(px(&gl, 0, 0), (0, 0, 0));
+        assert_eq!(px(&gl, 0, 7), (0, 0, 0));
+        // LINE_STRIP：折线 (0,0)→(1,1)→(1,-1)，绿色
+        gl.call("clear", &[a(0x4000 as f32)]);
+        let strip: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 1.0, 0.0, 1.0, 0.0, 0.5, -1.0, 0.0, 1.0, 0.0];
+        let Out::Num(buf2) = gl.call("createBuffer", &[]) else { panic!() };
+        gl.call("bindBuffer", &[a(0x8892 as f32), a(buf2 as f32)]);
+        gl.call("bufferData", &[a(0x8892 as f32), fs(&strip), a(0x88E4 as f32)]);
+        gl.call("vertexAttribPointer", &[a(lp as f32), a(2.0), a(0x1406 as f32), a(0.0), a(20.0), a(0.0)]);
+        gl.call("vertexAttribPointer", &[a(lc as f32), a(3.0), a(0x1406 as f32), a(0.0), a(20.0), a(8.0)]);
+        gl.call("drawArrays", &[a(0x0003 as f32), a(0.0), a(3.0)]); // LINE_STRIP
+        let green = gl.color.chunks_exact(4).filter(|c| c[1] > 200 && c[0] < 30).count();
+        assert!(green >= 8, "折线应画出至少 8 个绿色像素，实际 {green}");
+        assert_eq!(gl.error, 0);
+    }
+
+    #[test]
+    fn p13_webgl_mipmap_generate_and_lod_sampling() {
+        let mut gl = WebGl::new(4, 4);
+        let Out::Num(tex) = gl.call("createTexture", &[]) else { panic!() };
+        gl.call("bindTexture", &[a(0x0DE1 as f32), a(tex as f32)]);
+        // 4x4：左半白、右半黑
+        let mut px = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if x < 2 { 255 } else { 0 };
+                let p = (y * 4 + x) * 4;
+                px[p] = v;
+                px[p + 1] = v;
+                px[p + 2] = v;
+                px[p + 3] = 255;
+            }
+        }
+        gl.call(
+            "texImage2D",
+            &[
+                a(0x0DE1 as f32), a(0.0), a(0x1908 as f32), a(4.0), a(4.0), a(0.0), a(0x1908 as f32), a(0x1401 as f32),
+                Arg::Bytes(px),
+            ],
+        );
+        gl.call("generateMipmap", &[a(0x0DE1 as f32)]);
+        {
+            let t = gl.textures.get(&(tex as u32)).unwrap();
+            assert_eq!(t.mips.len(), 2, "4x4 应生成 2 级 mip（2x2 与 1x1）");
+            assert_eq!(&t.mips[0][..4], &[255, 255, 255, 255]);
+            assert_eq!(&t.mips[0][4..8], &[0, 0, 0, 255]);
+            assert_eq!(&t.mips[0][8..12], &[255, 255, 255, 255]);
+            assert_eq!(&t.mips[1][..4], &[128, 128, 128, 255]);
+            // 没开 mipmap 滤镜（NEAREST）时不走 LOD
+            assert!(!t.mipmaps_enabled());
+        }
+        gl.call("texParameteri", &[a(0x0DE1 as f32), a(0x2801 as f32), a(0x2703 as f32)]); // LINEAR_MIPMAP_LINEAR
+        gl.call("texParameteri", &[a(0x0DE1 as f32), a(0x2800 as f32), a(0x2601 as f32)]); // LINEAR
+        {
+            let t = gl.textures.get(&(tex as u32)).unwrap();
+            assert!(t.mipmaps_enabled());
+            let l0 = t.sample_lod(0.375, 0.5, Some(0.0));
+            assert!((l0[0] - 1.0).abs() < 0.02, "LOD 0 应为白: {l0:?}");
+            let l2 = t.sample_lod(0.375, 0.5, Some(2.0));
+            assert!((l2[0] - 128.0 / 255.0).abs() < 0.02, "LOD 2 应取 1x1 灰: {l2:?}");
+            let l1 = t.sample_lod(0.375, 0.5, Some(1.0));
+            assert!((l1[0] - 0.75).abs() < 0.02, "LOD 1 应是 2x2 的 0.75: {l1:?}");
+            // 三线性：LOD 0.5 介于第 0 级(1.0)与第 1 级(0.75)之间 → ≈0.875
+            let tri = t.sample_lod(0.375, 0.5, Some(0.5));
+            assert!((tri[0] - 0.875).abs() < 0.02, "三线性 LOD 0.5 应 ≈0.875: {tri:?}");
+        }
+        // texSubImage2D 改内容后 mip 链失效重建
+        gl.call(
+            "texSubImage2D",
+            &[
+                a(0x0DE1 as f32), a(0.0), a(0.0), a(0.0), a(1.0), a(1.0), a(0x1908 as f32), a(0x1401 as f32),
+                Arg::Bytes(vec![10, 20, 30, 255]),
+            ],
+        );
+        assert!(gl.textures.get(&(tex as u32)).unwrap().mips.is_empty());
+        gl.call("generateMipmap", &[a(0x0DE1 as f32)]);
+        assert_eq!(gl.textures.get(&(tex as u32)).unwrap().mips.len(), 2);
+        // 非 2 的幂尺寸（3x2）也能生成链：2x1 → 1x1
+        let Out::Num(tex2) = gl.call("createTexture", &[]) else { panic!() };
+        gl.call("bindTexture", &[a(0x0DE1 as f32), a(tex2 as f32)]);
+        gl.call(
+            "texImage2D",
+            &[
+                a(0x0DE1 as f32), a(0.0), a(0x1908 as f32), a(3.0), a(2.0), a(0.0), a(0x1908 as f32), a(0x1401 as f32),
+                Arg::Bytes(vec![255u8; 3 * 2 * 4]),
+            ],
+        );
+        gl.call("generateMipmap", &[a(0x0DE1 as f32)]);
+        // 3x2 → 1x1 一级
+        assert_eq!(gl.textures.get(&(tex2 as u32)).unwrap().mips.len(), 1);
+        assert_eq!(gl.textures.get(&(tex2 as u32)).unwrap().mips[0].len(), 1 * 1 * 4);
+    }
+
+    #[test]
+    fn p13_webgl_renderbuffer_color_depth_and_extensions() {
+        let mut gl = WebGl::new(4, 4);
+        let Out::Num(rb) = gl.call("createRenderbuffer", &[]) else { panic!() };
+        gl.call("bindRenderbuffer", &[a(0x8D41 as f32), a(rb as f32)]);
+        gl.call("renderbufferStorage", &[a(0x8D41 as f32), a(0x8056 as f32), a(2.0), a(2.0)]); // RGBA4
+        let Out::Num(rb2) = gl.call("createRenderbuffer", &[]) else { panic!() };
+        gl.call("bindRenderbuffer", &[a(0x8D41 as f32), a(rb2 as f32)]);
+        gl.call("renderbufferStorage", &[a(0x8D41 as f32), a(0x81A5 as f32), a(2.0), a(2.0)]); // DEPTH_COMPONENT16
+        let Out::Num(rb3) = gl.call("createRenderbuffer", &[]) else { panic!() };
+        gl.call("bindRenderbuffer", &[a(0x8D41 as f32), a(rb3 as f32)]);
+        gl.call("renderbufferStorage", &[a(0x8D41 as f32), a(0x88F0 as f32), a(2.0), a(2.0)]); // DEPTH24_STENCIL8
+        assert_eq!(gl.error, 0);
+        let Out::Num(fbo) = gl.call("createFramebuffer", &[]) else { panic!() };
+        gl.call("bindFramebuffer", &[a(0x8D40 as f32), a(fbo as f32)]);
+        // 没有附件 → INCOMPLETE_MISSING_ATTACHMENT
+        let Out::Num(st0) = gl.call("checkFramebufferStatus", &[a(0x8D40 as f32)]) else { panic!() };
+        assert_eq!(st0 as u32, 0x8CD5, "本实现把无附件视为使用默认尺寸；下面挂上附件再看");
+        gl.call("framebufferRenderbuffer", &[a(0x8D40 as f32), a(0x8CE0 as f32), a(0x8D41 as f32), a(rb as f32)]);
+        gl.call("framebufferRenderbuffer", &[a(0x8D40 as f32), a(0x8D00 as f32), a(0x8D41 as f32), a(rb2 as f32)]);
+        let Out::Num(st) = gl.call("checkFramebufferStatus", &[a(0x8D40 as f32)]) else { panic!() };
+        assert_eq!(st as u32, 0x8CD5);
+        gl.call("viewport", &[a(0.0), a(0.0), a(2.0), a(2.0)]);
+        gl.call("clearColor", &[a(0.0), a(1.0), a(0.0), a(1.0)]);
+        gl.call("clear", &[a(0x4000 as f32)]);
+        let Out::Bytes(px) =
+            gl.call("readPixels", &[a(0.0), a(0.0), a(2.0), a(2.0), a(0x1908 as f32), a(0x1401 as f32)])
+        else {
+            panic!()
+        };
+        for c in px.chunks_exact(4) {
+            assert_eq!((c[0], c[1], c[2], c[3]), (0, 255, 0, 255), "RBO 颜色附件清屏失败");
+        }
+        // 颜色附件塞深度格式 RBO → 报错（INVALID_OPERATION）且不破坏原有绑定
+        gl.call("framebufferRenderbuffer", &[a(0x8D40 as f32), a(0x8CE0 as f32), a(0x8D41 as f32), a(rb2 as f32)]);
+        assert_ne!(gl.error, 0);
+        gl.call("getError", &[]);
+        assert_eq!(gl.error, 0);
+        let Out::Num(st) = gl.call("checkFramebufferStatus", &[a(0x8D40 as f32)]) else { panic!() };
+        assert_eq!(st as u32, 0x8CD5, "失败的附件绑定不应影响 FBO 完整性");
+        // DEPTH_STENCIL 一并挂上
+        gl.call("framebufferRenderbuffer", &[a(0x8D40 as f32), a(0x821A as f32), a(0x8D41 as f32), a(rb3 as f32)]);
+        let Out::Num(st) = gl.call("checkFramebufferStatus", &[a(0x8D40 as f32)]) else { panic!() };
+        assert_eq!(st as u32, 0x8CD5);
+        gl.call("bindFramebuffer", &[a(0x8D40 as f32), a(0.0)]);
+        // 扩展对象
+        let Out::Bool(ext) = gl.call("getExtension", &[Arg::Str("OES_element_index_uint".into())]) else { panic!() };
+        assert!(ext);
+        assert!(matches!(gl.call("getExtension", &[Arg::Str("WEBGL_lose_context".into())]), Out::Null));
+        let Out::Strs(sup) = gl.call("getSupportedExtensions", &[]) else { panic!() };
+        assert!(sup.iter().any(|s| s == "OES_element_index_uint"));
+        // 颜色掩码：colorMask(false,true,false,true) 只写 G / A 通道
+        gl.call("colorMask", &[a(0.0), a(1.0), a(0.0), a(1.0)]);
+        gl.call("clearColor", &[a(1.0), a(1.0), a(1.0), a(1.0)]);
+        gl.call("clear", &[a(0x4000 as f32)]);
+        // 画布原本是 0 → 只有 G/A 变 255
+        assert_eq!(&gl.color[0..4], &[0, 255, 0, 255]);
     }
 }

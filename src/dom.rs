@@ -331,3 +331,36 @@ pub fn count_nodes(doc: &Doc) -> (usize, usize, usize) {
     }
     (el, text, other)
 }
+
+/// P13：声明式 Shadow DOM —— 把 `<template shadowrootmode="open|closed">` 升级成影子根：
+/// 新建 `<div data-prism-shadow="<cid>">` 作为影子根挂到宿主下（放在模板原来的位置），
+/// 模板的子节点整体搬进影子根，宿主上打 `data-prism-shadow-host="<cid>"`（closed 另加
+/// `data-prism-shadow-closed`）；模板本身从树上摘掉。样式作用域、slot 投影沿用 attachShadow 的约定。
+pub fn upgrade_declarative_shadow_roots(doc: &mut Doc) {
+    let templates: Vec<NodeId> = (0..doc.nodes.len())
+        .filter(|&i| doc.is_element(i) && doc.tag(i) == Some("template"))
+        .filter(|&i| matches!(doc.attr(i, "shadowrootmode"), Some("open") | Some("closed")))
+        .collect();
+    for tpl in templates {
+        let Some(host) = doc.parent(tpl) else { continue };
+        if host == 0 {
+            continue;
+        }
+        let mode = doc.attr(tpl, "shadowrootmode").unwrap_or("open").to_string();
+        let cid = doc.create(NodeKind::Element(Element { name: "div".into(), attrs: Vec::new() }));
+        // 影子根的 data-prism-shadow 值就是它自己的节点 id，与 attachShadow 一致
+        doc.set_attr(cid, "data-prism-shadow", &cid.to_string());
+        // 模板内容搬进影子根
+        for c in doc.children(tpl).to_vec() {
+            doc.detach(c);
+            doc.append(cid, c);
+        }
+        // 影子根替换模板在宿主中的位置
+        doc.insert_before(host, cid, Some(tpl));
+        doc.detach(tpl);
+        doc.set_attr(host, "data-prism-shadow-host", &cid.to_string());
+        if mode == "closed" {
+            doc.set_attr(host, "data-prism-shadow-closed", "1");
+        }
+    }
+}

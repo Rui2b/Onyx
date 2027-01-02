@@ -51,7 +51,7 @@ cargo build --release
 
 **第三方代码只有 TLS**（`rustls` + `ring`）**和 `wuff`**（一个 no_std 的 WOFF2/Brotli 解容器器，只负责把 WOFF2 还原成 sfnt 字体表，之后仍走 Onyx 自己的字体解析）。密码学不该由一个人手写；WOFF2 的 Brotli 解压也不值得重复造轮子。除此之外 `Cargo.toml` 里没有任何渲染、图片编解码、脚本相关的 crate；窗口那层也只是直接 `#[link(name="X11")]` 调 Xlib，没有引入 egui/SDL/winit。
 
-**约 6.4 万行 Rust**（47 个模块），P12 测试数：Linux 上 **194 个全部通过**、macOS 上 **194 个全部通过**，release 可执行文件约 5 MB。
+**约 6.5 万行 Rust**（47 个模块），P13 测试数：Linux 上 **202 个全部通过**、macOS 上 **202 个全部通过**，release 可执行文件约 5 MB。
 
 **本轮 P0 能力**：表单输入（input/textarea/select/checkbox/radio/button，焦点、光标、选区、复制粘贴、Enter 提交、Tab 切换、input/change/focus/blur/submit 事件）；页面文本拖选与复制；真实 JavaScript 定时器（`setTimeout`/`setInterval` 跨事件持久化，由帧循环驱动）；`document.cookie` 与持久 Cookie 罐；`fetch` 的 CORS 预检与 `Access-Control-Allow-Origin` 校验；`<iframe src/srcdoc>` 位图渲染；工具栏新增书签、页面查找、菜单按钮（均为可见图标并保留快捷键），书签管理面板 `~/.prism-bookmarks`、设置面板（图片/JavaScript 开关）、页面查找条高亮与上下跳转。
 
@@ -66,6 +66,13 @@ cargo build --release
 **本轮 P9 字体能力**：
 - **可变字体与 WOFF2 CFF/CFF2**（新建 `varfont.rs`，扩展 `cff.rs`、`font.rs`、`paint.rs`、`layout.rs`、`session.rs`）：从零实现 OpenType 可变字体数据：`fvar`（轴与归一化）、`avar` 分段映射、ItemVariationStore / VarData 区域标量（短字/长字、DeltaSetIndexMap）、`HVAR` 字宽增量、`gvar` 字形增量（packed 点号与增量、共享/内嵌 peak 元组、中间区域、共享/私有 point numbers）以及 CFF2 的 VariationStore。`cff.rs` 新增 CFF2 读取（`Cff2Font`：32 位 CHARSTRING 索引、Top DICT 里的 vstore、FDArray/FDSelect），Type 2 解释器支持 CFF2 的 `vsindex` 与 `blend`（默认值与内联 delta 按区域标量加权）。`font.rs` 解析 `fvar`/`avar`/`gvar`/`HVAR`/`CFF2`，把 `gvar` 增量应用到 `glyf` 轮廓（简单与复合字形），按请求字重渲染 CFF2 轮廓，通过 HVAR 调整字宽；绘制/排版/测量路径改为传真实数值 `font-weight`（不再只是粗体开关），因此 `font-weight: 400..700` 对 `glyf` 与 CFF2 可变字体连续插值，WOFF2 包装的可变字体同样生效；字体本身带 `wght` 轴时不再做合成加粗。没有变体表的字体行为与之前完全一致。测试夹具 `tests/fixtures/{varbold.ttf,varbold.woff2,cff2.otf,cff2.woff2,cff.otf,cff.woff2}` 由 fontTools 生成，验证 TTF/WOFF2 与 CFF2/OTF 在字重 400 和 700 下的字形边界。
 - **P9 之后仍未做的（如实说明）**：GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。（HTTP/3 已在 P10 完成；三平台读屏桥已在 P12 完成。）
+
+**本轮 P13 引擎收口（WebGL 1.0 补全 + CSS 多列/圆角背景滤镜 + 声明式 Shadow DOM）：**
+- **WebGL 1.0 补全**（`src/webgl.rs`，新增 5 个单测）：帧缓冲对象——`createFramebuffer`/`deleteFramebuffer`/`isFramebuffer`/`bindFramebuffer`/`framebufferTexture2D`/`framebufferRenderbuffer`/`checkFramebufferStatus`，`clear` 与 `readPixels` 作用于当前绑定的 FBO，`getParameter(FRAMEBUFFER_BINDING/RENDERBUFFER_BINDING)`，颜色附件纹理在解绑/删除 FBO 时把内容刷回纹理（之后 `texture2D` 能采到离屏渲染结果；深度/模板纹理附件不支持会报 `INVALID_OPERATION`）；renderbuffer——`createRenderbuffer`/`deleteRenderbuffer`/`isRenderbuffer`/`bindRenderbuffer`/`renderbufferStorage`，颜色格式 RGBA4/RGB5_A1/RGB565、深度 DEPTH_COMPONENT16、模板 STENCIL_INDEX8/DEPTH24_STENCIL8/DEPTH_STENCIL，格式与附件类型不匹配报 `INVALID_OPERATION`；真正的 8 位模板缓冲与模板测试——`stencilFunc`/`stencilFuncSeparate`/`stencilOp`/`stencilOpSeparate`/`stencilMask`/`stencilMaskSeparate`/`clearStencil`，7 种模板操作（KEEP/REPLACE/INCR/DECR/INVERT/INCR_WRAP/DECR_WRAP，饱和与回绕按规范）；`colorMask` 四通道写掩码；mipmap——`generateMipmap` 用盒式滤波逐级缩到 1x1，缩减时按 varying 的屏幕空间导数算每片元 LOD，支持 NEAREST/LINEAR × MIPMAP_NEAREST/LINEAR 四种缩小滤镜（LINEAR_MIPMAP_LINEAR 为三线性），`texImage2D`/`texSubImage2D` 会作废旧 mip 链；LINES / LINE_STRIP / LINE_LOOP 图元（DDA 光栅化）；`OES_element_index_uint` 与 `WEBGL_debug_renderer_info` 扩展对象以及 `getSupportedExtensions()`（返回字符串数组）。WebGL 仍缺：立方体/3D/压缩纹理、变换反馈、`#define` 以外的 GLSL 预处理器、多渲染目标、深度/模板纹理附件（`WEBGL_depth_texture`）、MSAA、硬件加速。
+- **CSS 多列与背景滤镜**（`src/style.rs`、`src/layout.rs`、`src/paint.rs`，新增 2 个单测）：`column-span: all` —— 跨栏元素把多列内容切成若干段，每段独立按本段总高/栏数分栏，跨栏元素按整幅宽度插在段之间；`backdrop-filter` 在 `border-radius` 下按圆角矩形裁剪回写（圆角外像素保持原样），不再只是矩形。
+- **声明式 Shadow DOM**（`src/dom.rs`、`src/html.rs`、`src/js.rs`，新增 1 个单测）：解析 HTML 时遇到 `<template shadowrootmode="open|closed">` 就把它升级为宿主下的真实影子根（新建 `<div data-prism-shadow="<id>">` 取代模板在树上的位置，模板内容整体搬入并移除模板；`shadowRoot` 属性对 open 返回该根、closed 返回 null；之后再调 `attachShadow` 会复用这个声明式根而不是新建；样式作用域、`<slot>` 投影沿用既有机制）。
+- **本轮测试**：新增 8 个 P13 单测（FBO 离屏渲染→读回→贴图采样闭环、模板测试/stencilMask、LINES/LINE_STRIP、mipmap 生成与 LOD/三线性采样、renderbuffer FBO 与扩展对象、column-span、圆角 backdrop-filter、声明式 Shadow DOM 与 slot 投影），全套 Linux 202 个通过。
+- **P13 之后仍然没做的（如实说明）**：GPU 硬件光栅合成（Metal/Vulkan/OpenGL）、内置 H.264/HEVC/VP9/AV1 解码器、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码器、brotli 内容编码、`grid-template-rows: subgrid`、`prefers-color-scheme: dark`、多列布局 `break-inside: auto` 拆块、HTTP/2 完整多路复用、Windows 真机运行验证。
 
 **本轮 P12 三平台读屏桥能力**（Linux AT-SPI 收尾、macOS VoiceOver、Windows Narrator）：
 - **Linux AT-SPI 收尾**（`a11y_atspi.rs`）：新增 `org.a11y.atspi.Component`（`Contains`、`GetAccessibleAtPoint`、`GetExtents`、`GetPosition`、`GetSize`、`GetLayer`、`GetMDIZOrder`、`GetAlpha`、`GrabFocus`；矩形来自布局盒加滚动偏移，点命中取包含该点的最深节点）；`Text` 接口补上选区与光标（`GetSelection`、`AddSelection`、`SetSelection`、`RemoveSelection`、`GetRangeExtents`、`GetAttributeRun`、`GetDefaultAttributeSet`、`GetAllAttributes`，`SetCaretOffset` 改为可写）、新增 `org.a11y.atspi.EditableText`（`SetTextContents`、`InsertText`、`DeleteText` 真正写回 DOM 输入框；`CopyText`/`CutText`/`PasteText` 返回 false）；`Properties` 的 `CaretOffset` 改为真实光标（此前恒为 0），状态位增加 `focused`；新增变更事件信号 `org.a11y.atspi.Event.Object`（`PropertyChange`、`StateChanged`、`ChildrenChanged`、`TextChanged`（delete+insert）、`ValueChanged`、`TextCaretMoved`、`TextSelectionChanged`、`BoundsChanged`），每帧比对旧新快照后发出。
@@ -92,7 +99,7 @@ cargo build --release
 - **P8 这一轮之后仍然没做的（如实说明，后续 P9/P10/P12 已补上字体、HTTP/3 与三平台读屏桥）**：GPU 硬件光栅合成、内置 H.264/HEVC/VP9/AV1 解码器、Linux/Windows 内置 AVIF/HEIF/JPEG XL 解码。
 
 **本轮 P7 能力**：
-- **WebGL 1.0 软件实现**：`<canvas>.getContext('webgl')` 可用，新建 `src/webgl.rs`：自研 GLSL ES 1.0 子集解释器（attribute/uniform/varying、vec/mat 类型与 swizzle、常用内置函数含 `texture2D`、用户函数、if/for/while/三目/复合赋值）+ 纯 Rust 软件光栅器（TRIANGLES / STRIP / FAN / POINTS、深度测试 8 种函数、裁剪框、剔除面、混合因子表、NEAREST/LINEAR 采样与 3 种 wrap、`readPixels`、`drawArrays`/`drawElements`、类型化数组、约 200 个 GL 常量）；画好的位图与 Canvas 2D 一样交给布局/绘制层上屏。没做：FBO/renderbuffer、模板缓冲、立方体/3D/压缩纹理、扩展（`getExtension` 恒为 null）、mipmap 生成、LINES 图元、GLSL 预处理器宏；片元是逐像素解释执行，没有 GPU 加速，所以慢。
+- **WebGL 1.0 软件实现**：`<canvas>.getContext('webgl')` 可用，新建 `src/webgl.rs`：自研 GLSL ES 1.0 子集解释器（attribute/uniform/varying、vec/mat 类型与 swizzle、常用内置函数含 `texture2D`、用户函数、if/for/while/三目/复合赋值）+ 纯 Rust 软件光栅器（TRIANGLES / STRIP / FAN / POINTS、深度测试 8 种函数、裁剪框、剔除面、混合因子表、NEAREST/LINEAR 采样与 3 种 wrap、`readPixels`、`drawArrays`/`drawElements`、类型化数组、约 200 个 GL 常量）；画好的位图与 Canvas 2D 一样交给布局/绘制层上屏。P13 已补：FBO/renderbuffer、模板缓冲与模板测试、mipmap 生成与 LOD 采样、LINES/LINE_STRIP/LINE_LOOP、`OES_element_index_uint`/`WEBGL_debug_renderer_info` 扩展对象。仍缺：立方体/3D/压缩纹理、变换反馈、GLSL 预处理器宏（`#define` 除外）、多渲染目标、深度/模板纹理附件、MSAA；片元是逐像素解释执行，没有 GPU 加速，所以慢。
 - **Service Worker 与 Cache Storage**：新建 `src/sw.rs`：`navigator.serviceWorker.register(脚本[, {scope}])` 把本地或 HTTP 的 worker 脚本装进独立的 Onyx JS 解释器线程；`self.addEventListener('fetch', ...)` / `onfetch` 收到 `FetchEvent`（`request.url/method/headers/text()`、`respondWith`、`waitUntil`、`passThroughOnException`），`self.skipWaiting()` / `clients.claim()` 可调用（不派发 install/activate 生命周期事件）；页面 `fetch()` 命中已注册作用域（最长前缀优先）时交给 worker，`respondWith` 给的响应（支持多级 then 链）返回给页面，没给就走网络。Cache Storage（`caches.open/has/delete/keys/match`，`cache.put/match/matchAll/add/addAll/delete/keys`）落盘到 `PRISM_SW_CACHE`（默认 `~/.prism-sw-cache.bin`）；新增 `Response` / `Headers` / `Request` 构造器，`response.text()/json()/arrayBuffer()/clone()` 返回 Promise。顺带修了 Promise：`then` 会等前驱 Promise 落定、会沿嵌套 then 链继续取值（之前嵌套链会提前拿到 undefined）。
 
 **本轮 P6 能力**：
@@ -101,8 +108,8 @@ cargo build --release
 
 **本轮 P5 能力**：
 - **ES Modules**：`<script type="module">` 生效，支持静态 `import`/`export`（默认/具名/重导出/命名空间/`export *`）、动态 `import()`、`import.meta`、模块独立作用域、循环依赖先登记后执行；自研 JS 词法器（`src/jsmod.rs`）把顶层声明改写成运行时调用，本地/`file://`/HTTP 路径都能解析（裸模块名报错）。限制：导入绑定是按值快照而非实时绑定，不支持 import map 和顶层 await。
-- **Shadow DOM 完整 slot 与选择器**：`<slot>` 投影（默认槽/具名槽/fallback）、`assignedNodes`/`assignedElements`/`assignedSlot`、`::part()` 与 `::slotted()` 选择器、`element.part.add/remove/toggle/contains`，以及 `display: contents`。投影方式是把 light DOM 节点物理移进槽里（近似实现，`{flatten:true}` 不展平嵌套槽）；声明式 Shadow DOM 仍未做。
-- **CSS**：`mask-image`（线性/径向渐变 alpha 遮罩图层）、`backdrop-filter`（对元素背后已画像素做滤镜，矩形范围无圆角裁剪）、`grid-template-columns: subgrid`（继承父网格列轨道，行方向按自动行）、多列布局的 `break-before`/`break-after: column`（强制换栏）、`break-inside` 解析，并修正 `gap` 对网格不生效的问题。
+- **Shadow DOM 完整 slot 与选择器**：`<slot>` 投影（默认槽/具名槽/fallback）、`assignedNodes`/`assignedElements`/`assignedSlot`、`::part()` 与 `::slotted()` 选择器、`element.part.add/remove/toggle/contains`，以及 `display: contents`。投影方式是把 light DOM 节点物理移进槽里（近似实现，`{flatten:true}` 不展平嵌套槽）；声明式 Shadow DOM（`<template shadowrootmode="open|closed">`）已在 P13 实现（解析期升级、`shadowRoot` 可读、`attachShadow` 复用、closed 对 JS 隐藏）。
+- **CSS**：`mask-image`（线性/径向渐变 alpha 遮罩图层）、`backdrop-filter`（对元素背后已画像素做滤镜；P13 起按 `border-radius` 圆角裁剪）、`grid-template-columns: subgrid`（继承父网格列轨道，行方向按自动行）、多列布局的 `column-span: all`（P13，跨栏元素把内容切段各自分栏）与 `break-before`/`break-after: column`（强制换栏）、`break-inside` 解析（块不拆栏，等价于整体 avoid），并修正 `gap` 对网格不生效的问题。
 
 **本轮 P4 能力**：
 - **EventSource / SSE**：流式 HTTP 读取与 `text/event-stream` 解析（`event`/`data`/`id`、多行 data 拼接、注释行忽略）；JS 暴露 `EventSource`（`readyState`、`onopen`/`onmessage`/`onerror`、`close`、`addEventListener`）。
@@ -342,13 +349,13 @@ DOM         : 413 元素 / 695 文本节点
 - **`.pkg` 缺 `Bom` 文件**：macOS 的 `Installer.app` 会读 Apple 私有的二进制索引 `Bom`，这里不生成（格式没有公开规范，只能在 macOS 上用 `bomutils` 之类补）。所以这个 `.pkg` 目前适合 `xar -tf` / `pkgutil --expand` 检查结构，**真机双击安装还差一个 BOM 生成器**——这条写在「没做的」里，不装作能装。
 
 **没做的（会降级，不会崩）**
-- CSS：没有 `column-span`；`mask-image` 只支持线性/径向渐变；`backdrop-filter` 只做矩形区域、不支持圆角裁剪且仅支持内置滤镜函数；`subgrid` 只做列方向；`break-inside: avoid` 只解析，多列布局只整块换栏不拆块；媒体查询已支持宽高、`orientation` 与常见 `prefers-*`/指针特性（`prefers-color-scheme` 固定返回 light），但未覆盖所有特性；`background` 渐变只支持最简的线性/径向；多列只按顶层块分栏，不把单个块（或文本行）劈到下一栏，也没有 `break-inside`。
+- CSS：`mask-image` 只支持线性/径向渐变；`backdrop-filter` 仅支持内置滤镜函数（P13 起已按 `border-radius` 圆角裁剪）；`subgrid` 只做列方向；多列布局支持 `column-span: all`，但只整块换栏、不拆块（`break-inside: auto` 实际等价于 avoid）；媒体查询已支持宽高、`orientation` 与常见 `prefers-*`/指针特性（`prefers-color-scheme` 固定返回 light），但未覆盖所有特性；`background` 渐变只支持最简的线性/径向；多列只按顶层块分栏，不把单个块（或文本行）劈到下一栏，也没有 `break-inside`。
   - `filter` 支持 `brightness() / contrast() / saturate() / grayscale() / sepia() / invert() / opacity() / hue-rotate() / blur() / drop-shadow()`（可串联，走离屏图层：色彩按 CSS Filter Effects 矩阵逐像素算，`blur` 是可分离盒式模糊，`drop-shadow` 用图层 alpha 平移+染色+模糊后垫在内容下面；不支持 `url()` 引用 SVG 滤镜）。
   - 3D：`transform` 支持 `translateZ/translate3d/scaleZ/scale3d/rotateX/rotateY/rotateZ/rotate3d/perspective/matrix3d`，以及 `perspective` 属性（沿祖先链传给 3D 子元素）；z=0 平面合成 3×3 齐次矩阵后逐像素求逆投影采样。
 - 布局：没有 `grid` 的 `subgrid`。（`flex order`、`grid` 的 `min-content`/`max-content` 轨道、`table-layout: fixed` 已支持。）
 - 图片：Linux/Windows 未内置 AVIF / HEIF / JPEG XL 解码器（macOS 走系统 ImageIO；Linux/Windows 可借助系统 ffmpeg/ffprobe 兜底，未安装 ffmpeg 时仍不支持）；WebP 动图已支持；JPEG 不支持 CMYK / 12 位精度；SVG 没有滤镜与 `mask`。
 - 字体：WOFF1/WOFF2 支持 TrueType 与 CFF/CFF2 轮廓，也支持 OpenType 可变字体（`fvar`/`avar`/`gvar`/`HVAR` 与 CFF2 `blend`），由数值 `font-weight` 驱动；尚未解释的变体度量（如 `HVAR`/`MVAR`/`OS/2` 的字形侧边距或光学尺寸）以及轴归一化之外的命名实例。
-- Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content、宿主/容器级 CSS 作用域、`<slot>` 投影（物理搬移近似，`{flatten:true}` 不展平嵌套槽）与 `::part`/`::slotted`；声明式 Shadow DOM 尚未实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
+- Shadow DOM：已做自定义元素、attachShadow/shadowRoot、template.content、宿主/容器级 CSS 作用域、`<slot>` 投影（物理搬移近似，`{flatten:true}` 不展平嵌套槽）与 `::part`/`::slotted`；声明式 Shadow DOM（`<template shadowrootmode>`）已在 P13 实现；`MutationObserver` 覆盖常见变更路径，不是所有属性/字符数据角落用例。
 - SPA：已实现 `history.scrollRestoration` 与基础 Navigation API（entries/currentEntry/navigate/back/forward）；未实现预取、`navigate` 事件拦截与服务端路由渲染。
 - 合成：光栅化与合成仍是 CPU/软件路线，P2 的合成器是页面位图缓存 + chrome-only 局部重绘，不是 Metal/Vulkan/OpenGL 硬件 GPU 光栅化。
 - 音视频：`<video>` 对 AVI（Motion-JPEG）和裸 MJPEG 用内置解码器（`vidnative.rs`，不依赖外部工具）；其它编码（H.264/HEVC/VP9/AV1）仍依赖外部 `ffmpeg`/`ffprobe`（没有内置解码器；未安装 ffmpeg 时回退 poster/占位 + 控制条；无硬件解码、字幕、全屏）；音频播放依赖系统已有播放器，找不到播放器时正确推进时间线但静音，MP3/AAC 等格式支持取决于系统播放器。

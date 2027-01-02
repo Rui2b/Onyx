@@ -602,6 +602,8 @@ pub fn parse(src: &str) -> Doc {
             Token::EndTag { name } => p.handle_end(&name),
         }
     }
+    // P13：声明式 Shadow DOM（<template shadowrootmode="open|closed">）
+    crate::dom::upgrade_declarative_shadow_roots(&mut p.doc);
     p.doc
 }
 

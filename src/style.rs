@@ -271,6 +271,8 @@ pub struct ComputedStyle {
     pub break_after_col: bool,
     /// `grid-template-columns: subgrid` —— 列轨道沿用父网格
     pub grid_subgrid_cols: bool,
+    /// P13：`column-span: all` —— 多列容器里横跨所有栏
+    pub column_span_all: bool,
     // ---- 动画
     pub anim: Option<AnimSpec>,
 }
@@ -517,6 +519,7 @@ impl ComputedStyle {
             break_before_col: false,
             break_after_col: false,
             grid_subgrid_cols: false,
+            column_span_all: false,
             order: 0,
             aspect_ratio: None,
             text_stroke_width: 0.0,
@@ -1474,6 +1477,10 @@ pub fn apply_declaration(
         }
         "column-count" => {
             style.column_count = raw.trim().parse::<usize>().unwrap_or(0);
+        }
+        "column-span" => {
+            // P13：column-span: all —— 跨全部栏（none 取消）
+            style.column_span_all = matches!(lower.trim(), "all");
         }
         "column-gap" => {
             style.column_gap = css::parse_length(raw.trim())

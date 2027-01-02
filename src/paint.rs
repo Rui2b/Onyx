@@ -709,11 +709,25 @@ impl<'a> Painter<'a> {
             }
         }
         apply_filter_ops(&mut region, &st.backdrop_filters, s);
+        // P13：border-radius 圆角裁剪 —— 回写时只覆盖圆角矩形内部的像素，圆角外保持原样
+        let rad = (st.border_radius * s).max(0.0);
+        let (fx0, fy0, fx1, fy1) = (bb.x * s, (bb.y - self.scroll_y) * s, bb.right() * s, (bb.bottom() - self.scroll_y) * s);
+        let rr = rad.min((fx1 - fx0) * 0.5).min((fy1 - fy0) * 0.5);
         for yy in 0..h {
             for xx in 0..w {
                 let dx = (x0 + xx as i32) as usize;
                 let dy = (y0 + yy as i32) as usize;
                 if dx < self.bmp.w && dy < self.bmp.h {
+                    if rr > 0.0 {
+                        let cx = (x0 + xx as i32) as f32 + 0.5;
+                        let cy = (y0 + yy as i32) as f32 + 0.5;
+                        let qx = cx.clamp(fx0 + rr, fx1 - rr);
+                        let qy = cy.clamp(fy0 + rr, fy1 - rr);
+                        let (ex, ey) = (cx - qx, cy - qy);
+                        if ex * ex + ey * ey > rr * rr {
+                            continue;
+                        }
+                    }
                     let i = (yy * w + xx) * 4;
                     let j = (dy * self.bmp.w + dx) * 4;
                     self.bmp.data[j..j + 4].copy_from_slice(&region.data[i..i + 4]);

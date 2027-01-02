@@ -4437,7 +4437,20 @@ impl<'h> Interp<'h> {
                         "shadowRoot" => {
                             match self.shadows.get(&id).cloned() {
                                 Some((cid, true)) => self.element(cid),
-                                _ => Value::Null,
+                                Some(_) => Value::Null,
+                                None => {
+                                    // P13：声明式 Shadow DOM（<template shadowrootmode="open">）在解析期就建好的影子根
+                                    if self.host.get_attr(id, "data-prism-shadow-closed").is_none() {
+                                        if let Some(cid) = self
+                                            .host
+                                            .get_attr(id, "data-prism-shadow-host")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                        {
+                                            return self.element(cid);
+                                        }
+                                    }
+                                    Value::Null
+                                }
                             }
                         }
                         // P5：shadow DOM slot / part API
@@ -5501,6 +5514,10 @@ impl<'h> Interp<'h> {
                 crate::webgl::Out::Num(n) => return Ok(Value::Num(n)),
                 crate::webgl::Out::Bool(b) => return Ok(Value::Bool(b)),
                 crate::webgl::Out::Str(s) => return Ok(Value::str(s)),
+                crate::webgl::Out::Strs(list) => {
+                    let items: Vec<Value> = list.iter().map(|s| Value::str(s.clone())).collect();
+                    return Ok(Self::make_array(&items));
+                }
                 crate::webgl::Out::Floats(v) => {
                     let vals: Vec<f64> = v.iter().map(|x| *x as f64).collect();
                     let t = self.make_typed(vals, 1, "f32");
@@ -7490,6 +7507,16 @@ impl<'h> Interp<'h> {
                     if is_open || !open {
                         return Ok(if is_open { self.element(cid) } else { Value::Null });
                     }
+                }
+                // P13：宿主已有声明式影子根时直接沿用，不重复创建
+                if let Some(cid) = self
+                    .host
+                    .get_attr(host_id, "data-prism-shadow-host")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                {
+                    let closed = self.host.get_attr(host_id, "data-prism-shadow-closed").is_some();
+                    self.shadows.insert(host_id, (cid, !closed));
+                    return Ok(if closed { Value::Null } else { self.element(cid) });
                 }
                 let cid = self.host.create_element("div");
                 self.host.set_attr(cid, "data-prism-shadow", &cid.to_string());
